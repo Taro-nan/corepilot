@@ -2,6 +2,9 @@ import type { OptimizationReportResponse } from '../contracts/optimization-repor
 import type { OptimizationWorkflowRecord } from '../contracts/workflow.js';
 import type { ProjectRecord } from '../contracts/project.js';
 import type { OptimizationSessionBudget, OptimizationSessionEvents } from '../contracts/optimization-session.js';
+import type { OptimizationIntakeStatus } from '../contracts/optimization-intake.js';
+import { CONTROL_GUARD_HEADER, isControlIdentity, type ControlIdentity } from '../contracts/control-identity.js';
+import { controlRoute } from './control-identity-route.js';
 import { TestingClient } from './testing-client.js';
 
 export class ApiClientError extends Error {
@@ -30,8 +33,8 @@ export class ApiClient {
     this.testing = new TestingClient((method, path, body, headers) => this.request(method, path, body, headers), (path, body) => this.upload(path, body));
   }
 
-  health(): Promise<unknown> {
-    return this.request('GET', '/v1/health');
+  health(signal?: AbortSignal): Promise<unknown> {
+    return this.request('GET', '/v1/health', undefined, undefined, signal);
   }
 
   createTask(payload: Record<string, unknown>): Promise<unknown> {
@@ -54,8 +57,28 @@ export class ApiClient {
     return this.request('GET', `/v1/tasks/${encodeURIComponent(taskId)}/events`);
   }
 
-  submitOptimizationWorkflow(payload: Record<string, unknown>, options: { apiKey?: string; requestId?: string } = {}): Promise<unknown> {
-    return this.request('POST', '/v1/workflows', payload, { ...(options.apiKey ? { 'x-corepilot-model-api-key': options.apiKey } : {}), ...(options.requestId ? { 'idempotency-key': options.requestId } : {}) });
+  async getControlIdentity(): Promise<ControlIdentity> {
+    const value = await this.request('GET', '/v1/control-identity');
+    if (!isControlIdentity(value)) throw new Error('控制端身份信息不完整，请由维护者核对服务版本。');
+    return value;
+  }
+
+  submitOptimizationWorkflow(payload: Record<string, unknown>, options: { apiKey?: string; requestId?: string; controlIdentity?: ControlIdentity } = {}): Promise<unknown> {
+    return this.request('POST', options.controlIdentity ? controlRoute(options.controlIdentity, '/workflows') : '/v1/workflows', payload,
+      { ...(options.apiKey ? { 'x-corepilot-model-api-key': options.apiKey } : {}), ...(options.requestId ? { 'idempotency-key': options.requestId } : {}),
+        ...(options.controlIdentity ? { [CONTROL_GUARD_HEADER]: '1' } : {}) });
+  }
+
+  getOptimizationIntake(requestId: string, identity?: ControlIdentity): Promise<OptimizationIntakeStatus> {
+    const path = `/workflow-requests/${encodeURIComponent(requestId)}`;
+    return this.request('GET', identity ? controlRoute(identity, path) : '/v1' + path, undefined,
+      identity ? { [CONTROL_GUARD_HEADER]: '1' } : undefined) as Promise<OptimizationIntakeStatus>;
+  }
+
+  closeOptimizationIntake(requestId: string, identity?: ControlIdentity): Promise<Exclude<OptimizationIntakeStatus, { status: 'NOT_FOUND' }>> {
+    const path = `/workflow-requests/${encodeURIComponent(requestId)}/close`;
+    return this.request('POST', identity ? controlRoute(identity, path) : '/v1' + path, {},
+      identity ? { [CONTROL_GUARD_HEADER]: '1' } : undefined) as Promise<Exclude<OptimizationIntakeStatus, { status: 'NOT_FOUND' }>>;
   }
 
   getOptimizationWorkflow(workflowId: string, signal?: AbortSignal): Promise<unknown> {
@@ -70,6 +93,10 @@ export class ApiClient {
     return this.request('GET', `/v1/workflows/${encodeURIComponent(workflowId)}/report`) as Promise<OptimizationReportResponse>;
   }
 
+  getExperimentReview(workflowId: string, experimentId: string): Promise<{ review: Record<string, unknown> }> {
+    return this.request('GET', `/v1/workflows/${encodeURIComponent(workflowId)}/experiments/${encodeURIComponent(experimentId)}/review`) as Promise<{ review: Record<string, unknown> }>;
+  }
+
   cancelOptimizationWorkflow(workflowId: string): Promise<unknown> {
     return this.request('POST', `/v1/workflows/${encodeURIComponent(workflowId)}/cancel`, {});
   }
@@ -78,7 +105,7 @@ export class ApiClient {
     return this.request('GET', `/v1/workflows/${encodeURIComponent(workflowId)}/events?after=${after}&limit=${limit}`) as Promise<OptimizationSessionEvents>;
   }
 
-  resumeOptimizationWorkflow(workflowId: string, input: { message?: string; budget?: Partial<OptimizationSessionBudget> } = {}): Promise<unknown> {
+  resumeOptimizationWorkflow(workflowId: string, input: { message?: string; budget?: Partial<OptimizationSessionBudget>; candidate_scope?: import('../contracts/library-package.js').CandidateSourceScope } = {}): Promise<unknown> {
     return this.request('POST', `/v1/workflows/${encodeURIComponent(workflowId)}/resume`, input);
   }
 
@@ -130,6 +157,11 @@ export class ApiClient {
   inspectRepository(directory: string): Promise<import('../contracts/project.js').RepositoryInspection> { return this.request('GET', `/v1/repository?path=${encodeURIComponent(directory)}`) as Promise<import('../contracts/project.js').RepositoryInspection>; }
   projectAction(projectId: string, action = '', payload?: Record<string, unknown>, method?: string): Promise<unknown> {
     return this.request(method ?? (payload ? 'POST' : 'GET'), `/v1/projects/${encodeURIComponent(projectId)}${action ? '/' + action : ''}`, payload);
+  }
+
+  startProjectTrial(projectId: string, payload: Record<string, unknown>, requestId?: string): Promise<unknown> {
+    return this.request('POST', `/v1/projects/${encodeURIComponent(projectId)}/validation-trials`, payload,
+      requestId === undefined ? {} : { 'idempotency-key': requestId });
   }
 
   downloadProjectTests(projectId: string, action: string): Promise<Uint8Array> {

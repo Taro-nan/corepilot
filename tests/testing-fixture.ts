@@ -19,7 +19,7 @@ import { createFormalEvaluatorFixture } from './formal-evaluator-fixture.js';
 
 export const testingPlanRef = { package_id: 'testing-fixture', package_version: '1.0.0', target_id: 'test-function' };
 const writeJson = (filename: string, value: unknown) => { fs.mkdirSync(path.dirname(filename), { recursive: true }); fs.writeFileSync(filename, JSON.stringify(value, null, 2)); };
-export function createTestingFixture(options: { testPlan?: boolean } = {}) {
+export function createTestingFixture(options: { testPlan?: boolean; balancedOrder?: boolean } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-testing-'));
   const catalogRoot = path.join(root, 'catalog');
   const evaluatorRoot = path.join(catalogRoot, 'evaluators', 'test-evaluator', '1.0.0');
@@ -27,7 +27,8 @@ export function createTestingFixture(options: { testPlan?: boolean } = {}) {
   evaluator.manifest.evaluator_id = 'test-evaluator';
   writeJson(path.join(evaluatorRoot, 'manifest.json'), evaluator.manifest);
   if (options.testPlan !== false) writeJson(path.join(evaluatorRoot, 'test-plan.json'), { schema_version: 1, resources: { cpu_set: '0', numa_node: 0 },
-    sampling: { warmup_count: 1, sample_count: 9, order: 'alternating' }, seed: 17, inner_iterations: 10,
+    sampling: options.balancedOrder ? { warmup_count: 1, sample_count: 9, order: 'balanced-random-v1', order_seed: 73 }
+      : { warmup_count: 1, sample_count: 9, order: 'alternating' }, seed: 17, inner_iterations: 10,
     timing_scope: 'kernel', candidate_api: 'cblas_saxpy', baseline_api: 'cblas_saxpy', statistics: { ...DEFAULT_STATISTICS, iterations: 1000 } });
   evaluator.manifest.digest = evaluatorContentSha256(evaluatorRoot);
   writeJson(path.join(evaluatorRoot, 'manifest.json'), evaluator.manifest);
@@ -55,16 +56,22 @@ export function createTestingFixture(options: { testPlan?: boolean } = {}) {
   const projects = new Map<string, ProjectRecord>();
   const plans: ExperimentExecutionPlan[] = [];
   let remoteStatus: ExperimentStatusResponse['status'] = 'RUNNING', cancelRequested = false, getCalls = 0;
-  let measurements: Measurement[] = [], failSubmit: Error | null = null, stagingGate: Promise<void> | null = null;
+  let measurements: Measurement[] = [], failSubmit: Error | null = null, failCancel: Error | null = null, acceptedOnFailure = true;
+  let stagingGate: Promise<void> | null = null, submitGate: Promise<void> | null = null;
   const uploads: Array<{ sha256: string; workspacePath: string }> = [];
   const runner: TestingRunner = {
-    async probe() { return { health: { status: 'READY', runner_id: 'fixture-runner', protocol_version: RUNNER_PROTOCOL_VERSION, resource_enforcement: 'REQUIRED',
-      capabilities: { controlled_validation: 1, source_archive_upload: 1, resource_matrix: 1 } },
-      machine: { hostname: 'mock-cpu', architecture: 'aarch64', cpu_count: 4, machine_identity_sha256: 'a'.repeat(64), cpu_topology: { online_cpus: '0-3', node_cpu_lists: { node0: '0-3' } } } }; },
-    async submitExperiment(plan) { plans.push(plan); if (failSubmit) throw failSubmit; return { experiment_id: plan.experiment.experiment_id, status: 'PENDING' }; },
+    async probe() { return { health: { status: 'READY', runner_id: 'fixture-runner', version: 'fixture', store_instance_id: '11111111-1111-4111-8111-111111111111', protocol_version: RUNNER_PROTOCOL_VERSION, resource_enforcement: 'REQUIRED',
+      capabilities: { controlled_validation: 1, source_archive_upload: 1, resource_matrix: 1, store_identity_guard: 1, artifact_path_check: 1 } },
+      machine: { hostname: 'mock-cpu', architecture: 'aarch64', platform: 'linux', os: 'fixture', kernel: 'fixture', cpu_count: 4, cpu_model: null,
+        machine_identity_sha256: 'a'.repeat(64), node_runtime: 'fixture',
+        cpu_identity: { product_model: null, hardware: null, implementer: null, architecture: null, variant: null, part: null, revision: null, midr_el1: null },
+        cpu_topology: { online_cpus: '0-3', possible_cpus: '0-3', sockets: 1, cores: 4, threads_per_core: 1, node_cpu_lists: { node0: '0-3' } },
+        numa_summary: { online_nodes: '0', node_count: 1 }, resource_capabilities: { taskset: true, numactl: true, proc_status: true } } }; },
+    bindStoreIdentity() {},
+    async submitExperiment(plan) { if (!failSubmit || acceptedOnFailure) plans.push(plan); await submitGate; if (failSubmit) throw failSubmit; return { experiment_id: plan.experiment.experiment_id, status: 'PENDING' }; },
     async getExperiment(id) { getCalls++; const experiment = plans.find(plan => plan.experiment.experiment_id === id)!.experiment;
       return { ...experiment, status: remoteStatus, current_step: remoteStatus === 'RUNNING' ? 'PERFORMANCE' : null, cancel_requested: cancelRequested, failure: null }; },
-    async cancelExperiment(id) { cancelRequested = true; return { experiment_id: id, status: remoteStatus, cancel_requested: true }; },
+    async cancelExperiment(id) { cancelRequested = true; if (failCancel) throw failCancel; return { experiment_id: id, status: remoteStatus, cancel_requested: true }; },
     async getCommandExecutions(id) { return { experiment_id: id, command_executions: [] }; },
     async getMeasurements(id) { return { experiment_id: id, measurements }; },
     async getExecutionOutput() { return { stdout: 'fixture output', stderr: '', stdout_path: '/runner/logs/stdout.log', stderr_path: '/runner/logs/stderr.log', truncated: false }; },
@@ -101,8 +108,16 @@ export function createTestingFixture(options: { testPlan?: boolean } = {}) {
     projects.set(project.project_id, project); return { project, commit, nextCommit };
   }
   function measurement(task: TestingTaskRecord, data: Partial<Measurement>): Measurement {
+    const current = service.list().find(item => item.task_id === task.task_id);
+    const subject = data.role === 'BASELINE' ? current?.subjects.baseline : current?.subjects.candidate;
+    if (!subject) throw new Error('testing fixture must finish preparing the measured subject');
+    const artifactPath = subject.artifact_path, fileId = { device: '1', inode: '42' };
+    const artifactIdentity = { sha256: subject.artifact_sha256 ?? 'f'.repeat(64), input_path: artifactPath, resolved_symbol_path: artifactPath };
+    const pathCheck = { planned_path: artifactPath, input_realpath: artifactPath, input_file_id: fileId,
+      reported_paths: ['input_path', 'resolved_symbol_path'].map(field => ({ field, path: artifactPath, realpath: artifactPath, file_id: fileId })) };
     return { schema_version: 1, measurement_id: randomUUID(), experiment_id: task.task_id, evaluator: null, kind: 'PERFORMANCE_SAMPLE', role: 'CANDIDATE',
-      subject_id: 'workload-1', sample_index: 0, value: 1, unit: 'seconds', validity: 'VALID', domain_payload: {}, recorded_at: new Date().toISOString(), ...data };
+      subject_id: 'workload-1', sample_index: 0, value: 1, unit: 'seconds', validity: 'VALID',
+      domain_payload: { fixture: true, artifact_identity: artifactIdentity, runner_artifact_path_check: pathCheck }, recorded_at: new Date().toISOString(), ...data };
   }
   function complete(task: TestingTaskRecord) {
     measurements = Array.from({ length: 9 }, (_, i) => [measurement(task, { role: 'CANDIDATE', sample_index: i, value: 1 }), measurement(task, { role: 'BASELINE', sample_index: i, value: 2 })]).flat();
@@ -112,7 +127,8 @@ export function createTestingFixture(options: { testPlan?: boolean } = {}) {
   return { root, evaluatorRoot, packageRoot, service, options: serviceOptions, machine, projects, plans, uploads, binary, source, measurement, complete,
     setStatus(status: ExperimentStatusResponse['status']) { remoteStatus = status; },
     setMeasurements(value: Measurement[]) { measurements = value; },
-    failSubmit(error: Error) { failSubmit = error; }, setStagingGate(gate: Promise<void> | null) { stagingGate = gate; },
+    failSubmit(error: Error, accepted = true) { failSubmit = error; acceptedOnFailure = accepted; },
+    failCancel(error: Error | null) { failCancel = error; }, setSubmitGate(gate: Promise<void> | null) { submitGate = gate; }, setStagingGate(gate: Promise<void> | null) { stagingGate = gate; },
     get getCalls() { return getCalls; }, close() { fs.rmSync(root, { recursive: true, force: true }); } };
 }
 export async function waitTestingPreparation(service: TestingService, id: string) {

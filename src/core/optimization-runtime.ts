@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { HypothesisOutcome, HypothesisProposal, OptimizationHypothesis, OptimizationReasoningHistory } from '../contracts/optimization-hypothesis.js';
 import { candidateEvaluationFeedback } from '../workspace/candidate-evaluation-feedback.js';
 import { assessHypothesisOutcome } from './hypothesis-outcome.js';
@@ -15,13 +16,14 @@ import type {
   Measurement,
   OptimizationTask,
   OptimizationTaskStatus,
+  RunnerTerminalFacts,
 } from '../contracts/optimization-domain.js';
 import type { DevelopmentFindings } from '../contracts/development-investigation.js';
 import { OPTIMIZATION_DOMAIN_SCHEMA_VERSION } from '../contracts/optimization-domain.js';
 import type { CandidateSourceScope } from '../contracts/library-package.js';
 import { assertCandidateSourceScope } from '../library-package/candidate-scope.js';
 import type { ExperimentStatusResponse } from '../contracts/runner-rpc.js';
-import type { OptimizationStore } from '../storage/optimization-store.js';
+import { ExperimentStateChangedError, type LocalExperimentFacts, type OptimizationStore } from '../storage/optimization-store.js';
 import type { CandidateCheckpoint, CandidateWorkspaceState } from '../workspace/candidate-workspace.js';
 import type {
   CommandRunResult,
@@ -55,10 +57,19 @@ export interface RecordCandidateInput {
   agentIdentity: Record<string, unknown>;
 }
 
+/** New tasks own their scope; historical tasks may add a continuation authorization. */
+function taskCandidateScope(task: OptimizationTask): CandidateSourceScope | undefined {
+  if (task.library_package) return task.target.scope.candidate_scope as CandidateSourceScope;
+  const continuation = task.declared_context.source_scope_authorization as { candidate_scope?: CandidateSourceScope } | undefined;
+  return (task.target.scope.candidate_scope as CandidateSourceScope | undefined) ?? continuation?.candidate_scope;
+}
+
 export interface StartExperimentInput {
   taskId: string;
   candidateId: string;
   type: ExperimentType;
+  /** An application-owned, persisted creation intent may supply its stable ID. */
+  experimentId?: string;
   evaluator?: DomainIdentity;
   baseline?: DomainIdentity;
   declaredContext?: Record<string, unknown>;
@@ -80,6 +91,8 @@ export interface FailExperimentInput {
   error: string;
   cancelled?: boolean;
   remoteStateUnknown?: boolean;
+  /** Fail only this previously checked snapshot; concurrent changes must win. */
+  expectedExperiment?: Experiment;
 }
 
 export interface ApproveOptimizationCandidateInput {
@@ -113,6 +126,13 @@ export class OptimizationRuntime {
   }
 
   createTask(input: CreateOptimizationTaskInput): OptimizationTask {
+    const task = this.prepareTask(input);
+    this.store.saveOptimizationTask(task);
+    return task;
+  }
+
+  /** Prepare the same domain fact for atomic use-case persistence. */
+  prepareTask(input: CreateOptimizationTaskInput): OptimizationTask {
     const timestamp = this.timestamp();
     const task: OptimizationTask = {
       schema_version: OPTIMIZATION_DOMAIN_SCHEMA_VERSION,
@@ -128,7 +148,6 @@ export class OptimizationRuntime {
       created_at: timestamp,
       updated_at: timestamp,
     };
-    this.store.saveOptimizationTask(task);
     return task;
   }
 
@@ -241,7 +260,9 @@ export class OptimizationRuntime {
       if (typeof proposal[field] !== 'string' || !proposal[field].trim() || proposal[field].length > 8192) throw new Error(`Hypothesis ${field} must be bounded and non-empty`);
     }
     if (!Array.isArray(proposal.affected_scope) || proposal.affected_scope.length === 0 || proposal.affected_scope.length > 64 || proposal.affected_scope.some(scope => typeof scope !== 'string' || !scope.trim() || scope.length > 1024 || /^[\\/]|:|[*?]/.test(scope) || scope.replace(/\\/g, '/').split('/').some(part => !part || part === '.' || part === '..'))) throw new Error('Hypothesis affected_scope must contain relative source file paths');
-    if (task.library_package) assertCandidateSourceScope(task.target.scope.candidate_scope as CandidateSourceScope, proposal.affected_scope);
+    const taskScope = taskCandidateScope(task);
+    if (task.target.scope.verification_mode === 'source_only' && !taskScope) throw new Error('历史源码任务尚未授权继续时的修改范围。');
+    if (taskScope) assertCandidateSourceScope(taskScope, proposal.affected_scope);
     if (!Array.isArray(proposal.evidence) || proposal.evidence.length === 0 || proposal.evidence.length > 64) throw new Error('Hypothesis requires bounded investigation evidence');
     for (const evidence of proposal.evidence) {
       if (!evidence || !['SOURCE_INSPECTION', 'DEVELOPMENT_FEEDBACK', 'EXPERIMENT_FEEDBACK'].includes(evidence.kind) || typeof evidence.summary !== 'string' || !evidence.summary.trim() || evidence.summary.length > 8192) throw new Error('Hypothesis evidence is invalid');
@@ -284,14 +305,12 @@ export class OptimizationRuntime {
   }
 
   /** Keep the already-staged submission so recovery never rebuilds a live remote directory. */
-  recordRemoteExecutionPlan(experimentId: string, plan: Record<string, unknown>): void {
+  recordRemoteExecutionPlan(experimentId: string, plan: Record<string, unknown>, runnerStoreInstanceId?: string): void {
     const experiment = this.getExperiment(experimentId);
     const existing = experiment.declared_context.runner_execution_plan;
-    if (existing) {
-      if (JSON.stringify(existing) !== JSON.stringify(plan)) throw new Error('remote execution plan changed for an existing Experiment');
-      return;
-    }
-    this.store.saveExperiment({ ...experiment, declared_context: { ...experiment.declared_context, runner_execution_plan: structuredClone(plan) } });
+    if (experiment.status !== 'PENDING' || existing) throw new ExperimentStateChangedError(experimentId);
+    this.store.saveExperimentIfCurrent(experiment, { ...experiment, declared_context: { ...experiment.declared_context, runner_execution_plan: structuredClone(plan),
+      ...(runnerStoreInstanceId ? { runner_store_instance_id: runnerStoreInstanceId } : {}) } });
   }
 
   updateTask(taskId: string, patch: Partial<Pick<OptimizationTask,
@@ -307,11 +326,20 @@ export class OptimizationRuntime {
   }
 
   recordCandidate(input: RecordCandidateInput): Candidate {
+    const candidate = this.prepareCandidate(input);
+    this.store.createCandidate(candidate);
+    return candidate;
+  }
+
+  /** Build a validated Candidate fact for a caller that must atomically link it to a workflow. */
+  prepareCandidate(input: RecordCandidateInput): Candidate {
     const task = this.getTask(input.taskId);
     const hypothesis = this.getHypothesis(input.hypothesisId);
     if (hypothesis.task_id !== input.taskId || hypothesis.status === 'ABANDONED') throw new Error('Candidate requires an active Hypothesis from the same task');
     assertCandidateSourceScope({ include: hypothesis.affected_scope, exclude: [] }, input.checkpoint.files.map(item => item.path));
-    if (task.library_package) assertCandidateSourceScope(task.target.scope.candidate_scope as CandidateSourceScope, input.checkpoint.files.map((item) => item.path));
+    const taskScope = taskCandidateScope(task);
+    if (task.target.scope.verification_mode === 'source_only' && !taskScope) throw new Error('历史源码任务尚未授权继续时的修改范围。');
+    if (taskScope) assertCandidateSourceScope(taskScope, input.checkpoint.files.map((item) => item.path));
     const existing = this.store.listCandidates(input.taskId);
     const parent = existing.at(-1) ?? null;
     const candidate: Candidate = {
@@ -334,11 +362,18 @@ export class OptimizationRuntime {
       agent_identity: { ...input.agentIdentity },
       created_at: this.timestamp(),
     };
-    this.store.createCandidate(candidate);
     return candidate;
   }
 
   startExperiment(input: StartExperimentInput): Experiment {
+    const experiment = this.prepareExperiment(input);
+    this.store.createExperiment(experiment);
+    return experiment;
+  }
+
+  /** Prepare the same validated fact for a caller that must persist it with another record. */
+  prepareExperiment(input: StartExperimentInput): Experiment {
+    if (input.experimentId !== undefined && !/^experiment:[A-Za-z0-9_-]{1,128}$/.test(input.experimentId)) throw new Error('invalid experiment creation identity');
     const task = this.getTask(input.taskId);
     const evaluator = input.evaluator ?? task.evaluator;
     if (!task.evaluator || !evaluator) throw new Error('当前任务未绑定测试方案，请创建独立测试任务验证此源码候选。');
@@ -350,7 +385,7 @@ export class OptimizationRuntime {
     const status = input.initialStatus ?? 'RUNNING';
     const experiment: Experiment = {
       schema_version: OPTIMIZATION_DOMAIN_SCHEMA_VERSION,
-      experiment_id: this.id('experiment'),
+      experiment_id: input.experimentId ?? this.id('experiment'),
       task_id: input.taskId,
       candidate_id: input.candidateId,
       type: input.type,
@@ -367,7 +402,6 @@ export class OptimizationRuntime {
       created_at: timestamp,
       updated_at: timestamp,
     };
-    this.store.createExperiment(experiment);
     return experiment;
   }
 
@@ -375,11 +409,13 @@ export class OptimizationRuntime {
     const experiment = input.factsAlreadyPersisted
       ? this.getExperiment(input.experimentId)
       : this.requireRunningExperiment(input.experimentId);
-    if (!input.factsAlreadyPersisted) this.appendValidationFacts(experiment.experiment_id, input.validation, input.performance, '');
-    const commands = this.store.listCommandExecutions(experiment.experiment_id);
+    if (input.factsAlreadyPersisted && !isConfirmedTerminal(experiment.status)) throw new Error('原实验终态尚未确认，不能保存评价。');
+    const localFacts = input.factsAlreadyPersisted ? undefined : this.prepareValidationFacts(experiment, input.validation, input.performance, '', 0);
+    const commands = localFacts?.commands ?? this.store.listCommandExecutions(experiment.experiment_id);
     const cancelled = commands.some((item) => item.cancelled);
     const timedOut = commands.some((item) => item.timed_out);
     const evaluation = validationEvaluation(input.validation, input.performance);
+    const invalidPerformance = input.performance?.statistics?.verdict === 'INVALID';
     const formalIncomplete = input.validation.build.ok
       && input.validation.correctness !== null
       && !input.validation.formal_correctness_complete;
@@ -391,20 +427,19 @@ export class OptimizationRuntime {
     const completed: Experiment = {
       ...experiment,
       status: executionStatus,
-      validity: executionStatus === 'UNKNOWN'
-        ? 'UNKNOWN'
-        : executionStatus === 'FAILED' || executionStatus === 'CANCELLED' || timedOut || formalIncomplete
+      // Previously recorded evaluations retain their original validity on replay.
+      validity: experiment.evaluation && invalidPerformance ? experiment.validity
+        : executionStatus === 'UNKNOWN' ? 'UNKNOWN'
+        : executionStatus === 'FAILED' || executionStatus === 'CANCELLED' || timedOut || formalIncomplete || invalidPerformance
           ? 'INVALID'
           : 'VALID',
       failure_category: experiment.failure_category ?? failureCategory,
       observed_context: input.observedContext ?? experiment.observed_context,
       evaluation,
-      ended_at: experiment.ended_at ?? timestamp,
+      ended_at: input.factsAlreadyPersisted ? experiment.ended_at : experiment.ended_at ?? timestamp,
       updated_at: timestamp,
     };
-    this.store.saveExperiment(completed);
-    this.recordHypothesisOutcome(completed, input.validation, input.performance);
-    return completed;
+    return this.store.commitExperimentResult(experiment, completed, this.prepareHypothesisOutcome(completed, input.validation, input.performance), localFacts);
   }
 
   completeRevalidationExperiment(input: {
@@ -416,9 +451,17 @@ export class OptimizationRuntime {
     const experiment = input.factsAlreadyPersisted
       ? this.getExperiment(input.experimentId)
       : this.requireRunningExperiment(input.experimentId);
-    if (!input.factsAlreadyPersisted && input.revalidation.formal) this.appendValidationFacts(experiment.experiment_id, input.revalidation.formal, null, 'formal');
-    if (!input.factsAlreadyPersisted && input.revalidation.independent) this.appendValidationFacts(experiment.experiment_id, input.revalidation.independent, null, 'independent');
-    const commands = this.store.listCommandExecutions(experiment.experiment_id);
+    if (input.factsAlreadyPersisted && !isConfirmedTerminal(experiment.status)) throw new Error('原实验终态尚未确认，不能保存评价。');
+    const localFacts: LocalExperimentFacts | undefined = input.factsAlreadyPersisted ? undefined : { commands: [], measurements: [] };
+    if (localFacts) {
+      for (const [prefix, validation] of [['formal', input.revalidation.formal], ['independent', input.revalidation.independent]] as const) {
+        if (!validation) continue;
+        const facts = this.prepareValidationFacts(experiment, validation, null, prefix, localFacts.commands.length);
+        localFacts.commands.push(...facts.commands);
+        localFacts.measurements.push(...facts.measurements);
+      }
+    }
+    const commands = localFacts?.commands ?? this.store.listCommandExecutions(experiment.experiment_id);
     const cancelled = commands.some((item) => item.cancelled);
     const timedOut = commands.some((item) => item.timed_out);
     const cycles = [input.revalidation.formal, input.revalidation.independent].filter((item): item is ValidationCycleResult => item !== null);
@@ -428,8 +471,18 @@ export class OptimizationRuntime {
     const allCorrectness = cycles.length > 0 && cycles.every((item, index) => item.correctness?.ok === true
       && cycleFeedback[index].correctness_status !== 'FAILED' && cycleFeedback[index].correctness_status !== 'INVALID');
     const invalidCorrectness = cycleFeedback.some(item => item.correctness_status === 'INVALID');
-    const invalidPerformance = cycleFeedback.some(item => item.performance_summary.status === 'INVALID');
-    const allPerformance = input.revalidation.performance_gate?.passed ?? cycles.every((item) => item.performance === null || item.performance.ok);
+    const performanceGate = input.revalidation.performance_gate;
+    const savedGate = experiment.evaluation?.details?.performance_gate as PerformanceGateResult | null | undefined;
+    // Preserve the former v3 revalidation result only when replaying a saved
+    // invalid gate; new evaluations must not turn invalid data into a regression.
+    const historicalInvalidV3 = performanceGate?.gate_version === 3 && performanceGate.statistics?.verdict === 'INVALID' &&
+      savedGate?.gate_version === 3 && savedGate.statistics?.verdict === 'INVALID' && experiment.evaluation?.performance === 'FAILED';
+    const invalidPerformance = cycleFeedback.some(item => item.performance_summary.status === 'INVALID') ||
+      (performanceGate?.statistics?.verdict === 'INVALID' && !historicalInvalidV3);
+    const allPerformance = performanceGate?.passed ?? cycles.every((item) => item.performance === null || item.performance.ok);
+    const performanceFailure = performanceGate?.gate_version === 4 &&
+      performanceGate.statistics?.comparison !== 'REGRESSED' && !performanceGate.workloads.some(row => row.regression)
+      ? 'PERFORMANCE_TARGET_NOT_MET' : 'PERFORMANCE_REGRESSION';
     const timestamp = this.timestamp();
     const executionStatus = input.factsAlreadyPersisted
       ? experiment.status
@@ -437,8 +490,8 @@ export class OptimizationRuntime {
     const completed: Experiment = {
       ...experiment,
       status: executionStatus,
-      validity: executionStatus === 'UNKNOWN'
-        ? 'UNKNOWN'
+      validity: experiment.evaluation && performanceGate?.statistics?.verdict === 'INVALID' ? experiment.validity
+        : executionStatus === 'UNKNOWN' ? 'UNKNOWN'
           : executionStatus === 'FAILED' || executionStatus === 'CANCELLED' || timedOut || !completeCorrectness || invalidPerformance ? 'INVALID' : 'VALID',
       failure_category: experiment.failure_category ?? (cancelled
         ? 'CANCELLED'
@@ -450,8 +503,8 @@ export class OptimizationRuntime {
               ? 'CORRECTNESS_FAILURE'
             : !completeCorrectness
               ? 'INVALID_EXPERIMENT'
-              : !allPerformance && input.revalidation.performance_gate?.statistics?.verdict !== 'INCONCLUSIVE'
-                ? 'PERFORMANCE_REGRESSION'
+              : !allPerformance && performanceGate?.statistics?.verdict !== 'INCONCLUSIVE' && !invalidPerformance
+                ? performanceFailure
               : null),
       observed_context: input.observedContext ?? experiment.observed_context,
       evaluation: {
@@ -474,13 +527,11 @@ export class OptimizationRuntime {
           performance_gate: input.revalidation.performance_gate ?? null,
         },
       },
-      ended_at: experiment.ended_at ?? timestamp,
+      ended_at: input.factsAlreadyPersisted ? experiment.ended_at : experiment.ended_at ?? timestamp,
       updated_at: timestamp,
     };
-    this.store.saveExperiment(completed);
     const validation = input.revalidation.formal?.passed === false ? input.revalidation.formal : input.revalidation.independent?.passed === false ? input.revalidation.independent : input.revalidation.formal;
-    this.recordHypothesisOutcome(completed, validation ?? undefined, input.revalidation.performance_gate ?? null);
-    return completed;
+    return this.store.commitExperimentResult(experiment, completed, this.prepareHypothesisOutcome(completed, validation ?? undefined, input.revalidation.performance_gate ?? null), localFacts);
   }
 
   /** Mirror runner-owned lifecycle facts without inventing a Control result. */
@@ -489,7 +540,45 @@ export class OptimizationRuntime {
     if (experiment.task_id !== status.task_id || experiment.candidate_id !== status.candidate_id || experiment.type !== status.type) {
       throw new Error(`remote experiment identity mismatch for '${status.experiment_id}'`);
     }
-    if (isConfirmedTerminal(experiment.status) && !isConfirmedTerminal(status.status)) return experiment;
+    if (isConfirmedTerminal(experiment.status)) {
+      if (!isConfirmedTerminal(status.status)) return experiment;
+      if (experiment.status !== status.status) throw new Error(`conflicting terminal state for experiment '${status.experiment_id}'`);
+      if (experiment.runner_terminal_facts) {
+        const previous = experiment.runner_terminal_facts;
+        const incoming = terminalRunnerFacts(status);
+        const { observed_context: previousContext, ...previousFacts } = previous;
+        const { observed_context: incomingContext, ...incomingFacts } = incoming;
+        const context = mergeTerminalContext(previousContext, incomingContext);
+        if (!isDeepStrictEqual(previousFacts, incomingFacts) || context === 'conflict') {
+          throw new Error(`conflicting Runner terminal facts for experiment '${status.experiment_id}'`);
+        }
+        if (context === 'released') {
+          const updated = { ...experiment, runner_terminal_facts: incoming,
+            observed_context: withReleasedQueue(experiment.observed_context, incomingContext!), updated_at: this.timestamp() };
+          this.store.saveExperimentIfCurrent(experiment, updated);
+          return updated;
+        }
+      } else {
+        // Old records mix Runner and Control validity/failure fields. Compare only
+        // known execution facts, preserving unknowns and all existing results.
+        for (const key of ['started_at', 'ended_at'] as const) {
+          if (experiment[key] !== null && status[key] !== null && !isDeepStrictEqual(experiment[key], status[key])) {
+            throw new Error(`conflicting historical Runner ${key} for experiment '${status.experiment_id}'`);
+          }
+        }
+        if (experiment.observed_context !== null && status.observed_context !== null) {
+          const context = mergeTerminalContext(experiment.observed_context, status.observed_context);
+          if (context === 'conflict') throw new Error(`conflicting historical Runner observed_context for experiment '${status.experiment_id}'`);
+          if (context === 'released') {
+            const updated = { ...experiment, observed_context: withReleasedQueue(experiment.observed_context, status.observed_context), updated_at: this.timestamp() };
+            this.store.saveExperimentIfCurrent(experiment, updated);
+            return updated;
+          }
+        }
+      }
+      return experiment;
+    }
+    const diagnostic = experiment.last_control_diagnostic;
     const synchronized: Experiment = {
       ...experiment,
       status: status.status,
@@ -499,8 +588,11 @@ export class OptimizationRuntime {
       started_at: status.started_at,
       ended_at: status.ended_at,
       updated_at: status.updated_at,
+      ...(isConfirmedTerminal(status.status) ? { runner_terminal_facts: terminalRunnerFacts(status) } : {}),
+      ...(diagnostic?.code === 'REMOTE_STATE_UNKNOWN' && !diagnostic.resolved_at && isConfirmedTerminal(status.status)
+        ? { last_control_diagnostic: { ...diagnostic, resolved_at: status.updated_at } } : {}),
     };
-    this.store.saveExperiment(synchronized);
+    this.store.saveExperimentIfCurrent(experiment, synchronized);
     return synchronized;
   }
 
@@ -541,7 +633,7 @@ export class OptimizationRuntime {
     return { commandsAdded, measurementsAdded };
   }
 
-  markRemoteStateUnknown(experimentId: string, error: string): Experiment {
+  markRemoteStateUnknown(experimentId: string, _error: string): Experiment {
     const experiment = this.getExperiment(experimentId);
     if (isConfirmedTerminal(experiment.status)) return experiment;
     const timestamp = this.timestamp();
@@ -550,69 +642,46 @@ export class OptimizationRuntime {
       status: 'UNKNOWN',
       validity: 'UNKNOWN',
       failure_category: 'UNKNOWN',
-      evaluation: experiment.evaluation ?? {
-        build: 'NOT_EXECUTED',
-        correctness: 'NOT_EXECUTED',
-        performance: 'NOT_EXECUTED',
-        details: { remote_error: error.slice(0, 16_384) },
-      },
+      last_control_diagnostic: { code: 'REMOTE_STATE_UNKNOWN', message: 'Runner 状态尚未确认，请核对原实验。' },
       ended_at: null,
       updated_at: timestamp,
     };
-    this.store.saveExperiment(unknown);
+    this.store.saveExperimentIfCurrent(experiment, unknown);
     return unknown;
   }
 
-  markRemoteExperimentNotFound(experimentId: string): Experiment {
-    const experiment = this.getExperiment(experimentId);
-    if (isConfirmedTerminal(experiment.status)) return experiment;
-    const timestamp = this.timestamp();
-    const failed: Experiment = {
-      ...experiment,
-      status: 'FAILED',
-      validity: 'INVALID',
-      failure_category: 'INFRASTRUCTURE_FAILURE',
-      evaluation: {
-        build: 'NOT_EXECUTED',
-        correctness: 'NOT_EXECUTED',
-        performance: 'NOT_EXECUTED',
-        details: { error_code: 'REMOTE_EXPERIMENT_NOT_FOUND' },
-      },
-      ended_at: timestamp,
-      updated_at: timestamp,
-    };
-    this.store.saveExperiment(failed);
-    this.recordHypothesisOutcome(failed);
-    return failed;
-  }
-
   failExperiment(input: FailExperimentInput): Experiment {
-    const experiment = this.requireRunningExperiment(input.experimentId);
+    const status = input.remoteStateUnknown ? 'UNKNOWN' : input.cancelled ? 'CANCELLED' : 'FAILED';
+    const experiment = input.expectedExperiment ?? this.getExperiment(input.experimentId);
+    if (experiment.experiment_id !== input.experimentId) throw new Error('experiment identity does not match expected snapshot');
+    const diagnosticCode = status === 'UNKNOWN' ? 'REMOTE_STATE_UNKNOWN' : status === 'CANCELLED' ? 'CANCELLED' : 'EXECUTION_FAILED';
+    if (experiment.status === status && experiment.last_control_diagnostic?.code === diagnosticCode &&
+        experiment.validity === (status === 'UNKNOWN' ? 'UNKNOWN' : 'INVALID') &&
+        experiment.failure_category === (status === 'UNKNOWN' ? 'UNKNOWN' : status === 'CANCELLED' ? 'CANCELLED' : 'INFRASTRUCTURE_FAILURE')) {
+      return experiment;
+    }
+    if (experiment.status !== 'RUNNING' && experiment.status !== 'PENDING') throw new Error(`experiment '${input.experimentId}' is already terminal (${experiment.status})`);
     const timestamp = this.timestamp();
-    const status = input.cancelled ? 'CANCELLED' : input.remoteStateUnknown ? 'UNKNOWN' : 'FAILED';
     const failed: Experiment = {
       ...experiment,
       status,
       validity: input.remoteStateUnknown ? 'UNKNOWN' : 'INVALID',
-      failure_category: input.cancelled ? 'CANCELLED' : input.remoteStateUnknown ? 'UNKNOWN' : 'INFRASTRUCTURE_FAILURE',
-      evaluation: {
-        build: 'NOT_EXECUTED',
-        correctness: 'NOT_EXECUTED',
-        performance: 'NOT_EXECUTED',
-        details: { error: input.error.slice(0, 16_384) },
-      },
+      failure_category: input.remoteStateUnknown ? 'UNKNOWN' : input.cancelled ? 'CANCELLED' : 'INFRASTRUCTURE_FAILURE',
+      last_control_diagnostic: status === 'UNKNOWN'
+        ? { code: 'REMOTE_STATE_UNKNOWN', message: 'Runner 状态尚未确认，请核对原实验。' }
+        : status === 'CANCELLED'
+          ? { code: 'CANCELLED', message: '实验执行已取消，请查看已有命令记录。' }
+          : { code: 'EXECUTION_FAILED', message: '实验执行失败，请查看关联任务诊断和已有命令记录。' },
       ended_at: input.remoteStateUnknown ? null : timestamp,
       updated_at: timestamp,
     };
-    this.store.saveExperiment(failed);
-    this.recordHypothesisOutcome(failed);
-    return failed;
+    return this.store.commitExperimentResult(experiment, failed, this.prepareHypothesisOutcome(failed));
   }
 
-  private recordHypothesisOutcome(experiment: Experiment, validation?: ValidationCycleResult, performance: PerformanceGateResult | null = null): void {
-    if (!isConfirmedTerminal(experiment.status) || experiment.type === 'DEVELOPMENT_FEEDBACK') return;
+  private prepareHypothesisOutcome(experiment: Experiment, validation?: ValidationCycleResult, performance: PerformanceGateResult | null = null): HypothesisOutcome | null {
+    if (!isConfirmedTerminal(experiment.status) || experiment.type === 'DEVELOPMENT_FEEDBACK') return null;
     const candidate = this.getCandidate(experiment.candidate_id);
-    if (!candidate.hypothesis_id) return;
+    if (!candidate.hypothesis_id) return null;
     const feedback = validation ? candidateEvaluationFeedback({
       validation: { ...validation, runner_status: {
         ...experiment,
@@ -624,18 +693,25 @@ export class OptimizationRuntime {
       experimentId: experiment.experiment_id,
       performance,
     }) : null;
+    // Keep previously persisted feedback reproducible when replaying a legacy
+    // invalid gate that was recorded with VALID experiment validity.
+    if (feedback && performance?.statistics?.verdict === 'INVALID' && experiment.validity === 'VALID') {
+      feedback.experiment_validity = experiment.validity;
+      feedback.performance_summary.classification = 'FORMAL';
+    }
     const assessment = feedback ? assessHypothesisOutcome(feedback) : { status: 'INCONCLUSIVE' as const, reason: `no complete evaluation feedback: ${experiment.failure_category ?? experiment.status}` };
-    const outcome: HypothesisOutcome = { schema_version: 1, outcome_id: `hypothesis-outcome:${experiment.experiment_id}`, hypothesis_id: candidate.hypothesis_id, task_id: experiment.task_id, candidate_id: candidate.candidate_id, experiment_id: experiment.experiment_id, ...assessment, failure_category: experiment.failure_category, feedback, recorded_at: this.timestamp() };
-    this.store.appendHypothesisOutcome(outcome);
+    return { schema_version: 1, outcome_id: `hypothesis-outcome:${experiment.experiment_id}`, hypothesis_id: candidate.hypothesis_id, task_id: experiment.task_id, candidate_id: candidate.candidate_id, experiment_id: experiment.experiment_id, ...assessment, failure_category: experiment.failure_category, feedback, recorded_at: this.timestamp() };
   }
 
-  private appendValidationFacts(
-    experimentId: string,
+  private prepareValidationFacts(
+    experiment: Experiment,
     validation: ValidationCycleResult,
     performance: PerformanceGateResult | null,
     namePrefix: string,
-  ): void {
-    const experiment = this.getExperiment(experimentId);
+    startSequence: number,
+  ): LocalExperimentFacts {
+    const experimentId = experiment.experiment_id;
+    const facts: LocalExperimentFacts = { commands: [], measurements: [] };
     const evaluatorTrace = experiment.type === 'DEVELOPMENT_FEEDBACK' ? null : structuredClone(experiment.evaluator);
     const commandFacts: Array<{ step: CommandExecution['step']; result: CommandRunResult }> = [
       { step: namePrefix ? 'REVALIDATION' : 'BUILD', result: validation.build },
@@ -648,9 +724,9 @@ export class OptimizationRuntime {
     }
     if (validation.performance) commandFacts.push({ step: namePrefix ? 'REVALIDATION' : 'PERFORMANCE', result: validation.performance });
 
-    let sequence = this.store.listCommandExecutions(experimentId).length;
+    let sequence = startSequence;
     for (const item of commandFacts) {
-      this.store.appendCommandExecution({
+      facts.commands.push({
         schema_version: OPTIMIZATION_DOMAIN_SCHEMA_VERSION,
         command_execution_id: this.id('command-execution'),
         experiment_id: experimentId,
@@ -665,6 +741,7 @@ export class OptimizationRuntime {
         duration_ms: item.result.duration_ms,
         exit_code: item.result.exit_code,
         stdout: item.result.stdout,
+        ...(item.result.stdout_truncated !== undefined ? { stdout_truncated: item.result.stdout_truncated } : {}),
         stderr: item.result.stderr,
         timeout_ms: item.result.timeout_ms,
         timed_out: item.result.timed_out,
@@ -674,7 +751,7 @@ export class OptimizationRuntime {
     }
 
     for (const result of validation.correctness_cases) {
-      this.appendMeasurement({
+      facts.measurements.push(this.prepareMeasurement(experiment, {
         experimentId,
         kind: 'CORRECTNESS_CASE',
         subjectId: prefixed(namePrefix, result.case_id),
@@ -684,10 +761,10 @@ export class OptimizationRuntime {
         unit: null,
         validity: result.status === 'INVALID' || result.status === 'NOT_EXECUTED' ? 'INVALID' : 'VALID',
         domainPayload: { status: result.status, parameters: result.parameters, error: result.error },
-      });
+      }));
     }
     for (const workload of performance?.workloads ?? []) {
-      workload.baseline_samples.forEach((value, index) => this.appendMeasurement({
+      workload.baseline_samples.forEach((value, index) => facts.measurements.push(this.prepareMeasurement(experiment, {
         experimentId,
         kind: 'PERFORMANCE_SAMPLE',
         subjectId: prefixed(namePrefix, workload.case_id),
@@ -697,8 +774,8 @@ export class OptimizationRuntime {
         unit: null,
         validity: 'VALID',
         domainPayload: { critical: workload.critical },
-      }));
-      workload.candidate_samples.forEach((value, index) => this.appendMeasurement({
+      })));
+      workload.candidate_samples.forEach((value, index) => facts.measurements.push(this.prepareMeasurement(experiment, {
         experimentId,
         kind: 'PERFORMANCE_SAMPLE',
         subjectId: prefixed(namePrefix, workload.case_id),
@@ -708,13 +785,13 @@ export class OptimizationRuntime {
         unit: null,
         validity: 'VALID',
         domainPayload: { critical: workload.critical },
-      }));
+      })));
       for (const [metric, value] of [
         ['baseline_median', workload.baseline_median],
         ['candidate_median', workload.candidate_median],
         ['speedup', workload.speedup],
       ] as const) {
-        this.appendMeasurement({
+        facts.measurements.push(this.prepareMeasurement(experiment, {
           experimentId,
           kind: 'OBSERVATION',
           subjectId: prefixed(namePrefix, workload.case_id),
@@ -724,12 +801,13 @@ export class OptimizationRuntime {
           unit: metric === 'speedup' ? 'ratio' : null,
           validity: 'VALID',
           domainPayload: { metric, critical: workload.critical, regression: workload.regression },
-        });
+        }));
       }
     }
+    return facts;
   }
 
-  private appendMeasurement(input: {
+  private prepareMeasurement(experiment: Experiment, input: {
     experimentId: string;
     kind: Measurement['kind'];
     subjectId: string;
@@ -740,7 +818,6 @@ export class OptimizationRuntime {
     validity: Measurement['validity'];
     domainPayload: Record<string, unknown>;
   }): Measurement {
-    const experiment = this.getExperiment(input.experimentId);
     const measurement: Measurement = {
       schema_version: OPTIMIZATION_DOMAIN_SCHEMA_VERSION,
       measurement_id: this.id('measurement'),
@@ -756,7 +833,6 @@ export class OptimizationRuntime {
       domain_payload: input.domainPayload,
       recorded_at: this.timestamp(),
     };
-    this.store.appendMeasurement(measurement);
     return measurement;
   }
 
@@ -782,8 +858,35 @@ function prefixed(prefix: string, name: string): string {
   return prefix ? `${prefix}.${name}` : name;
 }
 
-function isConfirmedTerminal(status: Experiment['status']): boolean {
+function isConfirmedTerminal(status: Experiment['status']): status is RunnerTerminalFacts['status'] {
   return status === 'SUCCEEDED' || status === 'FAILED' || status === 'CANCELLED';
+}
+
+function terminalRunnerFacts(status: ExperimentStatusResponse): RunnerTerminalFacts {
+  if (!isConfirmedTerminal(status.status)) throw new Error('Runner terminal facts require a confirmed terminal status');
+  return { status: status.status, validity: status.validity, failure_category: status.failure_category,
+    failure: structuredClone(status.failure), observed_context: structuredClone(status.observed_context),
+    started_at: status.started_at, ended_at: status.ended_at };
+}
+
+/** The Runner records terminal state just before its FIFO lease is released. */
+function mergeTerminalContext(previous: Record<string, unknown> | null, incoming: Record<string, unknown> | null): 'same' | 'released' | 'conflict' {
+  if (isDeepStrictEqual(previous, incoming)) return 'same';
+  if (!previous || !incoming) return 'conflict';
+  const { runner_queue: oldQueue, ...oldContext } = previous;
+  const { runner_queue: newQueue, ...newContext } = incoming;
+  if (!isDeepStrictEqual(oldContext, newContext) || !oldQueue || !newQueue ||
+      typeof oldQueue !== 'object' || typeof newQueue !== 'object' || Array.isArray(oldQueue) || Array.isArray(newQueue)) return 'conflict';
+  const { released_at: oldRelease, ...oldRest } = oldQueue as Record<string, unknown>;
+  const { released_at: newRelease, ...newRest } = newQueue as Record<string, unknown>;
+  if (!isDeepStrictEqual(oldRest, newRest)) return 'conflict';
+  if (oldRelease === null && typeof newRelease === 'string' && Number.isFinite(Date.parse(newRelease))) return 'released';
+  if (typeof oldRelease === 'string' && newRelease === null) return 'same'; // A stale poll cannot revoke a recorded release.
+  return 'conflict';
+}
+
+function withReleasedQueue(previous: Record<string, unknown> | null, incoming: Record<string, unknown>): Record<string, unknown> {
+  return { ...previous, runner_queue: structuredClone(incoming.runner_queue) };
 }
 
 function sameFact(left: CommandExecution | Measurement, right: CommandExecution | Measurement): boolean {
@@ -848,7 +951,8 @@ function validationFailure(
   if (validation.performance && !validation.performance.ok) return 'EVALUATOR_FAILURE';
   if (performance && !performance.passed) {
     if (performance.statistics?.verdict === 'INCONCLUSIVE' || performance.statistics?.verdict === 'INVALID') return null;
-    return performance.workloads.some((item) => item.regression) ? 'PERFORMANCE_REGRESSION' : 'PERFORMANCE_TARGET_NOT_MET';
+    return performance.statistics?.comparison === 'REGRESSED' || performance.workloads.some((item) => item.regression)
+      ? 'PERFORMANCE_REGRESSION' : 'PERFORMANCE_TARGET_NOT_MET';
   }
   return null;
 }

@@ -11,6 +11,8 @@ import { ValidationTestCode, testProgramFile } from './ValidationTestCode';
 import { ValidationTrialProgress, TRIAL_TERMINAL_STATUSES, type TrialProgressState, type TrialSubmission } from './ValidationTrialProgress';
 import { ValidationReviewPanel } from './ValidationReviewPanel';
 import { ValidationQualityEditor, ValidationQualitySummary } from './ValidationQualityEditor';
+import { useTrialRequest } from './useTrialRequest';
+import { TrialRequestRecovery } from './TrialRequestRecovery';
 import type { ValidationQualityResult } from '../../src/contracts/validation-quality';
 import type { PerformanceCalibration } from '../../src/contracts/performance-statistics';
 import { parseValidationInputs } from '../../src/evaluator/validation-inputs';
@@ -31,8 +33,10 @@ interface TrialResult extends TrialProgressState {
   trial: TrialProgressState['trial'] & { evaluator_digest: string; test_plan?: ValidationAssetDraft['test_plan']; mode?: string };
   status: TrialProgressState['status'] & { failure?: { message: string } | null };
   commands: Array<{ step: string; command: string; args: string[]; exit_code: number | null; stdout: string; stderr: string; resource_context?: unknown }>;
+  measurements?: Array<{ kind: string }>;
   summary: { quality?: ValidationQualityResult; calibration?: PerformanceCalibration; correctness: { planned: number; passed: number; failed: number; missing: string[] };
     performance: { planned: number; measured: number; missing: string[] };
+    issues?: string[];
     comparisons?: Array<{ workload_id: string; input_id?: string; profile_name?: string; threads?: number; cpu_set?: string; numa_node?: number; omp_proc_bind?: string; baseline_median: number | null; candidate_median: number | null; speedup: number | null; baseline_samples: number[]; candidate_samples: number[] }> };
   passed: boolean;
 }
@@ -59,7 +63,9 @@ export function ValidationAssetsEditor({ projectId, packageId, version, targetId
   const [step, setStep] = useState<'conditions' | 'code' | 'run'>('conditions');
   const [trialId, setTrialId] = useState('');
   const [trial, setTrial] = useState<TrialResult | null>(null);
+  const [trialRefresh, setTrialRefresh] = useState(0);
   const [trialSubmission, setTrialSubmission] = useState<TrialSubmission | null>(null);
+  const trialRequest = useTrialRequest(projectId, packageId, version, targetId, 'VALIDATION_DRAFT');
   const [showFiles, setShowFiles] = useState(false);
   const [expandedCode, setExpandedCode] = useState<'correctness' | 'performance' | null>(null);
   const [trialFiles, setTrialFiles] = useState<ValidationSourceFile[] | null>(null);
@@ -174,7 +180,7 @@ export function ValidationAssetsEditor({ projectId, packageId, version, targetId
       } catch (error) { if (active) { setFeedback({ text: `读取试跑结果失败，将自动重试：${(error as Error).message}`, bad: true }); timeout = setTimeout(() => void poll(), 5000); } }
     }
     void poll(); return () => { active = false; if (timeout) clearTimeout(timeout); };
-  }, [projectId, trialId]);
+  }, [projectId, trialId, trialRefresh]);
   async function run(label: string, work: () => Promise<void>) { setWorking(label); setFeedback(null); try { await work(); } catch (error) { setFeedback({ text: (error as Error).message, bad: true }); } finally { setWorking(''); } }
   function change(patch: Partial<Editable>) {
     const current = editing.current.form;
@@ -263,9 +269,11 @@ export function ValidationAssetsEditor({ projectId, packageId, version, targetId
     try {
       await prepare();
       setTrialSubmission(current => current && ({ ...current, message: '正在创建试运行，固定源码、测试条件与比较基线…' }));
+      const requestId = trialRequest.begin();
       const result = await request<{ trial_id: string }>(`/v1/projects/${encodeURIComponent(projectId)}/validation-trials`, 'POST', {
-        package_id: packageId, package_version: version, target_id: targetId, mode, expected_digest: draft?.evaluator_digest });
+        package_id: packageId, package_version: version, target_id: targetId, mode, expected_digest: draft?.evaluator_digest }, undefined, { 'idempotency-key': requestId });
       setTrial(null); setTrialId(result.trial_id); setStep('run');
+      trialRequest.clear(requestId);
       setFeedback({ text: `已提交${mode === 'calibration' ? 'A/A 同产物校准' : mode === 'comparison' ? '两库对比' : '正确性'}试运行。下方持续更新编译、资源执行与测试结果。`, bad: false });
     } finally { setTrialSubmission(null); }
   }
@@ -310,6 +318,7 @@ export function ValidationAssetsEditor({ projectId, packageId, version, targetId
     {(dirty || hasPendingPrompts || hasPendingScratch) && <div className="config-state" role="status"><span>有未保存的测试修改或生成提示词{hasPendingScratch ? '；部分输入尚未应用' : ''}</span><button type="button" className="text-btn" disabled={!!working} onClick={() => void run('discard', discardChanges)}>放弃测试修改并重新读取</button></div>}
     {conflict && <div role="alert"><Feedback bad text="服务器上的测试方案已更新或已启用，未保存的内容仍在。保存时会检查原版本，避免覆盖他人的修改；请先查看并记录内容，之后选择放弃测试修改并重新读取。" /></div>}
     <div className="test-preparation-tabs" role="tablist" aria-label="测试准备步骤">{[['conditions', '1 测试条件'], ['code', '2 测试代码'], ['run', '3 试运行与对比']].map(([id, title]) => <button key={id} type="button" role="tab" aria-selected={step === id} onClick={() => setStep(id as typeof step)}>{title}</button>)}</div>
+    <TrialRequestRecovery requestState={trialRequest} label="试跑" sending={!!trialSubmission} onFound={id => { setTrial(null); setTrialId(id); setStep('run'); }} onMessage={(text, bad = false) => setFeedback({ text, bad })} />
     {feedback && <Feedback text={feedback.text} bad={feedback.bad} />}
     {generation && <div className={`validation-generation ${generation.status === 'NEEDS_INPUT' || generation.status === 'FAILED' ? 'needs-input' : ''}`} aria-live="polite">
       <div className="test-section-heading"><strong>{generationActive ? generation.purpose === 'CORRECTNESS_PLAN' ? 'AI 正在起草正确性方案' : 'AI 正在生成测试代码' : { SUCCEEDED: generation.proposal ? '方案已起草 · 待你采用' : '生成完成 · 待试运行', NEEDS_INPUT: '需要补充测试条件', FAILED: '生成失败', CANCELLED: '生成已取消', INTERRUPTED: '生成已中断', RUNNING: '正在生成', CANCELLING: '正在取消' }[generation.status]}</strong><span>{elapsed} 秒</span></div>
@@ -378,19 +387,21 @@ export function ValidationAssetsEditor({ projectId, packageId, version, targetId
       </>}
       {step === 'run' && <><div className="test-run-summary"><strong>本次执行条件</strong><p>{form.test_plan.execution_matrix ? `${form.test_plan.execution_matrix.thread_counts.join(' / ')} 线程 · ${form.test_plan.execution_matrix.profiles.length} 组绑核方案` : `CPU ${form.test_plan.resources.cpu_set || '待设置'} · NUMA ${form.test_plan.resources.numa_node}`} · {form.test_plan.sampling.warmup_count} 次预热 · 每端 {form.test_plan.sampling.sample_count} 次采样 · 随机种子 {form.test_plan.seed}</p><p>{form.cases.length} 个正确性用例，{form.workloads.length} 个性能输入；线程与绑核条件按第 1 步逐组执行。</p></div>
         <div className="form-actions">
-          <button type="button" disabled={dirty || hasPendingScratch || trialActive || !!trialSubmission} onClick={() => void run('trial', () => runTrial('correctness'))}>{trialSubmission?.mode === 'correctness' ? '正在提交正确性试运行…' : '仅试运行正确性测试'}</button>
-          <button type="button" className="primary" disabled={dirty || hasPendingScratch || trialActive || !!trialSubmission} onClick={() => void run('trial', () => runTrial('comparison'))}>{trialSubmission?.mode === 'comparison' ? '正在提交两库对比…' : '在 Runner 上试运行两库对比'}</button>
-          <button type="button" disabled={dirty || hasPendingScratch || trialActive || !!trialSubmission} onClick={() => void run('trial', () => runTrial('calibration'))}>运行 A/A 测量校准</button>
+          <button type="button" disabled={dirty || hasPendingScratch || trialActive || !!trialSubmission || !!trialRequest.pending || !!trialRequest.storageError} onClick={() => void run('trial', () => runTrial('correctness'))}>{trialSubmission?.mode === 'correctness' ? '正在提交正确性试运行…' : '仅试运行正确性测试'}</button>
+          <button type="button" className="primary" disabled={dirty || hasPendingScratch || trialActive || !!trialSubmission || !!trialRequest.pending || !!trialRequest.storageError} onClick={() => void run('trial', () => runTrial('comparison'))}>{trialSubmission?.mode === 'comparison' ? '正在提交两库对比…' : '在 Runner 上试运行两库对比'}</button>
+          <button type="button" disabled={dirty || hasPendingScratch || trialActive || !!trialSubmission || !!trialRequest.pending || !!trialRequest.storageError} onClick={() => void run('trial', () => runTrial('calibration'))}>运行 A/A 测量校准</button>
           <button type="button" disabled={dirty} onClick={() => void run('download', () => downloadPackage())}>下载完整测试包</button>
         </div>
         <p className="hint">A/A 校准用当前构建的同一个产物作为两端，检查测量偏差与区间宽度。先在测试条件选择「重复测量」并保存；校准不替代两库对比试跑。</p>
         {trialSubmission && <div className="validation-trial" role="status"><ValidationTrialProgress submission={trialSubmission} /></div>}
         {(dirty || hasPendingScratch) && <div className="form-actions"><p className="hint">有未保存的测试条件或代码，请先应用并保存。</p><button type="button" onClick={() => void run('save', async () => { await save(); })}>保存测试方案草稿</button></div>}
         {trialId && !trialSubmission && <div className="validation-trial" role="status"><ValidationTrialProgress trial={trial} /><p className="hint">试跑 ID：{trialId}。结果对应测试版本 {trial?.trial.evaluator_digest.slice(0, 12) ?? '读取中'}；开发试运行不授予正式实验资格。</p>{trial?.trial.evaluator_digest !== draft?.evaluator_digest && trial && <p className="hint">当前编辑版本已变化，下方仍保留原版本的结果。</p>}<button type="button" onClick={() => void run('view', async () => { const data = await request<{ files: ValidationSourceFile[] }>(`/v1/projects/${projectId}/validation-trials/${encodeURIComponent(trialId)}/files`); setTrialFiles(data.files); })}>查看本次测试代码</button><button type="button" onClick={() => void run('download', () => downloadPackage(true))}>下载本次实际使用的测试包</button>{trial?.status.failure && <Feedback text={trial.status.failure.message} bad />}
-          {trial && <><p>正确性：{trial.summary.correctness.passed}/{trial.summary.correctness.planned} 通过；性能：{trial.summary.performance.measured}/{trial.summary.performance.planned} 个有效样本。</p>{!!trial.summary.comparisons?.length && <div className="test-table-scroll"><table><thead><tr><th>输入</th><th>运行条件</th><th>基线中位耗时（秒）</th><th>当前库中位耗时（秒）</th><th>加速比</th></tr></thead><tbody>{trial.summary.comparisons.map(item => <tr key={item.workload_id}><td>{item.input_id ?? item.workload_id}</td><td>{item.threads ? <><strong>{item.profile_name} · {item.threads} 线程</strong><small className="comparison-resources">CPU {item.cpu_set} · NUMA {item.numa_node}{item.omp_proc_bind ? ` · ${item.omp_proc_bind}` : ''}</small></> : '见本次执行记录'}</td><td>{item.baseline_median?.toPrecision(6) ?? '样本未齐'}</td><td>{item.candidate_median?.toPrecision(6) ?? '样本未齐'}</td><td>{item.speedup?.toFixed(3) ?? '—'}{item.speedup !== null ? '×' : ''}</td></tr>)}</tbody></table><details><summary>查看原始性能样本</summary><pre>{JSON.stringify(trial.summary.comparisons, null, 2)}</pre></details></div>}{(trial.summary.correctness.missing.length > 0 || trial.summary.performance.missing.length > 0) && <p className="hint">缺失测量：{[...trial.summary.correctness.missing, ...trial.summary.performance.missing].join('、')}</p>}{trial.commands.map((item, index) => <details key={index} open={item.exit_code !== 0}><summary>{item.step} · 退出码 {item.exit_code ?? '未知'}</summary><pre>{item.command} {item.args.join(' ')}{'\n'}{item.stdout}{item.stderr ? `\n[stderr]\n${item.stderr}` : ''}</pre>{item.resource_context !== undefined && <details><summary>实际资源执行记录</summary><pre>{JSON.stringify(item.resource_context, null, 2)}</pre></details>}</details>)}{trial.passed && <p className="hint">{trial.trial.mode === 'comparison' ? '试运行通过。请在下方审阅并启用这版测试方案，随后即可运行前检查。' : trial.trial.mode === 'calibration' ? '同产物校准已执行，偏差与区间见校准分析。下一步仍需两库对比试跑。' : '正确性试运行通过。接下来试运行两库对比，确认性能代码与基线可用。'}</p>}</>}
+          {trial?.status.status === 'UNKNOWN' && <><p className="hint">原试跑可能仍在占用机器，请先核对原作业，再决定是否发起新的试跑。</p><button type="button" onClick={() => { setTrial(null); setTrialRefresh(value => value + 1); }}>核对原试跑状态</button></>}
+          {trial && <><p>正确性：{trial.summary.correctness.passed}/{trial.summary.correctness.planned} 通过；性能：{trial.summary.performance.measured}/{trial.summary.performance.planned} 个有效样本。</p>{!!trial.summary.comparisons?.length && <div className="test-table-scroll"><table><thead><tr><th>输入</th><th>运行条件</th><th>基线中位耗时（秒）</th><th>当前库中位耗时（秒）</th><th>加速比</th></tr></thead><tbody>{trial.summary.comparisons.map(item => <tr key={item.workload_id}><td>{item.input_id ?? item.workload_id}</td><td>{item.threads ? <><strong>{item.profile_name} · {item.threads} 线程</strong><small className="comparison-resources">CPU {item.cpu_set} · NUMA {item.numa_node}{item.omp_proc_bind ? ` · ${item.omp_proc_bind}` : ''}</small></> : '见本次执行记录'}</td><td>{item.baseline_median?.toPrecision(6) ?? '样本未齐'}</td><td>{item.candidate_median?.toPrecision(6) ?? '样本未齐'}</td><td>{item.speedup?.toFixed(3) ?? '—'}{item.speedup !== null ? '×' : ''}</td></tr>)}</tbody></table><details><summary>查看原始性能样本</summary><pre>{JSON.stringify(trial.measurements?.filter(item => item.kind === 'PERFORMANCE_SAMPLE') ?? [], null, 2)}</pre></details></div>}{(trial.summary.correctness.missing.length > 0 || trial.summary.performance.missing.length > 0) && <p className="hint">缺失测量：{[...trial.summary.correctness.missing, ...trial.summary.performance.missing].join('、')}</p>}{trial.commands.map((item, index) => <details key={index} open={item.exit_code !== 0}><summary>{item.step} · 退出码 {item.exit_code ?? '未知'}</summary><pre>{item.command} {item.args.join(' ')}{'\n'}{item.stdout}{item.stderr ? `\n[stderr]\n${item.stderr}` : ''}</pre>{item.resource_context !== undefined && <details><summary>实际资源执行记录</summary><pre>{JSON.stringify(item.resource_context, null, 2)}</pre></details>}</details>)}{trial.passed && <p className="hint">{trial.trial.mode === 'comparison' ? '试运行通过。请在下方审阅并启用这版测试方案，随后即可运行前检查。' : trial.trial.mode === 'calibration' ? '同产物校准已执行，偏差与区间见校准分析。下一步仍需两库对比试跑。' : '正确性试运行通过。接下来试运行两库对比，确认性能代码与基线可用。'}</p>}</>}
+          {!!trial?.summary.issues?.length && <div role="alert" className="notice compact"><strong>试运行测量不能用于审阅</strong><p>{trial.summary.issues.join('；')}。请检查原始测量和执行记录，修复后重新试跑。</p></div>}
         </div>}
         {trial && <ValidationQualitySummary quality={trial.summary.quality} />}
-        {trial?.summary.calibration && <div className="calibration-summary"><strong>A/A 同产物校准：{trial.summary.calibration.status === 'COMPATIBLE_WITH_EQUALITY' ? '区间兼容 1×' : trial.summary.calibration.status === 'BIAS_DETECTED' ? '检测到测量偏差，请调查计时与运行环境' : '样本未齐或不足'}</strong>
+        {trial?.summary.calibration && <div className="calibration-summary"><strong>A/A 同产物校准：{trial.summary.calibration.status === 'COMPATIBLE_WITH_EQUALITY' ? '区间兼容 1×' : trial.summary.calibration.status === 'BIAS_DETECTED' ? '检测到测量偏差，请调查计时与运行环境' : trial.summary.calibration.status === 'INVALID' ? '样本无效或不完整，请检查原始测量' : '有效样本不足'}</strong>
           <p>{trial.summary.calibration.note}</p>{trial.summary.calibration.statistics.overall_interval && <p>总体区间：{trial.summary.calibration.statistics.overall_interval.lower.toFixed(4)}× ～ {trial.summary.calibration.statistics.overall_interval.upper.toFixed(4)}×</p>}
           <details><summary>查看 A/A 校准原始分析</summary><pre>{JSON.stringify(trial.summary.calibration, null, 2)}</pre></details></div>}
         <ValidationReviewPanel url={url} draft={draft!} dirty={dirty || hasPendingScratch} refreshKey={`${trialId}/${trial?.status.status}/${draft?.evaluator_digest}/${reviewRequest}`} onApproved={reviewed} />

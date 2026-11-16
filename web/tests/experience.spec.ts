@@ -3,8 +3,10 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { test, expect, type Page } from '@playwright/test';
 import { startWebFixture, repositoryRoot } from '../../tests/web-fixture.js';
-import { initialOptimizationWorkflowRecord } from '../../src/workflow/optimization-workflow.js';
+import { finishWorkflowExecution, initialOptimizationWorkflowRecord } from '../../src/workflow/optimization-workflow.js';
+import { OptimizationRuntime } from '../../src/core/optimization-runtime.js';
 import { seedBlockedValidation } from '../../tests/validation-recovery-fixture.js';
+import { seedApprovalFacts } from '../../tests/workflow-approval-fixture.js';
 
 let fixture: Awaited<ReturnType<typeof startWebFixture>>;
 test.beforeEach(async () => { fixture = await startWebFixture(); });
@@ -302,6 +304,7 @@ test('task draft restores after close and refresh, advanced validation reveals h
   await page.getByRole('button', { name: '创建优化任务', exact: true }).click();
   let dialog = page.getByRole('dialog', { name: '创建优化任务' });
   await expect(dialog.getByLabel('运行时间（分钟）')).not.toBeVisible();
+  await dialog.getByLabel('允许修改的源码文件或目录').fill('kernel.c');
   await dialog.getByLabel('执行机器', { exact: true }).selectOption(second.machine_id);
   await dialog.locator('summary').filter({ has: page.getByText('高级设置', { exact: true }) }).click();
   await dialog.getByLabel('运行时间（分钟）').fill('25');
@@ -320,6 +323,7 @@ test('task draft restores after close and refresh, advanced validation reveals h
   await page.getByRole('button', { name: '创建优化任务', exact: true }).click();
   dialog = page.getByRole('dialog', { name: '创建优化任务' });
   await expect(dialog.getByLabel('执行机器', { exact: true })).toHaveValue(second.machine_id);
+  await expect(dialog.getByLabel('允许修改的源码文件或目录')).toHaveValue('kernel.c');
   await expect(page.locator('.composer-actions')).toContainText('25 分钟 · 3 个候选');
   await dialog.getByRole('button', { name: '运行前检查', exact: true }).click();
   await expect(dialog.getByRole('alert')).toContainText('所选示例机器离线');
@@ -366,6 +370,42 @@ test('invalid experimental evidence remains distinct from correctness, approval 
   }
   expect(f.modelRequests.inference).toBe(0);
   expect(f.store.listExperiments(seeded.candidate.task_id)).toHaveLength(1);
+});
+
+test('unconfirmed cancellation remains recoverable in the API and task page', async ({ page }) => {
+  const f = fixture; const seeded = await seedBlockedValidation(f);
+  const record = f.service.get(seeded.workflowId)!;
+  const runtime = new OptimizationRuntime(f.store);
+  const experiment = runtime.startExperiment({ taskId: record.optimization_task_id!, candidateId: seeded.candidate.candidate_id, type: 'FORMAL_EVALUATION' });
+  runtime.failExperiment({ experimentId: experiment.experiment_id, error: 'Runner 未确认停止', cancelled: true, remoteStateUnknown: true });
+  // A legacy UNKNOWN record may contain historical NOT_EXECUTED placeholders;
+  // keep the bytes but do not display them as confirmed facts.
+  const legacy = f.store.getExperiment(experiment.experiment_id)!;
+  expect(legacy.evaluation).toBeNull();
+  legacy.evaluation = { build: 'NOT_EXECUTED', correctness: 'NOT_EXECUTED', performance: 'NOT_EXECUTED' };
+  f.store.saveExperiment(legacy);
+  const task = runtime.getTask(record.optimization_task_id!);
+  f.store.saveOptimizationTask({ ...task, status: 'RUNNING' });
+  Object.assign(record, { status: 'GENERATING', experiment_id: experiment.experiment_id, candidate_evaluation_feedback: null,
+    candidate_evaluation_decision: null, stop_reason: undefined });
+  f.store.saveOptimizationWorkflowJson(record.workflow_id, JSON.stringify(record));
+  finishWorkflowExecution(f.store, record.workflow_id, task.task_id, { status: 'INTERRUPTED', error: 'Runner 尚未确认停止，请核对原实验。',
+    progress: { phase: 'INTERRUPTED', last_event: 'Runner 尚未确认停止，请核对原实验。' } }, value => value);
+  expect(f.store.getOptimizationTask(task.task_id)?.status).toBe('INTERRUPTED');
+  const result = await fetch(`${f.url}/v1/workflows/${encodeURIComponent(record.workflow_id)}`, { headers: { authorization: `Bearer ${f.token}` } });
+  expect(result.status).toBe(200);
+  expect((await result.json() as { workflow: { status: string } }).workflow.status).toBe('INTERRUPTED');
+  await login(page);
+  await page.goto(f.url + '/#/tasks/' + encodeURIComponent(record.workflow_id));
+  await expect(page.locator('.page-heading .badge')).toContainText('已中断，可继续');
+  await expect(page.getByLabel('验证与交付状态')).toContainText('待核对');
+  await page.locator('summary').filter({ hasText: '实验记录' }).click();
+  const lastExperiment = page.locator('.evidence-disclosure table tbody tr').last();
+  await expect(lastExperiment.locator('td').nth(3)).toHaveText('待核对');
+  await expect(lastExperiment.locator('td').nth(4)).toHaveText('待核对');
+  expect(f.store.getExperiment(experiment.experiment_id)?.evaluation?.correctness).toBe('NOT_EXECUTED');
+  await expect(page.locator('.agent-session')).toContainText('继续时会恢复工作区，并核对已有 Runner 实验');
+  await expect(page.locator('main')).not.toContainText('已取消');
 });
 
 test('an interrupted delivery can be checked in the page without merging when verification is no longer valid', async ({ page }) => {
@@ -425,23 +465,13 @@ test('an interrupted delivery can be checked in the page without merging when ve
 
 test('a stale review status does not offer delivery when the latest recorded verification is invalid', async ({ page }) => {
   const f = fixture;
-  const seeded = await seedBlockedValidation(f);
-  const original = f.store.getExperiment(seeded.experiment.experiment_id)!;
-  const timestamp = new Date(Date.now() + 10_000).toISOString();
-  const valid = { ...original, status: 'SUCCEEDED' as const, validity: 'VALID' as const, failure_category: null,
-    created_at: timestamp, updated_at: timestamp, ended_at: timestamp,
-    observed_context: { machine: { machine_identity_sha256: 'a'.repeat(64) }, resource_policy: { validity: 'VALID' } },
-    evaluation: { build: 'PASSED' as const, correctness: 'PASSED' as const, performance: 'NOT_EXECUTED' as const,
-      correctness_coverage: { planned: 1, executed: 1, passed: 1, failed: 0, complete: true } } };
-  f.store.createExperiment({ ...valid, experiment_id: 'experiment:z-ui-formal', type: 'FORMAL_EVALUATION' });
-  f.store.createExperiment({ ...valid, experiment_id: 'experiment:a-ui-revalidation', type: 'REVALIDATION' });
+  const seeded = await seedBlockedValidation(f, true);
+  const facts = seedApprovalFacts(f, seeded.workflowId);
   const workflow = f.service.get(seeded.workflowId)!;
-  workflow.status = 'WAITING_APPROVAL'; workflow.candidate_evaluation_feedback = null; workflow.candidate_evaluation_decision = null;
-  f.store.saveOptimizationWorkflowJson(workflow.workflow_id, JSON.stringify(workflow));
   await login(page);
   await page.goto(f.url + '/#/tasks/' + encodeURIComponent(workflow.workflow_id));
   await expect(page.getByRole('button', { name: '审阅与批准', exact: true })).toBeVisible();
-  const repeated = f.store.getExperiment('experiment:a-ui-revalidation')!;
+  const repeated = f.store.getExperiment(facts.repeated.experiment_id)!;
   f.store.createExperiment({ ...repeated, experiment_id: 'experiment:later-ui-invalid', validity: 'INVALID', failure_category: 'EVALUATOR_FAILURE' });
   await page.reload();
   await expect(page.getByText('需要先核对当前验证记录', { exact: true })).toBeVisible();
@@ -451,6 +481,38 @@ test('a stale review status does not offer delivery when the latest recorded ver
   expect(f.git('rev-parse', 'HEAD')).toBe(seeded.workspace.baseline_commit);
   expect(f.store.getCandidateApproval(seeded.candidate.candidate_id)).toBeNull();
   expect(f.store.getExperiment(repeated.experiment_id)).toEqual(repeated);
+});
+
+test('legacy point estimates remain visible without offering a new approval', async ({ page }) => {
+  const f = fixture;
+  const seeded = await seedBlockedValidation(f, true);
+  seedApprovalFacts(f, seeded.workflowId, { statisticalGate: false });
+  await login(page);
+  await page.goto(f.url + '/#/tasks/' + encodeURIComponent(seeded.workflowId));
+  const report = page.locator('.customer-report-summary');
+  await expect(report).toContainText('原实验通过旧版评价口径');
+  await expect(report).toContainText('确认新版测试方案');
+  await expect(page.getByRole('button', { name: '审阅与批准', exact: true })).toHaveCount(0);
+  await expect(page.getByText('尚不满足当前批准条件', { exact: true })).toBeVisible();
+  await expect(page.getByLabel('验证与交付状态')).toContainText('待补充批准依据');
+  fs.mkdirSync(screenshots, { recursive: true });
+  await page.screenshot({ path: path.join(screenshots, 'fixture-legacy-statistics.png'), fullPage: true });
+  expect(f.store.getCandidateApproval(seeded.candidate.candidate_id)).toBeNull();
+  expect(f.modelRequests.inference).toBe(0);
+});
+
+test('a missing Runner plan explains why new approval is unavailable', async ({ page }) => {
+  const f = fixture;
+  const seeded = await seedBlockedValidation(f, true);
+  const facts = seedApprovalFacts(f, seeded.workflowId);
+  const experiment = f.store.getExperiment(facts.repeated.experiment_id)!;
+  delete experiment.declared_context.runner_execution_plan;
+  f.store.saveExperiment(experiment);
+  await login(page);
+  await page.goto(f.url + '/#/tasks/' + encodeURIComponent(seeded.workflowId));
+  await expect(page.locator('.customer-report-summary')).toContainText('缺少原始 Runner 执行计划');
+  await expect(page.getByRole('button', { name: '审阅与批准', exact: true })).toHaveCount(0);
+  expect(f.store.getCandidateApproval(seeded.candidate.candidate_id)).toBeNull();
 });
 
 test('task filters survive refresh and detail navigation without surfacing raw identifiers by default', async ({ page }) => {
@@ -504,9 +566,9 @@ test('execution view explains a real-shaped queue snapshot, summarizes recent to
   await expect(page.getByRole('button', { name: '取消任务', exact: true })).toBeVisible();
   await expect(page.getByLabel('最近进展').getByRole('button')).toHaveCount(2);
   await expect(page.getByLabel('Agent 过程记录')).not.toBeVisible();
-  await page.locator('summary').filter({ has: page.getByText('完整过程记录', { exact: true }) }).click();
+  await page.locator('summary').filter({ has: page.getByText('过程记录', { exact: true }) }).click();
   await expect(page.getByLabel('Agent 过程记录')).toBeVisible();
-  await page.locator('summary').filter({ has: page.getByText('完整过程记录', { exact: true }) }).click();
+  await page.locator('summary').filter({ has: page.getByText('过程记录', { exact: true }) }).click();
   await page.evaluate(() => window.scrollTo(0, 0));
   await page.screenshot({ path: path.join(screenshots, 'fixture-running-task.png') });
   await page.setViewportSize({ width: 1280, height: 800 }); await noOverflow(page);

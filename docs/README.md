@@ -9,8 +9,11 @@
 | 阅读目的 | 当前文档 |
 | --- | --- |
 | 当前调用链、状态所有权、目标模块边界与迁移条件 | [系统架构与演进边界](architecture/corepilot-system.md) |
+| Runner 数据库身份、兼容旧任务及恢复保护范围 | [Runner 数据库身份与恢复](architecture/runner-store-identity.md) |
 | 下一阶段深度改进、优先级与验收标准 | [性能工程清单](roadmap/performance-depth.md) |
+| 历史技术评审整改记录 | 原记录可在 Git 版本历史中查阅，当前工作区未包含该文件 |
 | 测试辨别力、Runner 排队、统计区间、A/A 校准与源码复现 | [性能可信度与复现](guides/performance-assurance.md) |
+| 不连接服务核验证据归档完整性与身份关联 | [离线核验证据归档](guides/evidence-verification.md) |
 | 目录职责、文件保留/清理和工程检查 | [仓库结构与维护](development/repository-layout.md) |
 | 贡献流程和本地验证 | [贡献指南](../CONTRIBUTING.md) |
 | 网页使用、CLI 互通、Linux 常驻部署和备份 | [网页工作台指南](guides/web-workbench.md) |
@@ -40,7 +43,7 @@
 - 以审批记录判断当前 approved result；保留冻结时的 FROZEN/NOT_REQUESTED snapshot 与历史 FAILED Task/Workflow，不回写历史。
 - 区分 Development、Formal、Revalidation、Owner Qualification、Human Approval 与 merge/delivery；`ACCEPTED` outcome 不是 Owner Approval。
 - 区分 Package qualification 记录与当前实际强制执行的 Evaluator qualification gate。
-- 区分统计版本：历史 gate v2 缺 `ci_lower` 时使用 ratio；新方案显式启用 gate v3 配对分块 bootstrap。配置 0.95 本身不代表已有区间，历史结果保持原含义。
+- 区分统计版本：历史 gate v2 缺 `ci_lower` 时使用 ratio；旧统计方案使用 gate v3，新方案显式启用 gate v4 配对分块 bootstrap。配置 0.95 本身不代表已有区间，历史结果保持原含义。
 
 C002 的首次 Formal 4.6976×、独立复验 4.5867×、两次 19/19 PASS 和 APPROVED 均有记录；C001 来自 Pi、C002 repair 来自 Codex，后续阶段由操作脚本衔接，尚未 merge/delivery。不要把它表述成从单条命令全自动完成并交付的 Workflow。
 

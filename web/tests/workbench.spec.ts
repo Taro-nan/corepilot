@@ -13,6 +13,7 @@ import { seedApprovalFacts } from '../../tests/workflow-approval-fixture.js';
 import { initialOptimizationWorkflowRecord } from '../../src/workflow/optimization-workflow.js';
 import { prepareReproductionFixture } from '../../tests/reproduction-fixture.js';
 import { DEFAULT_STATISTICS } from '../../src/contracts/performance-statistics.js';
+import type { OptimizationWorkflowRecord } from '../../src/contracts/workflow.js';
 
 let fixture: Awaited<ReturnType<typeof startWebFixture>>;
 test.beforeEach(async () => { fixture = await startWebFixture({ execute: true }); });
@@ -218,6 +219,29 @@ test('inconclusive measurement is explained separately from an environment failu
   expect(f.service.get(seeded.workflowId)?.candidate_id).toBe(seeded.candidate.candidate_id);
 });
 
+test('invalid performance samples are explained as invalid data rather than an environment outage', async ({ page }) => {
+  await fixture.close(); fixture = await startWebFixture();
+  const f = fixture;
+  const packPath = loadOptimizationConfig(f.configPath).config.validation.testpack;
+  const pack = JSON.parse(fs.readFileSync(packPath, 'utf8'));
+  pack.performance.statistics = DEFAULT_STATISTICS;
+  pack.performance.sampling.samples = 9;
+  pack.performance.command.args = ['-e', 'console.log(JSON.stringify([{case_id:"p1",baseline_samples:Array(9).fill(1),candidate_samples:[1]}]))'];
+  fs.writeFileSync(packPath, JSON.stringify(pack));
+  const seeded = await seedBlockedValidation(f, true);
+  await new ApiClient(f.url, { token: f.token }).retryOptimizationValidation(seeded.workflowId);
+  await expect.poll(() => f.service.get(seeded.workflowId)?.status).toBe('VALIDATION_BLOCKED');
+  await login(page);
+  await page.getByRole('navigation').getByRole('button', { name: '优化任务', exact: true }).click();
+  await page.getByRole('row').filter({ hasText: seeded.workflowId }).click();
+  const panel = page.locator('.agent-session');
+  await expect(panel.getByText('测量结果无效，候选已保留', { exact: true })).toBeVisible();
+  await expect(panel).toContainText('核对测试程序和采样');
+  await expect(panel.getByRole('button', { name: '重新验证当前候选', exact: true })).toBeVisible();
+  expect(f.modelRequests.inference).toBe(0);
+  expect(f.service.get(seeded.workflowId)?.candidate_id).toBe(seeded.candidate.candidate_id);
+});
+
 test('latest valid evaluations replace the current warning while historical failures remain inspectable', async ({ page }) => {
   await fixture.close(); fixture = await startWebFixture();
   const seeded = await seedBlockedValidation(fixture);
@@ -272,7 +296,7 @@ test('Agent process records and continuation reuse the same workflow and evaluat
   testpack.correctness.command.args = ['-e', `if(!require('fs').existsSync(${JSON.stringify(release)})){console.error('fixture case waits for release');process.exit(1)}console.log('fixture PASS')`];
   fs.writeFileSync(config.config.validation.testpack, JSON.stringify(testpack));
   const api = new ApiClient(f.url, { token: f.token });
-  const submitted = await api.submitOptimizationWorkflow({ project_id: project.project_id, enable_performance: false, budget: { max_candidates: 1, time_limit_ms: 60_000 } }) as { workflow_id: string };
+  const submitted = await api.submitOptimizationWorkflow({ project_id: project.project_id, enable_performance: false, candidate_scope: { include: ['kernel.c'], exclude: [] }, budget: { max_candidates: 1, time_limit_ms: 60_000 } }) as { workflow_id: string };
   await expect.poll(() => f.service.get(submitted.workflow_id)?.status).toBe('BUDGET_EXHAUSTED');
   await login(page);
   await page.getByRole('button', { name: '优化任务', exact: true }).click();
@@ -281,21 +305,35 @@ test('Agent process records and continuation reuse the same workflow and evaluat
   await expect(panel.getByRole('heading', { name: 'Agent 工作过程' })).toBeVisible();
   await expect(panel.getByText('本次探索预算已用完', { exact: true })).toBeVisible();
   await expect(panel.getByLabel('Agent 过程记录')).toContainText('提交候选验证');
-  await panel.locator('summary').filter({ hasText: '完整过程记录' }).click();
+  await panel.locator('summary').filter({ hasText: '过程记录' }).click();
   await panel.getByRole('button', { name: /修改源码/ }).first().click();
   await expect(page.getByRole('dialog')).toContainText('return 2');
   await page.getByRole('dialog').getByRole('button', { name: '关闭', exact: true }).click();
   fs.writeFileSync(release, 'ready');
-  await panel.getByLabel('继续时的补充要求（可选）').fill('保留已完成的调查，继续验证。');
+  const instruction = '保留已完成的调查，继续验证。' + '补'.repeat(10_000) + '要求结束标记';
+  await panel.getByLabel('继续时的补充要求（可选）').fill(instruction);
   await panel.getByRole('button', { name: '继续优化', exact: true }).click();
   await expect.poll(() => f.service.get(submitted.workflow_id)?.status).toBe('WAITING_APPROVAL');
   expect(f.service.get(submitted.workflow_id)?.continuation_count).toBe(1);
   await expect(page.locator('.page-heading .badge')).toHaveText('待人工审阅');
-  expect((await api.getOptimizationSessionEvents(submitted.workflow_id, 0, 200)).events.some(event => event.text.includes('保留已完成的调查'))).toBe(true);
+  let cursor = 0, instructionRecorded = false;
+  for (let page = 0; page < 20; page++) {
+    const batch = await api.getOptimizationSessionEvents(submitted.workflow_id, cursor, 200);
+    instructionRecorded ||= batch.events.some(event => event.role === 'user' && event.text.includes('保留已完成的调查') && event.text.includes('要求结束标记'));
+    if (instructionRecorded || batch.next_cursor === cursor) break;
+    cursor = batch.next_cursor;
+  }
+  expect(instructionRecorded).toBe(true);
+  const instructionEvent = panel.getByRole('button', { name: /保留已完成的调查/ });
+  await expect(instructionEvent).toBeVisible({ timeout: 15_000 });
+  await instructionEvent.click();
+  await expect(page.getByRole('dialog')).toContainText('要求结束标记');
+  await page.getByRole('dialog').getByRole('button', { name: '关闭', exact: true }).click();
   await page.screenshot({ path: test.info().outputPath('agent-session.png'), fullPage: true });
 });
 
 test('branch baseline builds through Runner RPC, shows server directories and logs, and reuses its recorded settings', async ({ page }) => {
+  await page.addInitScript(() => { Object.defineProperty(window.crypto, 'randomUUID', { value: undefined, configurable: true }); });
   const f = fixture;
   const workspace = path.join(f.root, 'runner-workspace'); fs.mkdirSync(workspace);
   const runner = await startRunnerHttpServer({ host: '127.0.0.1', port: 0, token: 'branch-browser-fixture',
@@ -324,7 +362,26 @@ test('branch baseline builds through Runner RPC, shows server directories and lo
     const script = `const fs=require("fs"),path=require("path");console.log("compile-start");const timer=setInterval(()=>{if(!fs.existsSync(${JSON.stringify(release)}))return;clearInterval(timer);fs.writeFileSync(path.join(process.env.COREPILOT_BUILD_ROOT,"libfixture.so"),"browser-build-bytes");console.log("compile-done");},50)`;
     const command = `"${process.execPath.replaceAll('\\', '/')}" -e '${script}'`;
     await editor.fill(command);
+    const createUrl = `**/v1/projects/${project.project_id}/validation-trials`;
+    let postCount = 0;
+    await page.route(createUrl, async route => {
+      if (route.request().method() !== 'POST') { await route.fallback(); return; }
+      postCount++;
+      const response = await route.fetch(); expect(response.status()).toBe(202);
+      await route.abort('failed');
+    });
     await page.getByRole('button', { name: '在执行机器上构建这个分支', exact: true }).click();
+    await expect(page.getByText('上次分支构建请求尚未确认', { exact: true })).toBeVisible();
+    const savedRequests = await page.evaluate(() => Object.entries(localStorage).filter(([key]) => key.startsWith('corepilot-trial-request-v1')));
+    expect(savedRequests).toHaveLength(1); expect(savedRequests[0][1]).toMatch(/^[a-f0-9-]{36}$/i);
+    expect(JSON.stringify(savedRequests)).not.toContain(command);
+    await page.reload();
+    await page.getByRole('button', { name: '模型与机器', exact: true }).click();
+    await openLegacyValidation(page);
+    await expect(page.getByText('上次分支构建请求尚未确认', { exact: true })).toBeVisible();
+    await page.getByRole('button', { name: '核对上次请求', exact: true }).click();
+    expect(postCount).toBe(1);
+    await page.unroute(createUrl);
     const trial = page.locator('.baseline-picker .validation-trial');
     await expect(trial).toContainText('正在构建');
     await expect(trial).toContainText('compile-start');
@@ -333,6 +390,18 @@ test('branch baseline builds through Runner RPC, shows server directories and lo
     const record = f.projects.validationTrials.list(project)[0];
     expect(record.source_commit).toBe(f.git('rev-parse', 'HEAD'));
     expect(fs.existsSync(record.remote_workspace!.source_root)).toBe(true);
+    let lookupUnknown = true;
+    const trialUrl = `**/v1/projects/${project.project_id}/validation-trials/*`;
+    await page.route(trialUrl, async route => {
+      if (!lookupUnknown) { await route.fallback(); return; }
+      await route.fulfill({ json: { trial: record, status: { status: 'UNKNOWN', failure: { message: '请核对原构建' } }, commands: [], output: null } });
+    });
+    await expect(trial).toContainText('状态待核对');
+    lookupUnknown = false;
+    await trial.getByRole('button', { name: '核对原构建状态' }).click();
+    await expect(trial).toContainText('正在构建');
+    expect(f.projects.validationTrials.list(project)).toHaveLength(1);
+    await page.unroute(trialUrl);
     fs.writeFileSync(release, 'finish');
     await expect(trial).toContainText('构建完成');
     await expect(page.getByLabel('本次构建产物', { exact: true })).toHaveValue('build/libfixture.so');
@@ -456,8 +525,8 @@ test('browser configures, optimizes, reports and delivers through the same CLI b
   await page.getByRole('button', { name: '添加第一个项目' }).click();
   await page.getByLabel('项目名称').fill('CorePilot Integration');
   await page.getByLabel('服务器上的源码目录').fill(f.repo);
-  await page.getByText('导入已有 CorePilot 配置（可选）', { exact: true }).click();
-  await page.getByLabel('CorePilot 配置文件路径').fill(f.configPath);
+  await page.getByText('导入已有 phyopt 配置（可选）', { exact: true }).click();
+  await page.getByLabel('phyopt 配置文件路径').fill(f.configPath);
   await page.getByRole('dialog').getByRole('button', { name: '添加项目', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'CorePilot Integration' })).toBeVisible();
   const list = await runFixtureCli(f.url, f.token, ['project', 'list']);
@@ -481,6 +550,7 @@ test('browser configures, optimizes, reports and delivers through the same CLI b
   await expect(page.getByRole('status')).toContainText('配置已保存');
   await page.getByRole('button', { name: '项目概览', exact: true }).click();
   await page.getByRole('button', { name: '创建优化任务', exact: true }).click();
+  await page.getByRole('dialog', { name: '创建优化任务' }).getByLabel('允许修改的源码文件或目录').fill('kernel.c');
   await page.getByRole('dialog', { name: '创建优化任务' }).getByRole('button', { name: '运行前检查', exact: true }).click();
   await expect(page.locator('dialog .check-output')).toContainText('输入检查通过');
   const baseline = f.git('rev-parse', 'HEAD');
@@ -511,7 +581,7 @@ test('browser configures, optimizes, reports and delivers through the same CLI b
   expect(JSON.parse(cliReport.stdout).experiments).toEqual(downloaded.experiments);
   expect(downloaded.candidates[0].approval).toBeNull();
   await page.getByRole('button', { name: '优化任务', exact: true }).click();
-  const second = await runFixtureCli(f.url, f.token, ['optimize', '--project', projectId, '--performance']);
+  const second = await runFixtureCli(f.url, f.token, ['optimize', '--project', projectId, '--performance', '--allow', 'kernel.c']);
   expect(second.code, second.stderr).toBe(0);
   const secondId = second.stdout.match(/workflow:[\w-]+/)![0];
   await addVerifiedFixtureExperiments(f, secondId);
@@ -855,6 +925,7 @@ test('test preparation preserves user conditions through AI generation and provi
 });
 
 test('comparison trial responds immediately, shows live stages and counts, and restores the active run after reload', async ({ page }) => {
+  await page.addInitScript(() => { Object.defineProperty(window.crypto, 'randomUUID', { value: undefined, configurable: true }); });
   const f = fixture;
   const project = f.projects.add({ name: 'Trial progress', repository_root: f.repo, config_path: f.configPath });
   const d = await f.projects.discover(project.project_id, 'kernel');
@@ -865,25 +936,31 @@ test('comparison trial responds immediately, shows live stages and counts, and r
   const trialId = 'validation:browser-progress';
   const record = { trial_id: trialId, package_id: pkg, package_version: version, target_id: target,
     purpose: 'VALIDATION_DRAFT', evaluator_digest: draft.evaluator_digest, mode: 'comparison', created_at: new Date().toISOString() };
-  let phase = 'preparing', requests = 0, posted = false;
+  let phase = 'preparing', requests = 0, posted = false, firstKey = '';
   let release!: () => void;
   const submitting = new Promise<void>(resolve => { release = resolve; });
   const base = `**/v1/projects/${project.project_id}/validation-trials`;
   await page.route(base, async route => {
     if (route.request().method() === 'GET') { await route.fulfill({ json: { trials: posted ? [record] : [] } }); return; }
     requests++;
+    if (requests === 1) firstKey = route.request().headers()['idempotency-key'];
     expect(route.request().postDataJSON().mode).toBe('comparison');
     if (requests > 1) { await route.fulfill({ status: 400, json: { error: { message: 'Fixture submission rejected' } } }); return; }
     await submitting; posted = true;
-    await route.fulfill({ status: 202, json: { trial_id: trialId, status: 'PREPARING' } });
+    await route.abort('failed');
+  });
+  await page.route(`**/v1/projects/${project.project_id}/validation-trial-request*`, async route => {
+    const key = route.request().headers()['idempotency-key'];
+    if (key === firstKey) await route.fulfill({ json: { state: 'CREATED', trial_id: trialId } });
+    else await route.fulfill({ json: { state: route.request().method() === 'POST' ? 'CLOSED' : 'NOT_FOUND' } });
   });
   await page.route(`${base}/*`, async route => {
     const done = phase === 'succeeded';
     await route.fulfill({ json: { trial: { ...record, preparation: { state: phase === 'preparing' ? 'PREPARING' : 'READY',
       phase: phase === 'preparing' ? 'STAGING_BASELINE' : 'SUBMITTED', message: '正在上传并核验已固定的比较基线' } },
-      status: { status: phase === 'preparing' ? 'PREPARING' : done ? 'SUCCEEDED' : 'RUNNING',
+      status: { status: phase === 'preparing' ? 'PREPARING' : phase === 'unknown' ? 'UNKNOWN' : done ? 'SUCCEEDED' : 'RUNNING',
         current_step: phase === 'correctness' ? 'CORRECTNESS' : phase === 'performance' ? 'PERFORMANCE' : null,
-        ended_at: done ? new Date().toISOString() : null, failure: null }, commands: [],
+        ended_at: done ? new Date().toISOString() : null, failure: phase === 'unknown' ? { message: '请核对原试跑' } : null }, commands: [],
       summary: { correctness: { planned: 2, passed: phase === 'preparing' ? 0 : phase === 'correctness' ? 1 : 2, failed: 0, missing: [] },
         performance: { planned: 4, measured: done ? 4 : phase === 'performance' ? 1 : 0, missing: [] }, comparisons: [] },
       output: { stdout: 'Runner build completed\n', stderr: '', truncated: false }, passed: done } });
@@ -897,11 +974,18 @@ test('comparison trial responds immediately, shows live stages and counts, and r
     await expect(page.getByRole('button', { name: '正在提交两库对比…', exact: true })).toBeDisabled();
     await expect.poll(() => requests).toBe(1);
     release();
+    await expect(page.getByText('上次试跑请求尚未确认', { exact: true })).toBeVisible();
+    await page.reload(); await page.getByRole('tab', { name: '3 试运行与对比' }).click();
+    await expect(page.getByText('上次试跑请求尚未确认', { exact: true })).toBeVisible();
+    await page.getByRole('button', { name: '核对上次请求', exact: true }).click();
     const panel = page.locator('.validation-trial');
     await expect(panel).toContainText('正在上传并核验已固定的比较基线');
     await expect(panel).toContainText('已用时');
     await expect(comparison).toBeDisabled();
+    phase = 'unknown';
+    await expect(panel).toContainText('执行状态待核对');
     phase = 'correctness';
+    await panel.getByRole('button', { name: '核对原试跑状态' }).click();
     await expect(panel).toContainText('正在执行正确性测试');
     await expect(panel).toContainText('正确性：1/2 通过');
     await expect(panel).not.toContainText('试运行通过');
@@ -923,8 +1007,29 @@ test('comparison trial responds immediately, shows live stages and counts, and r
     await comparison.click();
     await expect(page.getByText('Fixture submission rejected', { exact: true })).toBeVisible();
     await expect(panel).toContainText(trialId);
+    await expect(comparison).toBeDisabled();
+    await page.getByRole('button', { name: '关闭未创建的请求', exact: true }).click();
     await expect(comparison).toBeEnabled();
   } finally { release(); }
+});
+
+test('duplicate trial samples remain visible and block evaluation review', async ({ page }) => {
+  const f = fixture, r = await prepareReviewFixture(f);
+  try {
+    const duplicate = structuredClone(r.state.measurements[1]);
+    if (typeof duplicate.value !== 'number') throw new Error('fixture sample is not numeric');
+    duplicate.value = 99;
+    r.state.measurements.push(duplicate);
+    await login(page); await openTaskPreparation(page);
+    await page.getByRole('tab', { name: '3 试运行与对比' }).click();
+    const panel = page.locator('.validation-trial');
+    await expect(panel).toContainText('试运行测量不能用于审阅');
+    await expect(panel).toContainText('性能样本无效、重复或实验身份不匹配');
+    await expect(panel).not.toContainText('试运行通过。请在下方审阅');
+    await panel.getByText('查看原始性能样本', { exact: true }).click();
+    await expect(panel.locator('details pre').filter({ hasText: '99' })).toBeVisible();
+    expect(f.projects.validationAssets.get(r.project, r.pkg, r.version, r.target).qualification).toBe('DRAFT');
+  } finally { await r.close(); }
 });
 
 test('a passed comparison leads to explicit human adoption and a working preflight without regenerating or rerunning tests', async ({ page }) => {
@@ -1200,12 +1305,31 @@ test('maintainers register machines once and projects select shared resources wi
 });
 
 
+test('optimization creation reports missing secure entropy without losing its inputs', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(window.crypto, 'randomUUID', { value: undefined, configurable: true });
+    Object.defineProperty(window.crypto, 'getRandomValues', { value: undefined, configurable: true });
+  });
+  const f = fixture;
+  f.projects.add({ name: 'Entropy check', repository_root: f.repo, config_path: f.configPath });
+  await login(page); await page.getByRole('button', { name: '创建优化任务', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '创建优化任务' });
+  await dialog.getByRole('radio', { name: /仅生成优化代码/ }).check();
+  await dialog.getByLabel('优化函数').fill('kernel');
+  await dialog.getByLabel('允许修改的源码文件或目录').fill('kernel.c');
+  await dialog.getByRole('button', { name: '开始优化', exact: true }).click();
+  await expect(dialog.getByRole('alert')).toContainText('无法提供安全随机数');
+  await expect(dialog.getByLabel('优化函数')).toHaveValue('kernel');
+  expect(f.service.list()).toHaveLength(0);
+});
+
 test('preflight checks the typed function and configuration read failures can be retried', async ({ page }) => {
   const f = fixture;
   const p = f.projects.add({ name: 'Checks', repository_root: f.repo, config_path: f.configPath });
   await login(page);
   await page.getByRole('button', { name: '创建优化任务', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: '创建优化任务' });
+  await dialog.getByLabel('允许修改的源码文件或目录').fill('kernel.c');
   await dialog.getByLabel('优化函数').fill('wrong_function');
   await dialog.getByRole('button', { name: '运行前检查', exact: true }).click();
   await expect(dialog.getByRole('alert')).toContainText('wrong_function');
@@ -1252,7 +1376,7 @@ test('source picker jumps between disk roots and paths, and saves the selected d
   const dialog = page.getByRole('dialog', { name: '添加源码项目' });
   await dialog.getByLabel('项目名称').fill('Source picker');
   await expect(dialog.getByText('首次使用无需准备配置文件。', { exact: false })).toBeVisible();
-  await expect(dialog.getByLabel('CorePilot 配置文件路径')).not.toBeVisible();
+  await expect(dialog.getByLabel('phyopt 配置文件路径')).not.toBeVisible();
   await dialog.getByRole('button', { name: '浏览', exact: true }).click();
   const picker = page.getByRole('dialog', { name: '选择源码文件夹' });
   await picker.locator('.picker-sidebar').getByRole('button', { name: path.parse(f.repo).root, exact: true }).click();
@@ -1295,8 +1419,8 @@ test('folder picker recovers from a bad path and cancellation preserves the proj
   const form = page.getByRole('dialog', { name: '添加源码项目' });
   await form.getByLabel('项目名称').fill('Keep my draft');
   await form.getByLabel('服务器上的源码目录').fill(f.repo);
-  await form.getByText('导入已有 CorePilot 配置（可选）', { exact: true }).click();
-  await form.getByLabel('CorePilot 配置文件路径').fill(f.configPath);
+  await form.getByText('导入已有 phyopt 配置（可选）', { exact: true }).click();
+  await form.getByLabel('phyopt 配置文件路径').fill(f.configPath);
   await form.getByRole('button', { name: '浏览', exact: true }).click();
   const picker = page.getByRole('dialog', { name: '选择源码文件夹' });
   await picker.getByRole('button', { name: '输入文件夹路径', exact: true }).click();
@@ -1313,7 +1437,7 @@ test('folder picker recovers from a bad path and cancellation preserves the proj
   await expect(form).toBeVisible();
   await expect(form.getByLabel('项目名称')).toHaveValue('Keep my draft');
   await expect(form.getByLabel('服务器上的源码目录')).toHaveValue(f.repo);
-  await expect(form.getByLabel('CorePilot 配置文件路径')).toHaveValue(f.configPath);
+  await expect(form.getByLabel('phyopt 配置文件路径')).toHaveValue(f.configPath);
   await form.getByRole('button', { name: '浏览', exact: true }).click();
   await picker.getByRole('row', { name: 'include', exact: true }).click();
   await picker.getByRole('button', { name: '选择文件夹', exact: true }).click();
@@ -1373,6 +1497,7 @@ test('a task optimizes another branch and delivers there while preserving the or
   await page.getByRole('button', { name: '创建优化任务', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: '创建优化任务' });
   await expect(dialog.getByLabel('优化分支')).toHaveValue('main');
+  await dialog.getByLabel('允许修改的源码文件或目录').fill('kernel.c');
   await dialog.getByLabel('优化分支').selectOption('feature/vector');
   await dialog.getByRole('button', { name: '运行前检查', exact: true }).click();
   await expect(dialog.locator('.check-output')).toContainText('源码分支：feature/vector');
@@ -1395,6 +1520,18 @@ test('a task optimizes another branch and delivers there while preserving the or
   await approval.getByLabel('合并提交说明').fill('Optimize feature/vector');
   await approval.getByRole('button', { name: '确认交付并合并', exact: true }).click();
   await expect(page.locator('.title-row .badge')).toContainText('已交付');
+  const api = new ApiClient(f.url, { token: f.token });
+  await expect.poll(async () => {
+    const { workflow: current } = await api.getOptimizationWorkflow(workflow.workflow_id) as { workflow: OptimizationWorkflowRecord };
+    const operation = current.delivery_operation;
+    if (!operation || current.status !== 'DELIVERABLE' || operation.status !== 'COMPLETED') {
+      throw new Error('交付记录尚未确认，请核对任务状态。');
+    }
+    if (operation.cleanup === 'NEEDS_ATTENTION') {
+      throw new Error(operation.cleanup_message ?? '候选工作区清理失败。');
+    }
+    return operation.cleanup;
+  }, { timeout: 15_000, message: '等待已确认交付的候选工作区完成清理' }).toBe('DONE');
   expect(f.git('branch', '--show-current')).toBe('main');
   expect(f.git('rev-parse', 'main')).toBe(originalHead);
   expect(f.git('show', 'main:kernel.c')).toContain('return 1 + 1');
@@ -1501,7 +1638,7 @@ test('test conditions expand thread and binding selections while advanced sampli
   expect(saved.test_plan.execution_matrix!.profiles[1].numa_node).toBe(1);
   expect(saved.workloads[0].weight).toBe(weights[0]);
   expect(saved.test_plan.sampling.sample_count).toBe(9);
-  expect(saved.test_plan.statistics?.method).toBe('paired-block-bootstrap-v1');
+  expect(saved.test_plan.statistics?.method).toBe('paired-block-bootstrap-v2');
   expect(saved.quality?.coverage[0].input_ids).toEqual([logicalInput]);
   expect(saved.quality?.probes[0].defect).toBe('漏算尾部');
   const resolved = f.projects.packageLoader.resolveSelection({ package_id: pkg, package_version: version, target_id: target });
@@ -1513,6 +1650,27 @@ test('test conditions expand thread and binding selections while advanced sampli
   expect(clipped).toEqual([]);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.screenshot({ path: path.join(repositoryRoot, 'build/frontend-audit/test-matrix-mobile.png'), fullPage: true });
+  expect(f.service.list()).toHaveLength(0);
+});
+
+test('reselecting repeated sampling preserves a historical v1 statistics policy', async ({ page }) => {
+  const f = fixture;
+  const project = f.projects.add({ name: 'Historical statistics', repository_root: f.repo, config_path: f.configPath });
+  const discovered = await f.projects.discover(project.project_id, 'kernel');
+  const pkg = discovered.evidence.generated.package_id, version = discovered.evidence.generated.version, target = discovered.targets[0].target_id;
+  const original = f.projects.validationAssets.get(project, pkg, version, target);
+  f.projects.validationAssets.save(project, pkg, version, target, { ...original, source: 'edited', expected_digest: original.evaluator_digest,
+    test_plan: { ...original.test_plan, statistics: { ...DEFAULT_STATISTICS, method: 'paired-block-bootstrap-v1' },
+      sampling: { ...original.test_plan.sampling, sample_count: 9 } } });
+  f.projects.saveConfig(project.project_id, { ...f.projects.config(project.project_id), validation: { testpack: '',
+    library_package: { package_id: pkg, package_version: version, target_id: target }, baseline_artifact: '' } });
+  await login(page); await openTaskPreparation(page);
+  await page.locator('details').filter({ hasText: '统计判定方法与固定参数' }).locator('summary').click();
+  await expect(page.getByText('统计规则 v1（沿用历史判定）', { exact: false })).toBeVisible();
+  await page.getByRole('button', { name: '重复测量', exact: false }).click();
+  await page.getByRole('button', { name: '保存条件并准备测试代码', exact: true }).click();
+  await expect(page.getByRole('tab', { name: '2 测试代码' })).toHaveAttribute('aria-selected', 'true');
+  expect(f.projects.validationAssets.get(project, pkg, version, target).test_plan.statistics?.method).toBe('paired-block-bootstrap-v1');
   expect(f.service.list()).toHaveLength(0);
 });
 

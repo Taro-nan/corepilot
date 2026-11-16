@@ -1,4 +1,4 @@
-import fs from 'node:fs';
+﻿import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import type { TestingAsset, TestingAssetFile } from '../contracts/testing.js';
@@ -15,6 +15,7 @@ function assetPath(value: string): string {
   try { return bundleRelativePath(value); }
   catch { throw new ApiError(400, 'INVALID_TEST_FILE_PATH', '文件路径应位于库包内，不能包含绝对路径或上级目录。'); }
 }
+const libraryFilePattern = /\.(?:so(?:\.[A-Za-z0-9_.+-]+)?|dll|a|lib)$/i;
 
 /** User-uploaded subjects are immutable after entry selection; no project baseline is modified. */
 export class TestingAssetService {
@@ -26,7 +27,11 @@ export class TestingAssetService {
       (input.version !== undefined && (typeof input.version !== 'string' || input.version.length > 160))) {
       throw new ApiError(400, 'INVALID_TEST_ASSET', '请填写库文件名称，名称与版本最多 160 字。');
     }
-    const record: TestingAsset = { schema_version: 1, asset_id: randomUUID(), name: input.name.trim(), version: input.version?.trim() ?? '',
+    const name = input.name.trim();
+    const version = input.version?.trim() ?? '';
+    const duplicate = this.store.assets().find(asset => asset.name.trim().toLowerCase() === name.toLowerCase() && asset.version.trim() === version);
+    if (duplicate) throw new ApiError(409, 'TEST_ASSET_DUPLICATE', `库包“${name}${version ? ` ${version}` : ''}”已经上传过，请直接选择已有库包。`);
+    const record: TestingAsset = { schema_version: 1, asset_id: randomUUID(), name, version,
       state: 'UPLOADING', files: [], entries: [], entry_path: null, sha256: null, created_at: new Date().toISOString(), finalized_at: null };
     this.store.saveAsset(record); return record;
   }
@@ -42,7 +47,7 @@ export class TestingAssetService {
     const record = this.requireIdle(id);
     if (record.state !== 'UPLOADING') throw new ApiError(409, 'TEST_ASSET_FROZEN', '这份库文件已固定，请创建新版本后上传。');
     const relative = assetPath(relativePath);
-    if (!/\.(?:so(?:\.[A-Za-z0-9_.+-]+)?|h|hpp|hh)$/.test(relative)) throw new ApiError(400, 'INVALID_TEST_FILE', '请选择 .so 动态库及配套头文件；压缩包请先解包。');
+    if (!(libraryFilePattern.test(relative) || /\.(?:h|hpp|hh)$/i.test(relative))) throw new ApiError(400, 'INVALID_TEST_FILE', '请选择库文件及配套头文件；压缩包请先解包。');
     if (record.files.some(file => file.path === relative)) throw new ApiError(409, 'TEST_FILE_EXISTS', '同名文件已上传，请创建新版本以替换。');
     if (record.files.length >= 256) throw new ApiError(400, 'TEST_ASSET_TOO_LARGE', '一份库包最多 256 个文件。');
     this.busy.add(id);
@@ -65,7 +70,7 @@ export class TestingAssetService {
       fs.renameSync(temporary, filename);
       const file = { path: relative, sha256: hash.digest('hex'), bytes };
       record.files.push(file); record.files.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
-      record.entries = record.files.filter(item => /\.so(?:\..*)?$/.test(item.path)).map(item => item.path);
+      record.entries = record.files.filter(item => libraryFilePattern.test(item.path)).map(item => item.path);
       this.store.saveAsset(record); return file;
     } finally { fs.rmSync(temporary, { force: true }); this.busy.delete(id); }
   }
@@ -83,9 +88,9 @@ export class TestingAssetService {
   }
   async finalize(id: string, input: { entry_path: string }): Promise<TestingAsset> {
     const record = this.requireIdle(id);
-    if (!input || typeof input.entry_path !== 'string') throw new ApiError(400, 'INVALID_TEST_ENTRY', '请选择需要测试的入口动态库。');
+    if (!input || typeof input.entry_path !== 'string') throw new ApiError(400, 'INVALID_TEST_ENTRY', '请选择需要测试的入口库文件。');
     const entry = assetPath(input.entry_path);
-    if (!record.entries.includes(entry)) throw new ApiError(400, 'INVALID_TEST_ENTRY', '入口必须是已上传的 .so 动态库。');
+    if (!record.entries.includes(entry)) throw new ApiError(400, 'INVALID_TEST_ENTRY', '入口必须是已上传的库文件。');
     if (record.state === 'READY') {
       if (record.entry_path !== entry) throw new ApiError(409, 'TEST_ASSET_FROZEN', '这份库包已经固定了其他入口，请创建新版本。');
       return record;
@@ -100,3 +105,4 @@ export class TestingAssetService {
     } finally { this.busy.delete(id); }
   }
 }
+

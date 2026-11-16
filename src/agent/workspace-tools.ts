@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { CandidateSourceScope } from '../contracts/library-package.js';
 import { assertCandidateSourceScope } from '../library-package/candidate-scope.js';
+import { isProtectedWorkspacePath } from '../contracts/source-scope.js';
+import { pendingCandidateSourceChanges } from '../workspace/candidate-workspace.js';
 import type { AgentTool } from '@earendil-works/pi-agent-core';
 import { Type, type TSchema } from 'typebox';
 import {
@@ -239,18 +241,22 @@ export class WorkspaceToolset {
     if (absolute !== this.root && !absolute.startsWith(this.root + path.sep)) throw new WorkspaceToolError(`path escapes editing workspace: ${relative}`);
     const parts = path.relative(this.root, absolute).split(path.sep).filter(Boolean);
     let current = this.root;
-    for (const part of parts.slice(0, -1)) {
+    for (const part of parts) {
       current = path.join(current, part);
-      if (fs.existsSync(current) && fs.lstatSync(current).isSymbolicLink()) throw new WorkspaceToolError(`path traverses a symbolic link: ${relative}`);
+      try {
+        // lstat, unlike existsSync/stat, also detects a dangling final link.
+        if (fs.lstatSync(current).isSymbolicLink()) throw new WorkspaceToolError(`path traverses a symbolic link: ${relative}`);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
     }
     return absolute;
   }
 
   private assertWritable(relative: string): void {
-    if (this.options.candidateSourceScope) assertCandidateSourceScope(this.options.candidateSourceScope, [this.relative(this.resolve(relative))]);
-    const normalized = relative.replace(/\\/g, '/').replace(/^\/+/, '');
-    const first = normalized.split('/')[0];
-    if (first === '.git' || first === '.corepilot' || first === 'node_modules') throw new WorkspaceToolError(`protected workspace path: ${relative}`);
+    const normalized = this.relative(this.resolve(relative));
+    if (isProtectedWorkspacePath(normalized)) throw new WorkspaceToolError(`protected workspace path: ${relative}`);
+    if (this.options.candidateSourceScope) assertCandidateSourceScope(this.options.candidateSourceScope, [normalized]);
   }
 
   private assertMutationAllowed(): void {
@@ -448,7 +454,7 @@ export class WorkspaceToolset {
           if (!this.options.candidateSubmission) throw new WorkspaceToolError('candidate submission is not configured');
           const summary = asString(args, 'summary');
           const status = runGit(this.root, ['status', '--porcelain']);
-          if (!status) throw new WorkspaceToolError('No source changes to submit. Stop without a Candidate if no justified transformation remains.');
+          if (!pendingCandidateSourceChanges(this.root).length) throw new WorkspaceToolError('No source changes to submit. Untracked build artifacts are not Candidate source; finish without a Candidate or make a justified source change.');
           return result(JSON.stringify({ submitted: true, summary, git_status: status, next: this.options.candidateValidation === 'deferred'
             ? 'System will freeze the proposed patch. Build, correctness and performance remain NOT_EXECUTED; start a separate test task to validate it.'
             : 'System will checkpoint the complete changes and run build/correctness/performance checks.' }));

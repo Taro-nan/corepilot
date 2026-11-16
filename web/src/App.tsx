@@ -18,8 +18,9 @@ import { ExecutionMachines } from './ExecutionMachines';
 import type { ExecutionMachineSummary } from '../../src/contracts/execution-machine';
 import { TestingWorkspace } from './testing/TestingWorkspace';
 import type { CandidateTestingContext } from './SourceOptimizationWorkbench';
+import { PrecisionLocal } from './PrecisionLocal';
 
-const menus = [{ id: 'overview', title: '项目概览', icon: 'home' }, { id: 'tasks', title: '优化任务', icon: 'tasks' }, { id: 'testing', title: '测试任务', icon: 'check' }, { id: 'analysis', title: '实验分析', icon: 'chart' }, { id: 'reports', title: '优化报告', icon: 'report' }, { id: 'settings', title: '模型与机器', icon: 'server' }, { id: 'machines', title: '执行机器', icon: 'server' }];
+const menus = [{ id: 'overview', title: '项目概览', icon: 'home' }, { id: 'tasks', title: '优化任务', icon: 'tasks' }, { id: 'testing', title: '测试任务', icon: 'check' }, { id: 'precision', title: '精度对比', icon: 'check' }, { id: 'analysis', title: '实验分析', icon: 'chart' }, { id: 'reports', title: '优化报告', icon: 'report' }, { id: 'settings', title: '模型与机器', icon: 'server' }, { id: 'machines', title: '执行机器', icon: 'server' }];
 const statusFilters: WorkflowStatusFilter[] = ['all', 'running', 'review', 'success', 'delivered', 'failed', 'blocked', 'cancelled', 'unverified'];
 const route = () => {
   const [pathname, query = ''] = location.hash.split('?');
@@ -30,7 +31,7 @@ const route = () => {
   const preparation: TaskPreparationContext | null = page === 'task-setup' ? { projectId: params.get('project') ?? '', functionName: params.get('function') ?? '',
     sourceBranch: params.get('source_branch') ?? '', machineId: params.get('machine') ?? '', returnTo: params.get('return') === 'testing' ? 'testing' : params.get('return') === 'task' ? 'task' : 'overview',
     ...(params.get('test_return')?.startsWith('/testing/new') ? { returnPath: params.get('test_return')! } : {}) } : null;
-  return { page, preparation, testingTask: page === 'testing' ? decodeURIComponent(segment) : '', workflow: ['tasks', 'analysis', 'reports'].includes(page) ? decodeURIComponent(segment) : '', status: requestedStatus && statusFilters.includes(requestedStatus) ? requestedStatus : 'all' as WorkflowStatusFilter };
+  return { page, preparation, testingTask: page === 'testing' ? decodeURIComponent(segment) : '', testingAssetId: page === 'testing' ? params.get('asset') ?? '' : '', workflow: ['tasks', 'analysis', 'reports'].includes(page) ? decodeURIComponent(segment) : '', status: requestedStatus && statusFilters.includes(requestedStatus) ? requestedStatus : 'all' as WorkflowStatusFilter };
 };
 
 export function App() {
@@ -44,6 +45,7 @@ export function App() {
   const [currentRoute, setRoute] = useState(route);
   const [response, setResponse] = useState<OptimizationReportResponse | null>(null);
   const [online, setOnline] = useState(true);
+  const [ownershipProblem, setOwnershipProblem] = useState('');
   const [hasLoaded, setHasLoaded] = useState(false);
   const [notice, setNotice] = useState<{ text: string; bad: boolean } | null>(null);
   const [modal, setModal] = useState<'project' | 'run' | null>(null);
@@ -59,6 +61,7 @@ export function App() {
   const validationDrafts = useRef(new Map<string, ValidationEditorDraft>());
   const loading = useRef(false);
   const runReturnFocus = useRef<HTMLElement | null>(null);
+  const taskNavigationNotice = useRef<{ workflow: string; text: string } | null>(null);
   const notify = useCallback((text: string, bad = false) => setNotice({ text, bad }), []);
   const project = projects.find(p => p.project_id === projectId) ?? projects[0];
   const matchingResponse = response?.report.workflow.workflow_id === currentRoute.workflow ? response : null;
@@ -100,7 +103,11 @@ export function App() {
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
   }, []);
-  useEffect(() => { setNotice(null); }, [currentRoute.page, currentRoute.workflow]);
+  useEffect(() => {
+    const pending = taskNavigationNotice.current;
+    taskNavigationNotice.current = null;
+    setNotice(pending && currentRoute.page === 'tasks' && currentRoute.workflow === pending.workflow ? { text: pending.text, bad: false } : null);
+  }, [currentRoute.page, currentRoute.workflow]);
   useEffect(() => {
     const expired = () => setAuthenticated(false);
     window.addEventListener('corepilot-session-expired', expired);
@@ -115,6 +122,23 @@ export function App() {
     const timer = setInterval(() => void refresh(), 2500);
     return () => clearInterval(timer);
   }, [authenticated, refresh]);
+  useEffect(() => {
+    if (!authenticated) return;
+    let active = true, checking = false;
+    const inspect = async () => {
+      if (checking) return;
+      checking = true;
+      try { await api.health(AbortSignal.timeout(3000)); if (active) setOwnershipProblem(''); }
+      catch (error) {
+        const code = (error as { code?: string }).code;
+        if (active) setOwnershipProblem(code === 'CONTROL_LEASE_LOST'
+          ? '当前后台已失去执行权，新请求受阻止；在途 Agent 或 Runner 可能继续。请维护者停止旧后台继续写入，并按原任务 ID 核对。'
+          : '暂时无法确认后台执行权。请维护者检查数据库与后台进程；在途 Agent 或 Runner 可能仍在运行，需核对原任务。');
+      } finally { checking = false; }
+    };
+    void inspect(); const timer = setInterval(() => void inspect(), 2500);
+    return () => { active = false; clearInterval(timer); };
+  }, [authenticated]);
   useEffect(() => {
     setReportError('');
     if (!currentRoute.workflow || !authenticated) { setResponse(null); return; }
@@ -137,11 +161,13 @@ export function App() {
       const p = latestCatalog.packages.find(p => p.package_id === data.config.validation.library_package?.package_id && p.version === data.config.validation.library_package?.package_version);
       const target = p?.targets.find(t => t.target_id === data.config.validation.library_package?.target_id);
       const validationFunctionName = setup.validation?.function_name ?? p?.functions.find(f => f.function_id === target?.function_id)?.api;
-      const validationReady = !!data.config.validation.testpack.trim() && !!setup.validation
-        || !!p && !!target && ['REVIEWED', 'QUALIFIED'].includes(p.qualification.state) && target.evaluator.qualification === 'QUALIFIED';
+      const validationReady = (!!data.config.validation.testpack.trim() && !!setup.validation
+        || !!p && !!target && ['REVIEWED', 'QUALIFIED'].includes(p.qualification.state) && target.evaluator.qualification === 'QUALIFIED')
+        && !setup.validation?.formal_execution_blocker;
       const projectAssetPrefix = `/v1/projects/${encodeURIComponent(targetProject.project_id)}/validation-assets/`;
       const hasUnsavedChanges = hasUnsavedProjectConfig() || [...validationDrafts.current.keys()].some(key => key.startsWith(projectAssetPrefix));
-      setRunSetup({ config: data.config, repository, machines: machines.machines, functionName: targetProject.default_function ?? validationFunctionName ?? '', validationFunctionName, validationReady, hasUnsavedChanges, selection });
+      setRunSetup({ config: data.config, repository, machines: machines.machines, functionName: targetProject.default_function ?? validationFunctionName ?? '', validationFunctionName, validationReady,
+        validationBlocker: setup.validation?.formal_execution_blocker, validationWasQualified: setup.validation?.evaluator_status === 'QUALIFIED', hasUnsavedChanges, selection });
       setModal('run');
     } catch (e) { notify((e as Error).message, true); } finally { setBusy(false); }
   }
@@ -182,17 +208,18 @@ export function App() {
     } catch (e) { setCheck((e as Error).message); setCheckError(true); } finally { setBusy(false); }
   }
   async function discover() { if (!project) return; setBusy(true); try { const result = await api.projectAction(project.project_id, 'discover', {}); setInspection(result); const c = await request<{ packages: CatalogItem[] }>('/v1/catalog'); setCatalog(c.packages); } catch (e) { notify((e as Error).message, true); } finally { setBusy(false); } }
-  if (authenticated === null) return <div className="boot"><Brand /><p>{online ? '正在连接 CorePilot…' : '服务器连接失败，请确认服务已启动。'}</p>{!online && <button onClick={() => setBootRetry(n => n + 1)}>重新连接</button>}</div>;
-  if (!authenticated) return <div className="login-page"><div className="login-story"><Brand /><span className="eyebrow">PERFORMANCE ENGINEERING</span><h1>把优化交给 Agent，<br />让真实硬件给出答案。</h1><p>从优化假设、候选实现，到测试、复验与报告。<br />每一步都有迹可循。</p><div className="login-orbit"><Icon name="code" size={34} /><span /><Icon name="server" size={34} /><span /><Icon name="chart" size={34} /></div></div><form className="login-card" onSubmit={e => void login(e)}><h2>欢迎回到 CorePilot</h2><p>登录你的性能工程工作台</p><Field label="管理员访问凭据"><input autoFocus type="password" required autoComplete="current-password" value={token} onChange={e => setToken(e.target.value)} placeholder="输入服务器配置的访问凭据" /></Field><button className="primary" disabled={busy}>{busy ? '连接中…' : '进入工作台'}<Icon name="arrow" size={16} /></button><small>CLI 使用同一服务器与访问凭据。</small>{notice && <p role="alert" className="error-text">{notice.text}</p>}</form></div>;
+  if (authenticated === null) return <div className="boot"><Brand /><p>{online ? '正在连接 phyopt…' : '服务器连接失败，请确认服务已启动。'}</p>{!online && <button onClick={() => setBootRetry(n => n + 1)}>重新连接</button>}</div>;
+  if (!authenticated) return <div className="login-page"><div className="login-story"><Brand /><span className="eyebrow">PERFORMANCE ENGINEERING</span><h1>把优化交给 Agent，<br />让真实硬件给出答案。</h1><p>从优化假设、候选实现，到测试、复验与报告。<br />每一步都有迹可循。</p><div className="login-orbit"><Icon name="code" size={34} /><span /><Icon name="server" size={34} /><span /><Icon name="chart" size={34} /></div></div><form className="login-card" onSubmit={e => void login(e)}><h2>欢迎回到 phyopt</h2><p>登录你的性能工程工作台</p><Field label="管理员访问凭据"><input autoFocus type="password" required autoComplete="current-password" value={token} onChange={e => setToken(e.target.value)} placeholder="输入服务器配置的访问凭据" /></Field><button className="primary" disabled={busy}>{busy ? '连接中…' : '进入工作台'}<Icon name="arrow" size={16} /></button><small>CLI 使用同一服务器与访问凭据。</small>{notice && <p role="alert" className="error-text">{notice.text}</p>}</form></div>;
   const active = currentRoute.page === 'project-settings' ? 'settings' : currentRoute.page;
   const title = active === 'task-setup' && currentRoute.preparation?.returnTo === 'testing' ? '测试任务 / 构建与验证'
     : active === 'task-setup' || active === 'validation' ? '优化任务 / 构建与验证' : menus.find(m => m.id === active)?.title ?? '项目概览';
-  return <div className="app-shell"><a className="skip-link" href="#main-content" onClick={event => { event.preventDefault(); document.getElementById('main-content')?.focus(); }}>跳到主内容</a><aside className="sidebar"><Brand /><div className="project-switcher"><label className="sr-only" htmlFor="project-select">当前项目</label><select id="project-select" value={project?.project_id ?? ''} onChange={e => { setProjectId(e.target.value); localStorage.setItem('corepilot-project', e.target.value); setResponse(null); navigate('overview'); }}><option value="" disabled>选择项目</option>{projects.map(p => <option key={p.project_id} value={p.project_id}>{p.name}</option>)}</select><button className="icon-btn" aria-label="添加项目" title="添加项目" onClick={() => setModal('project')}><Icon name="plus" size={17} /></button></div><nav>{menus.map((m, i) => <React.Fragment key={m.id}>{[0, 3, 5, 6].includes(i) && <span className="nav-group-label">{i === 0 ? '工作区' : i === 3 ? '验证与结果' : i === 5 ? '项目设置' : '系统维护'}</span>}<button aria-current={active === m.id || active === 'task-setup' && m.id === 'tasks' ? 'page' : undefined} aria-label={m.title} title={m.title} className={active === m.id || active === 'task-setup' && m.id === 'tasks' ? 'active' : ''} onClick={() => navigate(m.id, ['analysis', 'reports'].includes(m.id) ? currentRoute.workflow : '')}><Icon name={m.icon} /><span>{m.title}</span></button></React.Fragment>)}</nav><div className="sidebar-bottom"><span className={`status-dot ${online ? '' : 'offline'}`} /><div><strong>{online ? '服务器在线' : '连接中断'}</strong><small>网页与 CLI 共用后端</small></div><button className="icon-btn" aria-label="退出登录" onClick={() => void logout()}><Icon name="logout" size={17} /></button></div></aside>
-    <div className="app-content"><header className="topbar"><div><span>{project?.name ?? 'CorePilot'}</span><b>/</b>{title}{selected && <><b>/</b><span>{selected.function_name}</span></>}</div><div className="topbar-right"><span className="environment">自托管工作台</span><span className="avatar">CP</span></div></header>
+  return <div className="app-shell"><a className="skip-link" href="#main-content" onClick={event => { event.preventDefault(); document.getElementById('main-content')?.focus(); }}>跳到主内容</a><aside className="sidebar"><Brand /><div className="project-switcher"><label className="sr-only" htmlFor="project-select">当前项目</label><select id="project-select" value={project?.project_id ?? ''} onChange={e => { setProjectId(e.target.value); localStorage.setItem('corepilot-project', e.target.value); setResponse(null); navigate('overview'); }}><option value="" disabled>选择项目</option>{projects.map(p => <option key={p.project_id} value={p.project_id}>{p.name}</option>)}</select><button className="icon-btn" aria-label="添加项目" title="添加项目" onClick={() => setModal('project')}><Icon name="plus" size={17} /></button></div><nav>{menus.map((m, i) => <React.Fragment key={m.id}>{[0, 3, 6, 7].includes(i) && <span className="nav-group-label">{i === 0 ? '工作区' : i === 3 ? '验证与结果' : i === 6 ? '项目设置' : '系统维护'}</span>}<button aria-current={active === m.id || active === 'task-setup' && m.id === 'tasks' ? 'page' : undefined} aria-label={m.title} title={m.title} className={active === m.id || active === 'task-setup' && m.id === 'tasks' ? 'active' : ''} onClick={() => navigate(m.id, ['analysis', 'reports'].includes(m.id) ? currentRoute.workflow : '')}><Icon name={m.icon} /><span>{m.title}</span></button></React.Fragment>)}</nav><div className="sidebar-bottom"><span className={`status-dot ${online ? '' : 'offline'}`} /><div><strong>{online ? '服务器在线' : '连接中断'}</strong><small>网页与 CLI 共用后端</small></div><button className="icon-btn" aria-label="退出登录" onClick={() => void logout()}><Icon name="logout" size={17} /></button></div></aside>
+    <div className="app-content"><header className="topbar"><div><span>{project?.name ?? 'phyopt'}</span><b>/</b>{title}{selected && <><b>/</b><span>{selected.function_name}</span></>}</div><div className="topbar-right"><span className="environment">自托管工作台</span><span className="avatar">PH</span></div></header>
       <main id="main-content" tabIndex={-1}>
         {!online && <div className="connection-banner" role="alert"><Icon name="server" size={18} /><span>与服务器的连接已中断，正在自动重连。下方保留上次同步的记录。</span><button onClick={() => void refresh()}>立即重连</button></div>}
-        {!hasLoaded ? <div className="loading" role="status">{online ? '正在读取项目与任务…' : '未能读取工作台数据，请检查服务并重新连接。'}</div> : active === 'testing' ? <TestingWorkspace taskId={currentRoute.testingTask} projects={projects} projectId={project?.project_id}
-          navigate={id => { location.hash = '/testing' + (id ? '/' + encodeURIComponent(id) : ''); }} notify={notify} prepare={(id, functionName) => {
+        {online && ownershipProblem && <div className="connection-banner" role="alert"><Icon name="server" size={18} /><span>{ownershipProblem}</span></div>}
+        {!hasLoaded ? <div className="loading" role="status">{online ? '正在读取项目与任务…' : '未能读取工作台数据，请检查服务并重新连接。'}</div> : active === 'precision' ? <PrecisionLocal projects={projects} projectId={project?.project_id} /> : active === 'testing' ? <TestingWorkspace taskId={currentRoute.testingTask} initialAssetId={currentRoute.testingAssetId} projects={projects} projectId={project?.project_id}
+          navigate={(id, query) => { location.hash = '/testing' + (id ? '/' + encodeURIComponent(id) : '') + (query ? '?' + query : ''); }} notify={notify} prepare={(id, functionName) => {
             const target = projects.find(item => item.project_id === id); if (!target) return;
             setProjectId(id); localStorage.setItem('corepilot-project', id);
             const returnParams = new URLSearchParams(location.hash.split('?')[1] ?? '');
@@ -207,11 +234,17 @@ export function App() {
             {active === 'reports' && <div className="metrics section-metrics"><Metric title="可查看任务报告" value={visible.length} /><Metric title="已生成报告文件" value={visible.filter(w => !!w.report_files).length} /><Metric title="待人工审阅" value={visible.filter(w => w.status === 'WAITING_APPROVAL').length} /></div>}
             <WorkflowList key={project?.project_id + active} workflows={visible} mode={active === 'analysis' ? 'analysis' : active === 'reports' ? 'reports' : 'tasks'} status={currentRoute.status} activeIds={activeIds} onStatusChange={status => navigate(active, '', status)} open={id => { setResponse(null); navigate(active, id, currentRoute.status); }} />
           </>}
-      </main><footer>CorePilot · 真实硬件，可信结果。<span>{online ? '自动同步中' : '等待重新连接'}</span></footer>
+      </main><footer>phyopt · 真实硬件，可信结果。<span>{online ? '自动同步中' : '等待重新连接'}</span></footer>
     </div>
     {notice && <div className={`toast ${notice.bad ? 'bad' : ''}`} role="status"><Icon name={notice.bad ? 'report' : 'check'} size={18} /><span>{notice.text}</span><button aria-label="关闭提示" className="icon-btn" onClick={() => setNotice(null)}><Icon name="close" size={15} /></button></div>}
     {modal === 'project' && <AddProject projects={projects} close={() => setModal(null)} added={p => { setProjects(ps => [...ps.filter(x => x.project_id !== p.project_id), p]); setProjectId(p.project_id); localStorage.setItem('corepilot-project', p.project_id); setModal(null); navigate('overview'); notify('项目已添加。首页将引导你配置模型与机器，再准备测试方案。'); void refresh(); }} />}
-    {modal === 'run' && runSetup && project && <TaskComposer project={project} context={runSetup} returnFocus={runReturnFocus.current} close={() => setModal(null)} configure={(page, preparation) => { if (page === 'validation') openTaskPreparation(preparation); else { setModal(null); navigate(page); } }} created={id => { setModal(null); setResponse(null); void refresh(); navigate('tasks', id); notify('优化任务已提交，关闭页面后后台继续执行。'); }} />}
+    {modal === 'run' && runSetup && project && <TaskComposer project={project} context={runSetup} returnFocus={runReturnFocus.current} close={() => setModal(null)} configure={(page, preparation) => { if (page === 'validation') openTaskPreparation(preparation); else { setModal(null); navigate(page); } }} created={(id, recovered) => {
+      const text = recovered ? '已找到原任务，请查看当前状态。' : '优化任务已提交，关闭页面后后台继续执行。';
+      setModal(null); setResponse(null); void refresh();
+      if (currentRoute.page === 'tasks' && currentRoute.workflow === id) notify(text);
+      else taskNavigationNotice.current = { workflow: id, text };
+      navigate('tasks', id);
+    }} />}
     {inspection !== null && <Modal title="源码接入调查 · Draft" wide onClose={() => setInspection(null)}><p className="hint">只读调查结果。草稿仍需人工审阅和目标验证，不能作为已 Qualified 的正式 evaluator。</p><pre className="detail-code">{JSON.stringify(inspection, null, 2)}</pre></Modal>}
   </div>;
 }

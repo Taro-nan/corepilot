@@ -2,16 +2,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import type { ProjectRecord } from '../contracts/project.js';
-import type { Experiment, Measurement } from '../contracts/optimization-domain.js';
+import type { Experiment } from '../contracts/optimization-domain.js';
 import { OPTIMIZATION_DOMAIN_SCHEMA_VERSION } from '../contracts/optimization-domain.js';
 import type { ExperimentExecutionPlan, ExperimentExecutionStep } from '../contracts/runner-rpc.js';
 import type { ValidationTestPlan } from '../contracts/validation-assets.js';
 import { loadOptimizationConfig, resolveRunnerConfig } from '../config/optimization-config.js';
 import { commandBuild, isolatedWorkspaceBuild, isolatedCmakeArtifact } from '../config/build-command.js';
 import { ApiError } from '../core/api-error.js';
+import { isRunnerSubmissionRejected } from '../core/experiment-execution-backend.js';
 import { isRegisteredRunner } from '../config/runner-config.js';
 import { LibraryPackageLoader } from '../library-package/loader.js';
-import { RunnerClient, RunnerClientError } from '../client/runner-client.js';
+import { RunnerClient, RunnerClientError, requireRunnerArtifactPathCheck, requireRunnerSamplingOrder, requireRunnerStoreIdentity } from '../client/runner-client.js';
 import { AsyncSshTransport } from '../testpack/remote-transport.js';
 import type { TargetConfig } from '../config/target-config.js';
 import type { RemoteValidationTransport } from '../workspace/validation-runner.js';
@@ -27,10 +28,12 @@ import { createFormalEvaluatorSteps } from '../evaluator/formal-plan.js';
 import { snapshotValidationAssets, archiveValidationAssets, validationAssetFiles } from './validation-asset-files.js';
 import { packageBaselineBinding } from '../library-package/task-definition.js';
 import { stageVerifiedBinaryBaseline } from '../workspace/baseline-bundle-staging.js';
-import { readValidationQuality, qualityProbeSteps, validationQualityResult } from '../evaluator/validation-quality.js';
+import { readValidationQuality, qualityProbeSteps } from '../evaluator/validation-quality.js';
 import type { ValidationQualityPlan } from '../contracts/validation-quality.js';
-import { calibratePerformance } from '../evaluator/performance-statistics.js';
 import type { ValidationCase } from '../contracts/validation-testpack.js';
+import { trialSummary } from './validation-trial-summary.js';
+import { assertGeneratedHarnessApis, assertGeneratedHarnessResolution, generatedHarnessUsage } from '../evaluator/generated-harness-compatibility.js';
+import { publishTrialRecord, trialRequestDigest, trialRequestIdentity } from '../storage/validation-trial-intake.js';
 
 interface TrialRecord {
   schema_version: 1;
@@ -44,6 +47,7 @@ interface TrialRecord {
   source_commit: string;
   source_branch: string | null;
   machine_id: string | null;
+  runner_store_instance_id?: string;
   case_ids: string[];
   workload_ids: string[];
   artifact_path: string;
@@ -64,43 +68,24 @@ interface TrialRecord {
   quality?: ValidationQualityPlan;
   correctness_inputs?: Array<{ input_id: string }>;
   workload_specs?: ValidationCase[];
+  request_key_digest?: string;
+  request_digest?: string;
 }
 
-function trialSummary(record: TrialRecord, measurements: Measurement[]) {
-  const correctness = record.case_ids.map(id => ({ id, observation: measurements.find(item => item.kind === 'CORRECTNESS_CASE' &&
-    item.subject_id === id && item.role === 'EVALUATOR' && item.sample_index === null) ?? null }));
-  const sampleCount = record.test_plan?.sampling.sample_count ?? 1;
-  const roles = record.mode === 'comparison' || record.mode === 'calibration' ? ['BASELINE', 'CANDIDATE'] : ['CANDIDATE'];
-  const performance = record.workload_ids.flatMap(id => roles.flatMap(role => Array.from({ length: sampleCount }, (_, index) => ({
-    id: `${id}/${role}/${index}`, observation: measurements.find(item => item.kind === 'PERFORMANCE_SAMPLE' &&
-      item.subject_id === id && item.role === role && item.sample_index === index) ?? null }))));
-  const median = (values: number[]) => { values.sort((a, b) => a - b); const i = Math.floor(values.length / 2); return values.length % 2 ? values[i] : (values[i - 1] + values[i]) / 2; };
-  const comparisons = record.mode === 'comparison' || record.mode === 'calibration' ? record.workload_ids.map(id => {
-    const samples = (role: string) => measurements.filter(item => item.kind === 'PERFORMANCE_SAMPLE' && item.role === role && item.subject_id === id &&
-      item.validity === 'VALID' && item.unit === 'seconds' && typeof item.value === 'number' && item.value > 0).sort((a,b) => (a.sample_index ?? -1) - (b.sample_index ?? -1)).map(item => item.value as number);
-    const baseline = samples('BASELINE'), candidate = samples('CANDIDATE');
-    const complete = baseline.length === sampleCount && candidate.length === sampleCount;
-    return { workload_id: id, ...record.workload_conditions?.find(item => item.workload_id === id), baseline_samples: baseline, candidate_samples: candidate,
-      baseline_median: complete ? median([...baseline]) : null, candidate_median: complete ? median([...candidate]) : null,
-      speedup: complete ? median([...baseline]) / median([...candidate]) : null };
-  }) : [];
-  return {
-    correctness: { planned: correctness.length, passed: correctness.filter(item => item.observation?.value === 'PASS' && item.observation.validity === 'VALID' && item.observation.unit === null).length,
-      failed: correctness.filter(item => item.observation?.value === 'FAIL' || item.observation?.validity === 'INVALID').length,
-      missing: correctness.filter(item => !item.observation).map(item => item.id) },
-    performance: { planned: performance.length, measured: performance.filter(item => typeof item.observation?.value === 'number' &&
-      item.observation.value > 0 && item.observation.unit === 'seconds' && item.observation.validity === 'VALID').length,
-      missing: performance.filter(item => !item.observation).map(item => item.id) },
-    comparisons,
-    ...(record.mode === 'calibration' && record.test_plan?.statistics && record.workload_specs ? { calibration: calibratePerformance({ performance: {
-      statistics: record.test_plan.statistics, cases: record.workload_specs, sampling: { warmup: record.test_plan.sampling.warmup_count,
-        samples: record.test_plan.sampling.sample_count, interleave_seed: record.test_plan.seed, bootstrap_iterations: record.test_plan.statistics.iterations },
-      thresholds: { weighted_geomean_min: 1, overall_ci_lower_min: 1, key_case_ci_lower_min: 1, confidence_level: record.test_plan.statistics.confidence_level }, key_cases: [],
-    } }, comparisons.map(row => ({ case_id: row.workload_id, baseline_samples: row.baseline_samples, candidate_samples: row.candidate_samples,
-      sample_indices: { baseline: measurements.filter(m => m.kind === 'PERFORMANCE_SAMPLE' && m.subject_id === row.workload_id && m.role === 'BASELINE').map(m => m.sample_index!).sort((a,b) => a-b),
-        candidate: measurements.filter(m => m.kind === 'PERFORMANCE_SAMPLE' && m.subject_id === row.workload_id && m.role === 'CANDIDATE').map(m => m.sample_index!).sort((a,b) => a-b) } }))) } : {}),
-    quality: validationQualityResult(record.quality, record.correctness_inputs ?? record.case_ids.map(input_id => ({ input_id })), measurements),
-  };
+interface TrialRequestReceipt { schema_version: 1; project_id: string; trial_id: string; key_digest: string; request_digest: string }
+interface ClosedTrialRequest { schema_version: 1; kind: 'CLOSED_TRIAL_REQUEST'; project_id: string; trial_id: string; request_key_digest: string }
+type TrialStartOptions = { mode?: 'correctness' | 'comparison' | 'smoke' | 'calibration'; expected_digest?: string;
+  build?: unknown; expected_package_digest?: unknown; requestId?: string };
+interface TrialStartResponse { trial_id: string; status: string; source_commit: string; evaluator_digest: string;
+  remote_workspace?: ReturnType<typeof remoteRunLayout>; machine_name?: string; build?: ValidationCommand }
+const activeIntakes = new Map<string, { digest: string; result: Promise<TrialStartResponse> }>();
+
+function intakeDigest(project: ProjectRecord, packageId: string, version: string, targetId: string, branch: string | undefined,
+  purpose: TrialRecord['purpose'], options: TrialStartOptions): string {
+  return trialRequestDigest({ schema_version: 1, project_id: project.project_id, package_id: packageId,
+    package_version: version, target_id: targetId, source_branch: branch ?? null, purpose, mode: options.mode ?? 'smoke',
+    expected_digest: options.expected_digest ?? null, expected_package_digest: { provided: options.expected_package_digest !== undefined, value: options.expected_package_digest ?? null },
+    build: { provided: options.build !== undefined, value: options.build ?? null } });
 }
 
 /** Draft smoke runs use the existing Runner DEVELOPMENT_FEEDBACK experiment protocol. */
@@ -117,6 +102,48 @@ export class ValidationTrialService {
     return path.join(this.dataDir, 'projects', project.project_id, 'validation-trials', `${trialId.slice('validation:'.length)}.json`);
   }
 
+  private requestReceiptPath(project: ProjectRecord, trialId: string) {
+    return path.join(path.dirname(this.trialPath(project, trialId)), 'requests', `${trialId.slice('validation:'.length)}.json`);
+  }
+
+  private decision(project: ProjectRecord, requestId: string): TrialRecord | ClosedTrialRequest | null {
+    const identity = trialRequestIdentity(project.project_id, requestId), filename = this.trialPath(project, identity.trialId);
+    if (!fs.existsSync(filename)) return null;
+    const record = JSON.parse(fs.readFileSync(filename, 'utf8')) as TrialRecord | ClosedTrialRequest;
+    if (record.project_id !== project.project_id || record.trial_id !== identity.trialId || record.request_key_digest !== identity.keyDigest) {
+      throw new ApiError(409, 'TRIAL_REQUEST_IDENTITY_CONFLICT', '请求身份与已有记录不一致，请联系维护者核对。');
+    }
+    return record;
+  }
+
+  requestStatus(project: ProjectRecord, requestId: string) {
+    const identity = trialRequestIdentity(project.project_id, requestId);
+    const decision = this.decision(project, requestId);
+    if (decision) return 'kind' in decision ? { state: 'CLOSED' as const } : { state: 'CREATED' as const, trial_id: decision.trial_id };
+    const filename = this.requestReceiptPath(project, identity.trialId);
+    if (!fs.existsSync(filename)) return { state: 'NOT_FOUND' as const };
+    const receipt = JSON.parse(fs.readFileSync(filename, 'utf8')) as TrialRequestReceipt;
+    if (receipt.project_id !== project.project_id || receipt.trial_id !== identity.trialId || receipt.key_digest !== identity.keyDigest) {
+      throw new ApiError(409, 'TRIAL_REQUEST_IDENTITY_CONFLICT', '请求身份与已有记录不一致，请联系维护者核对。');
+    }
+    return { state: 'PREPARING' as const };
+  }
+
+  /** Fence only an uncreated request. A created job is returned, never cancelled. */
+  closeRequest(project: ProjectRecord, requestId: string) {
+    const identity = trialRequestIdentity(project.project_id, requestId);
+    const closed: ClosedTrialRequest = { schema_version: 1, kind: 'CLOSED_TRIAL_REQUEST', project_id: project.project_id,
+      trial_id: identity.trialId, request_key_digest: identity.keyDigest };
+    publishTrialRecord(this.trialPath(project, identity.trialId), closed);
+    return this.requestStatus(project, requestId);
+  }
+
+  private startResponse(record: TrialRecord) {
+    const state = record.preparation?.state ?? 'UNKNOWN';
+    return { trial_id: record.trial_id, status: state, source_commit: record.source_commit, evaluator_digest: record.evaluator_digest,
+      remote_workspace: record.remote_workspace, machine_name: record.machine_name, build: record.build };
+  }
+
   private connection(project: ProjectRecord, machineId?: string | null) {
     const config = loadOptimizationConfig(project.config_path).config;
     const id = machineId === undefined ? (isRegisteredRunner(config.runner) ? config.runner.machine_id : null) : machineId;
@@ -128,8 +155,49 @@ export class ValidationTrialService {
   }
 
   async start(project: ProjectRecord, packageId: string, version: string, targetId: string, branch?: string,
-    purpose: TrialRecord['purpose'] = 'VALIDATION_DRAFT', options: { mode?: 'correctness' | 'comparison' | 'smoke' | 'calibration'; expected_digest?: string;
-      build?: unknown; expected_package_digest?: unknown } = {}) {
+    purpose: TrialRecord['purpose'] = 'VALIDATION_DRAFT', options: TrialStartOptions = {}): Promise<TrialStartResponse> {
+    if (options.requestId === undefined) return this.create(project, packageId, version, targetId, branch, purpose, options);
+    const identity = trialRequestIdentity(project.project_id, options.requestId);
+    const key = `${path.resolve(this.dataDir)}\0${identity.keyDigest}`;
+    const digest = intakeDigest(project, packageId, version, targetId, branch, purpose, options);
+    const active = activeIntakes.get(key);
+    if (active) {
+      if (active.digest !== digest) throw new ApiError(409, 'TRIAL_REQUEST_CONFLICT', '同一请求标识已用于其他试跑条件，请核对原请求。');
+      return active.result;
+    }
+    const result = this.create(project, packageId, version, targetId, branch, purpose, options);
+    activeIntakes.set(key, { digest, result });
+    try { return await result; }
+    finally { if (activeIntakes.get(key)?.result === result) activeIntakes.delete(key); }
+  }
+
+  private async create(project: ProjectRecord, packageId: string, version: string, targetId: string, branch: string | undefined,
+    purpose: TrialRecord['purpose'], options: TrialStartOptions): Promise<TrialStartResponse> {
+    const request = options.requestId === undefined ? null : trialRequestIdentity(project.project_id, options.requestId);
+    const digest = request ? intakeDigest(project, packageId, version, targetId, branch, purpose, options) : null;
+    const existing = () => {
+      if (!request || options.requestId === undefined) return null;
+      const decision = this.decision(project, options.requestId);
+      if (!decision) return null;
+      if ('kind' in decision) throw new ApiError(409, 'TRIAL_REQUEST_CLOSED', '原请求已关闭，不能再使用此请求标识。');
+      if (decision.request_digest !== digest) throw new ApiError(409, 'TRIAL_REQUEST_CONFLICT', '同一请求标识已用于其他试跑条件，请核对原请求。');
+      return this.startResponse(decision);
+    };
+    const previous = existing();
+    if (previous) return previous;
+    if (request) {
+      const receipt: TrialRequestReceipt = { schema_version: 1, project_id: project.project_id, trial_id: request.trialId,
+        key_digest: request.keyDigest, request_digest: digest! };
+      const filename = this.requestReceiptPath(project, request.trialId);
+      if (!publishTrialRecord(filename, receipt)) {
+        const current = JSON.parse(fs.readFileSync(filename, 'utf8')) as TrialRequestReceipt;
+        if (current.project_id !== project.project_id || current.trial_id !== request.trialId || current.key_digest !== request.keyDigest || current.request_digest !== digest) {
+          throw new ApiError(409, 'TRIAL_REQUEST_CONFLICT', '同一请求标识已用于其他试跑条件，请核对原请求。');
+        }
+      }
+      const decided = existing();
+      if (decided) return decided;
+    }
     if (packageId !== `project-${project.project_id.slice(0, 8)}`) throw new Error('只能试跑本项目生成的验证草稿');
     const resolved = this.catalog.resolveSelection({ package_id: packageId, package_version: version, target_id: targetId });
     if (!['DRAFT', 'REVIEWED'].includes(resolved.loaded.manifest.qualification.state) || resolved.bundle.qualification.status !== 'DRAFT') throw new Error('试跑仅适用于尚未获资格的验证草稿');
@@ -146,12 +214,32 @@ export class ValidationTrialService {
     }
     const requestedBuild = buildDefinition;
     buildDefinition = isolatedWorkspaceBuild(buildDefinition);
+    const mode = options.mode ?? 'smoke';
+    if (purpose !== 'BASELINE_BUILD') {
+      assertGeneratedHarnessResolution(resolved.bundle);
+      assertGeneratedHarnessApis(resolved.bundle, { correctness: true, performance: mode !== 'correctness',
+        baseline: mode === 'comparison' || mode === 'calibration' });
+      if (mode === 'calibration' && generatedHarnessUsage(resolved.bundle).performance) {
+        const conditions = readValidationTestPlan(resolved.bundle.root, resolved.bundle.manifest, resolved.functionDefinition.api);
+        if (conditions.candidate_api !== conditions.baseline_api) throw new ApiError(400, 'CALIBRATION_API_MISMATCH',
+          'A/A 校准需要两端使用同一库的同一个 API；请建立两端 API 一致的校准方案。');
+      }
+    }
     const connection = this.connection(project);
     const client = new RunnerClient({ baseUrl: connection.runner.endpoint, token: connection.runner.token,
       requestTimeoutMs: connection.runner.requestTimeoutMs });
-    const probe = await client.probe();
+    let probe: Awaited<ReturnType<RunnerClient['probe']>>;
+    let runnerStoreInstanceId: string;
+    try {
+      probe = await client.probe();
+      runnerStoreInstanceId = requireRunnerStoreIdentity(probe.health);
+      client.bindStoreIdentity(runnerStoreInstanceId);
+      if (purpose !== 'BASELINE_BUILD') requireRunnerArtifactPathCheck(probe.health);
+    } catch (error) {
+      if (error instanceof RunnerClientError && error.code.startsWith('RUNNER_')) throw new ApiError(409, error.code, error.message);
+      throw error;
+    }
     if (probe.health.capabilities?.source_archive_upload !== 1) throw new Error('请更新执行机器的 Runner：此版本需要支持源码归档上传，在目标机直接解包和构建');
-    const mode = options.mode ?? 'smoke';
     const testPlan = readValidationTestPlan(resolved.bundle.root, resolved.bundle.manifest, resolved.functionDefinition.api);
     if (mode === 'calibration' && (!testPlan.statistics || testPlan.sampling.sample_count < testPlan.statistics.min_samples)) throw new Error('A/A 校准需要固定统计方案；请在测试条件选择「重复测量」并保存，样本数需满足统计最少样本要求');
     const comparison = purpose !== 'BASELINE_BUILD' && mode === 'comparison';
@@ -159,6 +247,7 @@ export class ValidationTrialService {
     const baselinePath = config.validation.baseline_artifact ?? '';
     const binding = comparison ? packageBaselineBinding(resolved, baselinePath) : null;
     if (purpose !== 'BASELINE_BUILD') {
+      if (mode !== 'correctness') requireRunnerSamplingOrder(probe.health, testPlan.sampling.order);
       if (options.expected_digest && options.expected_digest !== resolved.bundle.content_digest) throw new Error('测试方案已变化，请重新读取后试跑');
       if (!testPlan.execution_matrix && !testPlan.resources.cpu_set) throw new Error('请先在测试条件中设置并保存 CPU 集合');
       if (testPlan.execution_matrix && probe.health.capabilities?.resource_matrix !== 1) throw new Error('请更新执行机器 Runner，以支持多线程和绑核配置矩阵');
@@ -181,7 +270,7 @@ export class ValidationTrialService {
     const sourceBranch = branch ?? project.source_branch ?? null;
     if (purpose === 'BASELINE_BUILD' && !branch) throw new Error('请选择要作为比较基线的本地 Git 分支');
     const identity = await gitSourceVersion(project.repository_root, sourceBranch ? `refs/heads/${sourceBranch}` : 'HEAD');
-    const trialId = `validation:${randomUUID()}`;
+    const trialId = request?.trialId ?? `validation:${randomUUID()}`;
     const runId = trialId.slice('validation:'.length);
     const transport = this.transportFactory(connection.target);
     const runnerRoot = connection.target.workspace_root.replace(/\\/g, '/').replace(/\/+$/, '');
@@ -204,19 +293,20 @@ export class ValidationTrialService {
       status: 'PENDING', validity: 'UNKNOWN', failure_category: null, evaluator: { id: resolved.bundle.manifest.evaluator_id,
         version, digest: resolved.bundle.content_digest }, baseline: comparison ? { id: resolved.target.artifacts.baseline.id, digest: binding!.artifactDigest } : { id: 'none' },
       declared_context: { classification: 'DEVELOPMENT_ONLY', purpose,
-        project_id: project.project_id, source_commit: identity.commit, evaluator_digest: resolved.bundle.content_digest,
+        project_id: project.project_id, source_commit: identity.commit, evaluator_digest: resolved.bundle.content_digest, runner_store_instance_id: runnerStoreInstanceId,
         test_plan: testPlan, machine_identity_sha256: probe.machine.machine_identity_sha256, comparison, calibration: mode === 'calibration' ? 'AA_SAME_ARTIFACT' : null,
         project_name: project.name, source_branch: sourceBranch, workspace: layout },
       observed_context: null, evaluation: null, started_at: null, ended_at: null, created_at: now, updated_at: now };
     const record: TrialRecord = { schema_version: 1, trial_id: trialId, purpose, project_id: project.project_id,
       package_id: packageId, package_version: version, target_id: targetId, evaluator_digest: resolved.bundle.content_digest,
-      source_commit: identity.commit, source_branch: sourceBranch, machine_id: connection.machineId,
+      source_commit: identity.commit, source_branch: sourceBranch, machine_id: connection.machineId, runner_store_instance_id: runnerStoreInstanceId,
       case_ids: purpose === 'BASELINE_BUILD' ? [] : cases.map(item => item.case_id),
       workload_ids: purpose === 'BASELINE_BUILD' ? [] : workloads.map(item => item.workload_id),
       artifact_path: artifact, created_at: now, machine_name: connection.machineName ?? probe.machine.hostname,
       remote_workspace: layout, build: { ...build, cwd: buildCwd }, build_definition: buildDefinition,
       ...(requestedBuild !== buildDefinition ? { requested_build_definition: requestedBuild } : {}),
-      preparation: { state: 'PREPARING', phase: 'ARCHIVING', message: '正在按选定 commit 导出源码归档，无需在本机检出文件' } };
+      preparation: { state: 'PREPARING', phase: 'ARCHIVING', message: '正在按选定 commit 导出源码归档，无需在本机检出文件' },
+      ...(request ? { request_key_digest: request.keyDigest, request_digest: digest! } : {}) };
     record.mode = mode;
     record.test_plan = testPlan;
     record.quality = readValidationQuality(resolved.bundle.root, cases);
@@ -231,10 +321,22 @@ export class ValidationTrialService {
     const filename = this.trialPath(project, trialId);
     fs.mkdirSync(path.dirname(filename), { recursive: true });
     const saveRecord = () => { const temporary = filename + '.tmp'; fs.writeFileSync(temporary, JSON.stringify(record, null, 2) + '\n', { mode: 0o600 }); fs.renameSync(temporary, filename); };
-    saveRecord();
+    if (request) {
+      if (!publishTrialRecord(filename, record)) {
+        const decided = existing();
+        if (decided) return decided;
+        throw new Error('trial request decision disappeared');
+      }
+    } else saveRecord();
     // Only small evaluator files are snapshotted on Control; the source is never checked out here.
-    const localAssets = snapshotValidationAssets(resolved.bundle.root, filename.replace(/\.json$/, '.assets'), resolved.bundle.content_digest);
     this.preparing.add(trialId);
+    let localAssets: string;
+    try { localAssets = snapshotValidationAssets(resolved.bundle.root, filename.replace(/\.json$/, '.assets'), resolved.bundle.content_digest); }
+    catch (error) {
+      record.preparation = { state: 'FAILED', phase: 'SNAPSHOTTING', message: '固定测试文件失败，请检查后创建新试跑。' };
+      try { saveRecord(); } finally { this.preparing.delete(trialId); }
+      throw error;
+    }
     // The response owns only the stable ID. Preparing/transport and Runner execution outlive the browser request.
     const prepare = async () => {
       let submitting = false;
@@ -258,7 +360,7 @@ export class ValidationTrialService {
           const remoteRoot = path.posix.join(layout.run_root, 'baselines');
           baseline = binding!.bundle && binding!.bundleRoot && binding!.entryPath
             ? await stageVerifiedBinaryBaseline({ bundle: binding!.bundle, bundleRoot: binding!.bundleRoot, entryPath: binding!.entryPath,
-              expectedDigest: binding!.artifactDigest, remoteRoot, target: connection.target, runner: connection.runner })
+              expectedDigest: binding!.artifactDigest, remoteRoot, target: connection.target, runner: { ...connection.runner, storeInstanceId: runnerStoreInstanceId } })
             : await stageRemoteBaseline({ sourceArtifact: baselinePath, sourceLocation: 'control', expectedDigest: binding!.artifactDigest,
               transport, remoteWorkspace: remoteRoot });
         }
@@ -283,11 +385,13 @@ export class ValidationTrialService {
           steps, output_directory: layout.logs_root, build_directory: layout.build_root };
         record.preparation = { state: 'PREPARING', phase: 'SUBMITTING', message: '正在向 Runner 提交构建与测试计划' }; saveRecord();
         submitting = true;
-        await client.submitExperiment(plan);
+        const submitted = await client.submitExperiment(plan);
+        if (submitted.experiment_id !== trialId) throw new Error('Runner 提交回执与本次试跑身份不一致');
         record.preparation = { state: 'READY', phase: 'SUBMITTED', message: null };
       } catch (error) {
-        const unknown = submitting && !(error instanceof RunnerClientError && error.status !== null);
+        const unknown = submitting && !isRunnerSubmissionRejected(error);
         record.preparation = { state: unknown ? 'UNKNOWN' : 'FAILED',
+          ...(submitting ? { phase: 'SUBMITTING' } : {}),
           message: `${unknown ? 'Runner 提交结果未知，请查询原试跑 ID。' : '试跑准备或提交失败：'}${(error as Error).message}` };
       } finally {
         saveRecord();
@@ -304,55 +408,91 @@ export class ValidationTrialService {
     const root = path.join(this.dataDir, 'projects', project.project_id, 'validation-trials');
     if (!fs.existsSync(root)) return [];
     return fs.readdirSync(root).filter(filename => /^[a-f0-9-]{36}\.json$/.test(filename))
-      .map(filename => JSON.parse(fs.readFileSync(path.join(root, filename), 'utf8')) as TrialRecord)
-      .filter(record => record.project_id === project.project_id)
+      .map(filename => JSON.parse(fs.readFileSync(path.join(root, filename), 'utf8')) as TrialRecord | ClosedTrialRequest)
+      .filter((record): record is TrialRecord => record.project_id === project.project_id && !('kind' in record && record.kind === 'CLOSED_TRIAL_REQUEST'))
       .sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, 50);
   }
 
   async download(project: ProjectRecord, trialId: string) {
     const filename = this.trialPath(project, trialId);
-    const record = JSON.parse(fs.readFileSync(filename, 'utf8')) as TrialRecord;
+    const record = JSON.parse(fs.readFileSync(filename, 'utf8')) as TrialRecord | ClosedTrialRequest;
+    if ('kind' in record) throw new ApiError(404, 'TRIAL_NOT_FOUND', '此请求尚未创建试跑。');
     if (record.project_id !== project.project_id) throw new Error('validation trial identity mismatch');
     return archiveValidationAssets(filename.replace(/\.json$/, '.assets'), record);
   }
 
   files(project: ProjectRecord, trialId: string) {
     const filename = this.trialPath(project, trialId);
-    const record = JSON.parse(fs.readFileSync(filename, 'utf8')) as TrialRecord;
+    const record = JSON.parse(fs.readFileSync(filename, 'utf8')) as TrialRecord | ClosedTrialRequest;
+    if ('kind' in record) throw new ApiError(404, 'TRIAL_NOT_FOUND', '此请求尚未创建试跑。');
     if (record.project_id !== project.project_id) throw new Error('validation trial identity mismatch');
     return validationAssetFiles(filename.replace(/\.json$/, '.assets'));
   }
 
   async status(project: ProjectRecord, trialId: string) {
     const filename = this.trialPath(project, trialId);
-    const record = JSON.parse(fs.readFileSync(filename, 'utf8')) as TrialRecord;
+    const record = JSON.parse(fs.readFileSync(filename, 'utf8')) as TrialRecord | ClosedTrialRequest;
+    if ('kind' in record) throw new ApiError(404, 'TRIAL_NOT_FOUND', '此请求尚未创建试跑。');
     if (record.project_id !== project.project_id || record.trial_id !== trialId) throw new Error('validation trial identity mismatch');
     const preparation = record.preparation;
-    if (preparation && preparation.state !== 'READY' && preparation.state !== 'UNKNOWN') {
+    const interruptedSubmission = preparation?.state === 'PREPARING' && preparation.phase === 'SUBMITTING' && !this.preparing.has(trialId);
+    if (preparation && preparation.state !== 'READY' && preparation.state !== 'UNKNOWN' && !interruptedSubmission) {
       const status = preparation.state === 'PREPARING' && !this.preparing.has(trialId) ? 'UNKNOWN' : preparation.state;
       return { trial: record, status: { status, failure: status === 'PREPARING' ? null : {
         message: status === 'UNKNOWN' ? 'Control 服务在准备期间中断，请核对原试跑 ID；系统不会自动重复提交。' : preparation.message } },
         commands: [], measurements: [], summary: trialSummary(record, []), passed: false, formal_evidence: false };
     }
-    const connection = this.connection(project, record.machine_id);
-    const client = new RunnerClient({ baseUrl: connection.runner.endpoint, token: connection.runner.token,
-      requestTimeoutMs: connection.runner.requestTimeoutMs });
-    const status = await client.getExperiment(trialId);
-    const [commandResult, measurementResult, output] = await Promise.all([
-      client.getCommandExecutions(trialId), client.getMeasurements(trialId),
-      record.remote_workspace ? client.getExecutionOutput(trialId).catch(() => null) : Promise.resolve(null),
-    ]);
+    if (!record.runner_store_instance_id) {
+      return { trial: record, status: { status: 'UNKNOWN', failure: {
+        code: 'RUNNER_STORE_IDENTITY_UNAVAILABLE',
+        message: '历史试跑未记录 Runner 数据库身份，请维护者核对原机器和作业；系统不会自动重复提交。' } },
+        commands: [], measurements: [], summary: trialSummary(record, []), passed: false, formal_evidence: false };
+    }
+    let status: Awaited<ReturnType<RunnerClient['getExperiment']>>;
+    let commandResult: Awaited<ReturnType<RunnerClient['getCommandExecutions']>>;
+    let measurementResult: Awaited<ReturnType<RunnerClient['getMeasurements']>>;
+    let output: Awaited<ReturnType<RunnerClient['getExecutionOutput']>>;
+    try {
+      const connection = this.connection(project, record.machine_id);
+      const client = new RunnerClient({ baseUrl: connection.runner.endpoint, token: connection.runner.token,
+        requestTimeoutMs: connection.runner.requestTimeoutMs });
+      client.bindStoreIdentity(record.runner_store_instance_id);
+      status = await client.getExperiment(trialId);
+      if (status.experiment_id !== trialId) throw new ApiError(409, 'TRIAL_RUNNER_IDENTITY_MISMATCH', 'Runner 返回了其他实验的状态');
+      [commandResult, measurementResult, output] = await Promise.all([
+        client.getCommandExecutions(trialId), client.getMeasurements(trialId),
+        record.remote_workspace ? client.getExecutionOutput(trialId).catch(error => {
+          if (error instanceof RunnerClientError && ['RUNNER_STORE_MISMATCH', 'RUNNER_STORE_GUARD_UNAVAILABLE'].includes(error.code)) throw error;
+          return null;
+        }) : Promise.resolve(null),
+      ]);
+    } catch (error) {
+      const rawCode = error instanceof RunnerClientError || error instanceof ApiError ? error.code : '';
+      const code = /^[A-Z0-9_]{1,100}$/.test(rawCode) ? rawCode : 'TRIAL_RECONCILIATION_FAILED';
+      const reason = code === 'RUNNER_STORE_MISMATCH' ? '当前 Runner 数据库与原试跑不一致，请恢复原 Runner 后查询。'
+        : code === 'RUNNER_STORE_GUARD_UNAVAILABLE' ? '原 Runner 的数据库身份保护路径不可用，请维护者检查 Runner 版本和代理配置。'
+          : code === 'RUNNER_STORE_IDENTITY_UNAVAILABLE' ? '原试跑的 Runner 数据库身份无效，请维护者核对原作业。'
+            : code === 'TRIAL_RUNNER_IDENTITY_MISMATCH' ? 'Runner 返回的作业身份不匹配，请核对原机器和 Runner。'
+              : error instanceof RunnerClientError && error.status === 404
+                ? 'Runner 未找到原试跑，不能据此认定未执行；请核对原机器、Runner 和作业 ID。'
+                : '无法确认 Runner 中原试跑的状态，请检查原机器和作业后继续查询。';
+      return { trial: record, status: { status: 'UNKNOWN', failure: {
+        code, message: `${reason}系统不会自动重复提交。` } },
+        commands: [], measurements: [], summary: trialSummary(record, []), passed: false, formal_evidence: false };
+    }
     const commands = commandResult.command_executions;
     const measurements = measurementResult.measurements;
-    const summary = trialSummary(record, measurements);
+    const summary = trialSummary(record, measurements, commands);
     return { trial: record, status, commands, measurements, summary, output,
       passed: status.status === 'SUCCEEDED' && summary.correctness.passed === summary.correctness.planned &&
-        summary.performance.measured === summary.performance.planned && ['NOT_CONFIGURED', 'PASSED'].includes(summary.quality.status),
+        summary.performance.measured === summary.performance.planned && summary.issues.length === 0 &&
+        ['NOT_CONFIGURED', 'PASSED'].includes(summary.quality.status),
       formal_evidence: false };
   }
 
   async freezeBranchArtifact(project: ProjectRecord, trialId: string, artifactRelativePath?: string) {
-    const record = JSON.parse(fs.readFileSync(this.trialPath(project, trialId), 'utf8')) as TrialRecord;
+    const record = JSON.parse(fs.readFileSync(this.trialPath(project, trialId), 'utf8')) as TrialRecord | ClosedTrialRequest;
+    if ('kind' in record) throw new ApiError(404, 'TRIAL_NOT_FOUND', '此请求尚未创建试跑。');
     if (record.project_id !== project.project_id || record.purpose !== 'BASELINE_BUILD' || !record.source_branch) {
       throw new Error('只有本项目成功完成的分支构建才能固定为比较基线');
     }

@@ -49,7 +49,9 @@ export function candidateEvaluationFeedback(input: {
   const validity = resourcePolicy?.validity;
   const resourceValidity = validity === 'VALID' || validity === 'INVALID' || validity === 'NOT_ENFORCED' ? validity : 'UNKNOWN';
   const uncertain = performance?.statistics?.verdict === 'INCONCLUSIVE' || performance?.statistics?.verdict === 'INVALID';
-  const failureCategory = status?.failure_category ?? (!validation.build.ok ? 'BUILD_FAILURE' : correctnessStatus === 'FAILED' ? 'CORRECTNESS_FAILURE' : performance?.passed === false && !uncertain ? 'PERFORMANCE_TARGET_NOT_MET' : null);
+  const performanceFailure = performance?.gate_version === 4 && (performance.statistics?.comparison === 'REGRESSED' || performance.workloads.some(row => row.regression))
+    ? 'PERFORMANCE_REGRESSION' : 'PERFORMANCE_TARGET_NOT_MET';
+  const failureCategory = status?.failure_category ?? (!validation.build.ok ? 'BUILD_FAILURE' : correctnessStatus === 'FAILED' ? 'CORRECTNESS_FAILURE' : performance?.passed === false && !uncertain ? performanceFailure : null);
   const failureClassification = status ? classifyExperimentFailure({ ...status, failure_category: failureCategory }) : null;
   if (failureClassification?.evaluation_status === 'PASS' &&
       (uncertain || correctnessStatus !== 'PASSED' || !validation.correctness_coverage.complete || (validation.performance && !performance))) {
@@ -65,7 +67,7 @@ export function candidateEvaluationFeedback(input: {
     schema_version: 1,
     candidate_id: input.candidateId ?? status?.candidate_id ?? null,
     experiment_id: input.experimentId ?? status?.experiment_id ?? null,
-    experiment_validity: status?.validity ?? 'UNKNOWN',
+    experiment_validity: performance?.statistics?.verdict === 'INVALID' ? 'INVALID' : status?.validity ?? 'UNKNOWN',
     correctness_status: correctnessStatus,
     correctness_coverage: { ...validation.correctness_coverage },
     failed_cases: failedCases.map(item => ({
@@ -87,7 +89,7 @@ export function candidateEvaluationFeedback(input: {
     failure_classification: failureClassification,
     performance_summary: {
       status: !validation.performance ? 'NOT_EXECUTED' : status?.validity === 'INVALID' || performance?.statistics?.verdict === 'INVALID' ? 'INVALID' : !validation.performance.ok ? 'FAILED' : !performance ? 'NOT_EVALUATED' : performance.passed ? 'PASSED' : uncertain ? 'INCONCLUSIVE' : 'FAILED',
-      classification: !status ? 'DEVELOPMENT_ONLY' : status.validity === 'VALID' ? 'FORMAL' : 'DIAGNOSTIC_ONLY',
+      classification: !status ? 'DEVELOPMENT_ONLY' : status.validity === 'VALID' && performance?.statistics?.verdict !== 'INVALID' ? 'FORMAL' : 'DIAGNOSTIC_ONLY',
       weighted_geomean: performance?.weighted_geomean ?? null,
       overall_ci_lower: performance?.overall_ci_lower ?? null,
       key_case_ci_lower: performance?.key_case_ci_lower ?? null,

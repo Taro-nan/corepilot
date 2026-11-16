@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
+import { parseArgs } from 'node:util';
+import { parseSourceScope } from '../contracts/source-scope.js';
 import type { WorkbenchContext } from './context.js';
 import { parseOptimizeCliInput } from '../config/optimize-cli-input.js';
 import { isBuildConfigured, loadOptimizationConfig, resolveConfiguredApiKey, resolveOptimizationApiKey, resolveOptimizationProxy, stringifyOptimizationConfig, REASONING_EFFORTS, type OptimizationConfig, type ReasoningEffort, type ResolvedModelCredential } from '../config/optimization-config.js';
@@ -113,15 +115,21 @@ async function optimize(ctx: WorkbenchContext, args: string[], io: CommandIO): P
       { label: '性能优化，提交到后台后返回', value: 'background' },
     ]);
     if (!mode) return { ok: true, message: '已取消优化。' };
-    args = ['--function', fn.trim(), ...(mode === 'correctness' ? [] : ['--performance']), ...(mode === 'background' ? [] : ['--watch'])];
+    let scopeArgs: string[] = [];
+    if (!loadOptimizationConfig(ctx.configPath).config.validation.library_package) {
+      const scope = await io.prompt('允许修改的源码文件或目录（逗号分隔）：');
+      if (!scope?.trim()) return { ok: true, message: '已取消优化。' };
+      scopeArgs = scope.split(/[,，\n]+/).map(item => item.trim()).filter(Boolean).flatMap(item => ['--allow', item]);
+    }
+    args = ['--function', fn.trim(), ...scopeArgs, ...(mode === 'correctness' ? [] : ['--performance']), ...(mode === 'background' ? [] : ['--watch'])];
   }
   const effective = args.some((arg) => arg === '--config' || arg.startsWith('--config=')) ? args : ['--config', ctx.configPath, ...args];
   const input = parseOptimizeCliInput(effective);
   const loaded = loadOptimizationConfig(input.configPath);
-  if (!loaded.config.validation.library_package && !isBuildConfigured(loaded.config.build)) return { ok: false, message: '请先使用 /build 配置构建命令。' };
+  if (input.verificationMode !== 'source_only' && !loaded.config.validation.library_package && !isBuildConfigured(loaded.config.build)) return { ok: false, message: '请先使用 /build 配置构建命令。' };
   const credential = resolveOptimizationApiKey(loaded.config, { cliApiKey: input.apiKey });
   const api = await ctx.getApi();
-  const result = await api.submitOptimizationWorkflow({ function_name: input.functionName, entry_file: input.entryFile, config_path: input.configPath, repository_root: input.repositoryRoot, enable_performance: input.enablePerformance, ...(input.budget ? { budget: input.budget } : {}) }, credential.apiKey ? { apiKey: credential.apiKey } : {}) as { workflow_id?: string };
+  const result = await api.submitOptimizationWorkflow({ function_name: input.functionName, entry_file: input.entryFile, config_path: input.configPath, repository_root: input.repositoryRoot, enable_performance: input.enablePerformance, ...(input.budget ? { budget: input.budget } : {}), ...(input.verificationMode ? { verification_mode: input.verificationMode } : {}), ...(input.candidateScope ? { candidate_scope: input.candidateScope } : {}), ...(input.sourceBranch ? { source_branch: input.sourceBranch } : {}) }, credential.apiKey ? { apiKey: credential.apiKey } : {}) as { workflow_id?: string };
   if (!result.workflow_id) return { ok: false, message: '后台没有返回 workflow_id。' };
   ctx.setCurrentWorkflow(result.workflow_id);
   io.print(`已提交优化工作流：${result.workflow_id}`);
@@ -621,15 +629,17 @@ export async function runCommandArgs(ctx: WorkbenchContext, name: string, args: 
     if (name === '/workflow') return await workflow(ctx, args, io);
     if (name === '/validation') return await configureValidation(ctx, io);
     if (name === '/check') {
+      const parsed = parseArgs({ args, strict: true, options: { allow: { type: 'string', multiple: true }, exclude: { type: 'string', multiple: true } } });
+      const candidateScope = parsed.values.allow || parsed.values.exclude ? parseSourceScope({ include: parsed.values.allow ?? [], exclude: parsed.values.exclude ?? [] }) : undefined;
       const loaded = loadOptimizationConfig(ctx.configPath);
       if (isRegisteredRunner(loaded.config.runner)) {
         const api = await ctx.getApi();
         const { projects } = await api.listProjects();
         const project = projects.find(item => path.resolve(item.config_path) === path.resolve(ctx.configPath));
-        if (project) return { ok: true, ...await api.projectAction(project.project_id, 'check', {}) as { message: string } };
+        if (project) return { ok: true, ...await api.projectAction(project.project_id, 'check', candidateScope ? { candidate_scope: candidateScope } : {}) as { message: string } };
         return { ok: false, message: '请先将此配置导入共享项目，再执行 corepilot project check <项目 ID>。' };
       }
-      return { ok: true, ...await checkOptimization(ctx.configPath) };
+      return { ok: true, ...await checkOptimization(ctx.configPath, undefined, { candidateScope }) };
     }
     if (name === '/task') return await task(ctx, args);
     if (name === '/model') return await configureModel(ctx, io);

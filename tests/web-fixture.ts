@@ -6,11 +6,14 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { SqliteTaskStore } from '../src/storage/sqlite-task-store.js';
+import { ControlIdentityGuard } from '../src/storage/control-identity.js';
 import { TaskHost } from '../src/core/task-host.js';
 import { OptimizationWorkflowService } from '../src/workflow/optimization-workflow-service.js';
 import { createHttpServer } from '../src/http/server.js';
 import { ProjectService } from '../src/application/project-service.js';
 import { TestingService } from '../src/application/testing-service.js';
+import { PrecisionAgentService } from '../src/application/precision-agent-service.js';
+import type { PrecisionLocalService } from '../src/application/precision-local-service.js';
 import { hypothesisProposal } from './hypothesis-fixture.js';
 import type { ProjectRecord } from '../src/contracts/project.js';
 import type { RemoteValidationTransport } from '../src/workspace/validation-runner.js';
@@ -19,7 +22,7 @@ export const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.met
 
 /** Offline integration fixture: real Git, Pi protocol, commands, SQLite, HTTP and reports.
  * The fixture model and sample timings are never product data or hardware evidence. */
-export async function startWebFixture(options: { execute?: boolean; validationTextFirst?: boolean; validationGate?: Promise<void>; validationProposal?: Record<string, unknown>; correctnessPlanProposal?: Record<string, unknown>; validationMissingImportFirst?: boolean; rpcTransport?: RemoteValidationTransport; candidateRewrite?: boolean; candidateRepair?: boolean; testingService?: TestingService } = {}) {
+export async function startWebFixture(options: { execute?: boolean; validationTextFirst?: boolean; validationGate?: Promise<void>; validationProposal?: Record<string, unknown>; correctnessPlanProposal?: Record<string, unknown>; validationMissingImportFirst?: boolean; rpcTransport?: RemoteValidationTransport; candidateRewrite?: boolean; candidateRepair?: boolean; candidateOnlyArtifact?: boolean; testingService?: TestingService; precisionLocal?: () => PrecisionLocalService; webRoot?: string } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-web-'));
   const repo = path.join(root, 'repo'); fs.mkdirSync(repo);
   const dataDir = path.join(root, 'data');
@@ -62,7 +65,7 @@ export async function startWebFixture(options: { execute?: boolean; validationTe
       const name = probe ? 'corepilot_probe' : planning ? 'submit_correctness_plan' : validation ? 'submit_validation_draft' : ++turn === 1 ? 'record_hypothesis'
         : options.candidateRewrite && turn === 2 ? 'delete_file' : options.candidateRewrite && turn === 3 ? 'create_file'
           : canSubmit && turn >= 3 ? 'submit_candidate' : 'replace_text';
-      const repairName = repairing ? turn === 1 ? 'record_candidate_decision' : turn === 2 ? 'replace_text' : 'submit_candidate' : name;
+      let repairName = repairing ? turn === 1 ? 'record_candidate_decision' : turn === 2 ? 'replace_text' : 'submit_candidate' : name;
       let args = planning ? options.correctnessPlanProposal ?? { status: 'ready', summary: '核对常量函数的精确整数结果',
         cases: [{ case_id: 'constant-result', parameters: { expected: 2 } }], oracle_description: '独立数学参考：整数 1 + 1 = 2，逐次核对返回值。',
         tolerance_rule: 'exact integer equality', tolerance_absolute: 0, tolerance_relative: 0,
@@ -92,6 +95,11 @@ export async function startWebFixture(options: { execute?: boolean; validationTe
         args = turn === 1 ? { candidate_id: record.candidate_id, experiment_id: record.experiment_id, action: 'REPAIR', reason: 'Recheck the observed fixture correctness failure.' }
           : turn === 2 ? { path: 'kernel.c', old_text: 'return 2', new_text: 'return 2 /* fixture repaired */' } : { summary: 'Complete repaired fixture source.' };
       }
+      if (options.candidateOnlyArtifact && !probe && !validation && !planning) {
+        if (turn === 2) { repairName = 'create_file'; args = { path: 'temporary.o', content: 'not source' }; }
+        else if (turn === 3) { repairName = 'submit_candidate'; args = { summary: 'No source was changed.' }; }
+        else if (turn >= 4) { repairName = 'finish_optimization'; args = { reason: 'No source change remains.' }; }
+      }
       response.setHeader('content-type', 'text/event-stream');
       response.write(`data: ${JSON.stringify({ id: `fixture-${turn}`, model: body.model, choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: `call-${turn}`, type: 'function', function: { name: repairName, arguments: JSON.stringify(args) } }] }, finish_reason: null }] })}\n\n`);
       response.write(`data: ${JSON.stringify({ usage: { prompt_tokens: 50, completion_tokens: 25, total_tokens: 75 }, choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })}\n\n`);
@@ -116,15 +124,18 @@ export async function startWebFixture(options: { execute?: boolean; validationTe
   const configPath = path.join(root, 'corepilot.yaml');
   fs.writeFileSync(configPath, JSON.stringify({ model: { endpoint: `http://127.0.0.1:${address.port}/v1`, model_id: 'fixture-model', api_key: 'fixture-model-secret', timeout_ms: 10_000 },
     target: { ssh_alias: 'fixture', workspace_root: '/tmp/fixture' }, build: command("console.log('build fixture')"), validation: { testpack: testpackPath }, output_dir: path.join(root, 'reports') }));
-  const store = new SqliteTaskStore(path.join(root, 'db.sqlite')); const host = new TaskHost(store); await host.start();
+  const store = new SqliteTaskStore(path.join(root, 'db.sqlite')); store.init();
+  const controlIdentity = ControlIdentityGuard.initialize(store, dataDir);
+  const host = new TaskHost(store); await host.start();
   const service = new OptimizationWorkflowService({ store, evidenceRoot: path.join(root, 'evidence'), publicExecution: options.execute === true, publicMaxRounds: 1,
     ...(options.rpcTransport ? { publicValidationTransportFactory: () => options.rpcTransport! } : {}),
     transportFactory: () => ({ transport_type: 'mock', runRemote: () => { throw new Error('offline fixture must not SSH'); } }) });
   const projects = new ProjectService(store, dataDir);
   const testing = options.testingService ?? new TestingService({ dataDir, projects, catalog: projects.packageLoader, machines: projects.machines });
+  const precisionAgent = new PrecisionAgentService(dataDir, projects, testing);
   const token = 'fixture-server-access';
-  const server = createHttpServer(host, { host: '127.0.0.1', port: 0, workflowService: service, projectService: projects, testingService: testing, accessToken: token,
-    webRoot: path.join(repositoryRoot, 'web', 'dist') });
+  const server = createHttpServer(host, { host: '127.0.0.1', port: 0, workflowService: service, projectService: projects, testingService: testing, precisionAgent, controlIdentity, accessToken: token,
+    ...(options.precisionLocal ? { precisionLocal: options.precisionLocal } : {}), webRoot: options.webRoot ?? path.join(repositoryRoot, 'web', 'dist') });
   await new Promise<void>(resolve => server.once('listening', resolve));
   const control = server.address(); assert.ok(control && typeof control === 'object');
   const url = `http://127.0.0.1:${control.port}`;
@@ -141,7 +152,7 @@ export async function startWebFixture(options: { execute?: boolean; validationTe
     for (const worktree of worktrees) if (path.resolve(worktree) !== path.resolve(repo)) git('worktree', 'remove', '--force', worktree);
     fs.rmSync(root, { recursive: true, force: true });
   }
-  return { root, repo, configPath, dataDir, store, service, projects, testing, token, url, git, close, modelRequests, readyValidation };
+  return { root, repo, configPath, dataDir, store, host, service, projects, testing, precisionAgent, controlIdentity, token, url, git, close, modelRequests, readyValidation };
 }
 
 export function runFixtureCli(url: string, token: string, args: string[]) {

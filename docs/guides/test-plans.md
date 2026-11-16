@@ -92,7 +92,7 @@ cmake --build "$COREPILOT_BUILD_ROOT" --parallel 8
 CLI 走同一 API，可使用本机脚本文件提供多行构建命令：
 
 ```text
-corepilot project baseline-branch <project-id> <package-id> <version> <target-id> --branch main --build-script baseline-build.sh --build-cwd .
+corepilot project baseline-branch <project-id> <package-id> <version> <target-id> --branch main --build-script baseline-build.sh --build-cwd . --request-id <本次唯一标识>
 corepilot project trial-status <project-id> <trial-id>
 corepilot project baseline-freeze <project-id> <trial-id> --artifact build/lib/libexample.so
 ```
@@ -134,7 +134,7 @@ Runner 统一施加 CPU affinity、NUMA CPU/内存绑定和线程环境，并记
 
 矩阵执行要求 Runner 报告 `capabilities.resource_matrix = 1`，旧 Runner 会明确提示更新。每组结果展示输入、方案、线程、CPU、NUMA、中位数和原始样本；不同条件的样本分别统计。声明、施加、观测资源保留在原有命令及 Experiment 记录中。
 
-控制面使用同一个 evaluator 计划展开器，按负载、预热和采样逐次调用两端。可以选择固定“基线先”或按样本序号交替先后；顺序可复现。原始耗时采用秒/次调用，页面展示双方样本、中位数和比值；不把该比值标为置信区间。
+控制面使用同一个 evaluator 计划展开器，按负载、预热和采样逐次调用两端。可以选择固定“基线先”、按样本序号交替或 `balanced-random-v1`；后者使用与输入种子独立的固定顺序种子，每两个相邻配对分别使用两种先后顺序。使用新顺序的新性能试跑、独立测试、正式实验和复现要求 Runner 声明 `balanced_order_v1` 能力；旧 Runner 需更新。已经可能提交的实验按原 Runner 身份和实验 ID 对账。保存新方案并重新取得相应资格，不修改旧方案。原始耗时采用秒/次调用，页面展示双方样本、中位数和比值；不把该比值标为置信区间。
 
 固定种子、每样本调用次数和计时范围同时写入 `test-plan.json` 并通过环境变量传入测试代码。脚本应按清单处理实际输入；Runner 核验输出的参数、测量身份、库文件身份、单位和资源记录。代码是否正确实现算法语义与计时范围，仍需审阅和目标机验证。
 
@@ -181,6 +181,10 @@ corepilot project trial-status <project-id> <trial-id>
 
 网页点击试运行后立即显示提交状态；取得试跑 ID 后，每 2 秒读取准备阶段、Runner 当前步骤、已用时间、已完成的正确性结果和有效性能样本。可展开查看 Runner 最新输出；原始命令记录保留供排查。正在执行时，试运行按钮会暂时禁用，刷新或重新进入页面会恢复最近一次试跑。CLI 的 `trial-status` 通过同一接口读取执行中的已有测量，不必等待全部结束。
 
+分支构建或试跑的创建响应丢失时，网页保留随机请求标识，并提供“核对上次请求”。若原作业已经创建，页面打开原作业；若尚未找到，也不能假设原请求不会到达。可选择“关闭未创建的请求”：它会与在途创建原子竞争，只有作业尚未创建时才关闭，已创建的作业不会被取消。浏览器仅在本机 localStorage 保存请求标识及页面所属的项目、方案和用途，不保存构建命令或配置；清除浏览器站点数据、更换浏览器或设备会丢失这一恢复入口。多标签页同时各自发起的操作可能使用不同标识。
+
+CLI 的 `project trial` 和 `project baseline-branch` 可使用 `--request-id <唯一标识>`。首次执行前自行生成并保留标识，例如 `node -p "crypto.randomUUID()"`；响应丢失后以完全相同的参数和标识重试，返回原试跑，参数变化会报冲突。需要新试跑时使用新标识。未提供 `--request-id` 的旧调用仍按每次新建处理。请求登记和关闭栅栏需要数据目录所在文件系统支持原子硬链接；不支持时会报错，不会降级为可覆盖写入。
+
 试运行属于 `DEVELOPMENT_FEEDBACK`，完成后保持 DRAFT，不自动授予 qualification、正式 Evidence 或 Human Approval。
 
 「测试条件」还可编辑语义覆盖与已知错误实现检验；「重复测量」启用真实统计区间；第 3 步可做 A/A 同产物校准。校准不替代两库资格试跑。完整操作、排队恢复和版本约定见[性能可信度与复现](performance-assurance.md)。
@@ -190,6 +194,8 @@ corepilot project trial-status <project-id> <trial-id>
 确认绑定精确 evaluator 摘要、Package 内容和试跑 ID。系统检查两库采样齐全、正确性通过、有效资源观测及真实机器身份；代码、测试条件、基线、构建或机器发生变化时会给出对应下一步。审阅回执与原始测量保存在 Package 的 `onboarding/validation-review-<target>/`，摘要写入 evaluator 的 `qualification.json`；测试内容摘要不因确认而改变。多个目标分别确认，其他未确认函数仍可编辑和试跑。已确认版本保持只读。
 
 CLI 使用相同接口：`corepilot project validation-review <project-id> <package-id> <version> <target-id>` 读取待审内容；把该 JSON 保留为文件，补充 `reviewer` 和 `confirm: true`，再用同一命令加 `--file <人工确认.json>` 提交明确决定。HTTP 为该函数 `validation-assets/<package>/<version>/<target>/review` 的 GET/POST。资格证据来自已通过的受控试跑；这些开发测量仍不是 Formal Evidence，也不表示已经批准优化代码或执行合并。正式优化继续使用独立且合格的 evaluator，以及同一套资源、负载和采样定义。
+
+已知错误实现的辨别力试跑只有在正确性脚本输出有效的结构化 `FAIL`、随后正常退出 0 时才记为检出；非零退出、超时或取消不能视为检出，已捕获的命令输出仍保留供排查。新观察记录绑定具体命令 ID，新资格审阅核对同一实验、诊断对象、命令终态及保留的原始输出；缺失、截断、重复、畸形或与记录的判定和产物身份不一致的输出不能支持新资格。新审阅还要求 Runner 明确报告输出未截断；旧 Runner 未提供标记时为未知，不能补记为未截断。旧试跑如果缺少关联或必要输出，原始记录保留，但不能据此新获资格，应升级 Runner 并重试。已有资格和审阅回执不被改写。正常退出和结构化输出仍不能证明测试确实调用了被测函数或使用独立参考，也不能证明输出来源未被篡改；必须由审阅人检查实现，这也不等于进程隔离。
 
 
 网页使用同一生成服务的后台接口（位于该函数的 `validation-assets/<package>/<version>/<target>/` 下）：

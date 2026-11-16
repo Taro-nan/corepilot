@@ -1,9 +1,8 @@
 import path from 'node:path';
 import { resolveCandidateRoot } from '../config/runtime-path.js';
 import { withRunnerValidationStatus } from '../workspace/validation-outcome.js';
-import { RunnerClientError } from '../client/runner-client.js';
+import { requireRunnerArtifactPathCheck, requireRunnerSamplingOrder, requireRunnerStoreIdentity, RunnerClientError } from '../client/runner-client.js';
 import type { Candidate, Experiment } from '../contracts/optimization-domain.js';
-import type { LoadedFormalEvaluatorBundle } from '../contracts/formal-evaluator.js';
 import type {
   ExperimentExecutionPlan,
   ExperimentExecutionStep,
@@ -18,12 +17,13 @@ import {
   type RevalidationCycleResult,
   type ValidationCycleResult,
 } from '../workspace/validation-runner.js';
-import type { ExperimentExecutionBackend } from './experiment-execution-backend.js';
+import { isRunnerSubmissionRejected, type ExperimentExecutionBackend } from './experiment-execution-backend.js';
 import { OptimizationRuntime } from './optimization-runtime.js';
+import { ExperimentStateChangedError } from '../storage/optimization-store.js';
 import { loadFormalEvaluatorBundle } from '../evaluator/formal-evaluator.js';
 import { createFormalEvaluatorSteps } from '../evaluator/formal-plan.js';
-import { formalCaseParameters, formalWorkloadParameters } from '../evaluator/formal-arguments.js';
-import { parametersAreSubset, validationCaseParameters } from '../testpack/validation-parameters.js';
+import { validateFormalTestpackCompatibility } from '../evaluator/testpack-compatibility.js';
+import { readValidationTestPlan } from '../evaluator/validation-test-plan.js';
 import { remoteWorkspaceBuild } from '../workspace/remote-build.js';
 
 const CONFIRMED_TERMINAL = new Set<ExperimentStatusResponse['status']>(['SUCCEEDED', 'FAILED', 'CANCELLED']);
@@ -91,12 +91,14 @@ export class RemoteExperimentUnknownError extends Error {
   }
 }
 
-export class RemoteExperimentNotFoundError extends Error {
-  constructor(readonly experimentId: string, submissionError?: string) {
-    super(submissionError
-      ? `remote experiment '${experimentId}' was not found after submission failed: ${submissionError}`
-      : `remote experiment '${experimentId}' was not found after submission`);
-    this.name = 'RemoteExperimentNotFoundError';
+/** A local Agent interruption caused by an unresolved Runner job, not user cancellation. */
+export const RUNNER_UNKNOWN_ABORT = 'runner state unknown';
+
+/** The Runner has confirmed cancellation of this exact experiment. */
+export class RemoteExperimentCancelledError extends Error {
+  constructor(readonly experimentId: string) {
+    super(`Runner confirmed cancellation of experiment ${experimentId}`);
+    this.name = 'RemoteExperimentCancelledError';
   }
 }
 
@@ -108,7 +110,7 @@ export class RemoteExperimentNotFoundError extends Error {
 export class RpcExperimentTransitionAdapter {
   private readonly pollIntervalMs: number;
   private readonly cancelConfirmationMs: number;
-  private preflightResult: { runnerId: string; machine: RunnerMachineInfo } | null = null;
+  private preflightResult: { runnerId: string; storeInstanceId: string; machine: RunnerMachineInfo; artifactPathCheck: boolean; revalidationOriginCheck: boolean; health: import('../contracts/runner-rpc.js').RunnerHealth } | null = null;
 
   constructor(private readonly options: RpcExperimentTransitionAdapterOptions) {
     if (!Number.isInteger(options.pollIntervalMs) || options.pollIntervalMs < 1) throw new Error('runner poll interval must be a positive integer');
@@ -116,10 +118,15 @@ export class RpcExperimentTransitionAdapter {
     this.cancelConfirmationMs = options.cancelConfirmationMs ?? 10_000;
   }
 
-  async preflight(signal?: AbortSignal): Promise<{ runnerId: string; machine: RunnerMachineInfo }> {
+  async preflight(signal?: AbortSignal, options?: { allowLegacyArtifactPathCheck?: boolean }): Promise<{ runnerId: string; storeInstanceId: string; machine: RunnerMachineInfo }> {
     const result = await this.options.backend.preflight(signal);
-    this.preflightResult = { runnerId: result.health.runner_id, machine: result.machine };
-    return this.preflightResult;
+    const storeInstanceId = requireRunnerStoreIdentity(result.health);
+    if (!options?.allowLegacyArtifactPathCheck) requireRunnerArtifactPathCheck(result.health);
+    this.options.backend.bindStoreIdentity(storeInstanceId);
+    this.preflightResult = { runnerId: result.health.runner_id, storeInstanceId, machine: result.machine,
+      artifactPathCheck: result.health.capabilities?.artifact_path_check === 1,
+      revalidationOriginCheck: result.health.capabilities?.revalidation_origin_check === 1, health: result.health };
+    return { runnerId: result.health.runner_id, storeInstanceId, machine: result.machine };
   }
 
   async executeValidation(input: {
@@ -134,6 +141,9 @@ export class RpcExperimentTransitionAdapter {
   }): Promise<ValidationCycleResult> {
     if (input.resume) return this.resumeValidation(input.experimentId, input.testpack, input.includePerformance, input.signal);
     const experiment = this.pendingExperiment(input.experimentId);
+    if (!this.preflightResult) await this.preflight(input.signal);
+    this.requireCurrentArtifactPathCheck();
+    if (input.includePerformance) this.requireCurrentSamplingOrder(input.testpack);
     const candidate = this.options.runtime.getCandidate(experiment.candidate_id);
     const staged = await this.stage(experiment, candidate, input.workspace, input.signal);
     const evaluator = await this.stageEvaluator(experiment, requireEvaluator(input.testpack), input.signal);
@@ -153,17 +163,18 @@ export class RpcExperimentTransitionAdapter {
       allowTargetValidatedDigest: this.options.allowTargetValidatedDigest,
     });
     const terminal = await this.submitAndWait(plan, input.signal);
-    const facts = await this.synchronizeFacts(experiment.experiment_id);
-    if (terminal.status === 'UNKNOWN') throw new RemoteExperimentUnknownError(experiment.experiment_id, remoteFailureMessage(terminal));
-    if (terminal.status === 'CANCELLED') throw abortError('runner confirmed experiment cancellation');
-    if (facts.commands.length === 0) throw new Error(remoteFailureMessage(terminal));
-    const validation = validationCycleFromCommandExecutions({
-      testpack: input.testpack,
-      commands: facts.commands,
-      includePerformance: input.includePerformance,
-      steps: plan.steps,
-    });
-    return withRunnerValidationStatus(validation, terminal);
+    if (terminal.status === 'UNKNOWN') throw this.unknown(experiment.experiment_id, remoteFailureMessage(terminal));
+    const facts = await this.synchronizeTerminalFacts(experiment.experiment_id);
+    if (terminal.status === 'CANCELLED') throw new RemoteExperimentCancelledError(experiment.experiment_id);
+    if (facts.commands.length === 0) throw this.unknown(experiment.experiment_id, `原实验已结束，但没有可核对的命令记录：${remoteFailureMessage(terminal)}`);
+    try {
+      const validation = validationCycleFromCommandExecutions({ testpack: input.testpack, commands: facts.commands,
+        includePerformance: input.includePerformance, steps: plan.steps });
+      return withRunnerValidationStatus(validation, terminal);
+    } catch (error) {
+      if (input.signal?.aborted) throw this.unknown(experiment.experiment_id, `实验已结束，但结果尚未完成解析：${(error as Error).message}`);
+      throw error;
+    }
   }
 
   async executeRevalidation(input: {
@@ -180,6 +191,10 @@ export class RpcExperimentTransitionAdapter {
       return { formal, independent: null, performance_gate: null, passed: formal.passed };
     }
     const experiment = this.pendingExperiment(input.experimentId);
+    if (!this.preflightResult) await this.preflight(input.signal);
+    this.requireCurrentArtifactPathCheck();
+    if (!this.preflightResult?.revalidationOriginCheck) throw new Error('请升级 Runner：新的独立复验需要核对原正式实验和冻结清单。');
+    this.requireCurrentSamplingOrder(input.testpack);
     const candidate = this.options.runtime.getCandidate(experiment.candidate_id);
     const staged = await this.stage(experiment, candidate, input.workspace, input.signal);
     const evaluator = await this.stageEvaluator(experiment, requireEvaluator(input.testpack), input.signal);
@@ -196,65 +211,91 @@ export class RpcExperimentTransitionAdapter {
       includePerformance: true,
     });
     const terminal = await this.submitAndWait(mapped, input.signal);
-    const facts = await this.synchronizeFacts(experiment.experiment_id);
-    if (terminal.status === 'UNKNOWN') throw new RemoteExperimentUnknownError(experiment.experiment_id, remoteFailureMessage(terminal));
-    if (terminal.status === 'CANCELLED') throw abortError('runner confirmed experiment cancellation');
-    if (facts.commands.length === 0) throw new Error(remoteFailureMessage(terminal));
-    const validation = validationCycleFromCommandExecutions({
-      testpack: input.testpack,
-      commands: facts.commands,
-      includePerformance: true,
-      steps: mapped.steps,
-    });
-    const formal = withRunnerValidationStatus(validation, terminal);
-    return { formal, independent: null, performance_gate: null, passed: formal.passed };
+    if (terminal.status === 'UNKNOWN') throw this.unknown(experiment.experiment_id, remoteFailureMessage(terminal));
+    const facts = await this.synchronizeTerminalFacts(experiment.experiment_id);
+    if (terminal.status === 'CANCELLED') throw new RemoteExperimentCancelledError(experiment.experiment_id);
+    if (facts.commands.length === 0) throw this.unknown(experiment.experiment_id, `原实验已结束，但没有可核对的命令记录：${remoteFailureMessage(terminal)}`);
+    try {
+      const validation = validationCycleFromCommandExecutions({ testpack: input.testpack, commands: facts.commands,
+        includePerformance: true, steps: mapped.steps });
+      const formal = withRunnerValidationStatus(validation, terminal);
+      return { formal, independent: null, performance_gate: null, passed: formal.passed };
+    } catch (error) {
+      if (input.signal?.aborted) throw this.unknown(experiment.experiment_id, `实验已结束，但结果尚未完成解析：${(error as Error).message}`);
+      throw error;
+    }
   }
 
   /** Query by the same Domain id and idempotently synchronize any durable facts. */
   async reconcile(experimentId: string, signal?: AbortSignal): Promise<ExperimentStatusResponse> {
     let status: ExperimentStatusResponse;
     try {
+      this.bindExistingExperiment(experimentId);
       status = await this.options.backend.reconcileExperiment(experimentId, signal);
     } catch (error) {
-      if (isNotFound(error)) {
-        this.options.runtime.markRemoteExperimentNotFound(experimentId);
-        throw new RemoteExperimentNotFoundError(experimentId);
-      }
-      this.options.runtime.markRemoteStateUnknown(experimentId, (error as Error).message);
-      throw error;
+      throw this.unknown(experimentId, isNotFound(error)
+        ? 'Runner 未找到原实验；无法确认作业是否曾执行，请核对原 Runner 和实验 ID。'
+        : `无法核对原实验：${(error as Error).message}`);
     }
-    this.options.runtime.synchronizeRemoteExperiment(status);
-    if (CONFIRMED_TERMINAL.has(status.status) || status.status === 'UNKNOWN') await this.synchronizeFacts(experimentId, signal);
+    try {
+      this.options.runtime.synchronizeRemoteExperiment(status);
+      if (CONFIRMED_TERMINAL.has(status.status) || status.status === 'UNKNOWN') await this.synchronizeFacts(experimentId, signal);
+    } catch (error) { throw this.unknown(experimentId, `无法同步原实验状态：${(error as Error).message}`); }
     return status;
   }
 
   private pendingExperiment(experimentId: string): Experiment {
     const experiment = this.options.runtime.getExperiment(experimentId);
     if (experiment.status !== 'PENDING') throw new Error(`RPC experiment '${experimentId}' must be PENDING before submission (status: ${experiment.status})`);
+    if (experiment.declared_context.runner_execution_plan) {
+      throw this.unknown(experimentId, '原实验已有 Runner 计划，请先核对原作业，不会重新暂存或提交。');
+    }
     return experiment;
   }
 
   private async resumeValidation(experimentId: string, testpack: ValidationTestpack, includePerformance: boolean, signal?: AbortSignal): Promise<ValidationCycleResult> {
     const experiment = this.options.runtime.getExperiment(experimentId);
     const saved = experiment.declared_context.runner_execution_plan as Omit<ExperimentExecutionPlan, 'experiment'> | undefined;
-    if (!saved) throw new RemoteExperimentUnknownError(experimentId, 'Saved Runner execution plan is missing; remote work was not restarted.');
-    let terminal: ExperimentStatusResponse;
-    try {
-      await this.options.backend.reconcileExperiment(experimentId, signal);
-      terminal = await this.waitForTerminal(experimentId, signal);
-    } catch (error) {
-      if (!isNotFound(error) || experiment.ended_at) throw error;
-      // The original submission never arrived. Use its original ID and staged
-      // files; an existing or completed remote execution is never resubmitted.
-      const { runner_execution_plan: _saved, ...declared_context } = experiment.declared_context;
-      terminal = await this.submitAndWait({ ...saved, experiment: { ...experiment, status: 'PENDING', declared_context } }, signal);
+    if (!saved) {
+      throw this.unknown(experimentId, 'Saved Runner execution plan is missing; remote work was not restarted.');
     }
-    const facts = await this.synchronizeFacts(experimentId);
-    if (terminal.status === 'UNKNOWN') throw new RemoteExperimentUnknownError(experimentId, remoteFailureMessage(terminal));
-    if (signal?.aborted) throw abortError('control observation interrupted');
-    if (!facts.commands.length) throw new RemoteExperimentUnknownError(experimentId, remoteFailureMessage(terminal));
-    const validation = validationCycleFromCommandExecutions({ testpack, commands: facts.commands, includePerformance, steps: saved.steps });
-    return withRunnerValidationStatus(validation, terminal);
+    try { this.bindExistingExperiment(experimentId); }
+    catch (error) { throw this.unknown(experimentId, (error as Error).message); }
+    // A 404 does not prove that an earlier submission never reached a Runner:
+    // the request can still be in flight, or the Runner store can have changed.
+    // Never automatically resubmit a historical experiment from a checkpoint.
+    const terminal = await this.waitForTerminal(experimentId, signal);
+    if (terminal.status === 'UNKNOWN') throw this.unknown(experimentId, remoteFailureMessage(terminal));
+    const facts = await this.synchronizeTerminalFacts(experimentId);
+    if (terminal.status === 'CANCELLED') throw new RemoteExperimentCancelledError(experimentId);
+    if (!facts.commands.length) throw this.unknown(experimentId, remoteFailureMessage(terminal));
+    try {
+      const validation = validationCycleFromCommandExecutions({ testpack, commands: facts.commands, includePerformance, steps: saved.steps });
+      return withRunnerValidationStatus(validation, terminal);
+    } catch (error) {
+      if (signal?.aborted) throw this.unknown(experimentId, `实验已结束，但结果尚未完成解析：${(error as Error).message}`);
+      throw error;
+    }
+  }
+
+  private bindExistingExperiment(experimentId: string): void {
+    const instance = this.options.runtime.getExperiment(experimentId).declared_context.runner_store_instance_id;
+    if (typeof instance !== 'string') throw new Error('历史实验没有固定 Runner 数据库身份，不能自动核对或取消；请维护者检查原 Runner 和实验 ID。');
+    this.options.backend.bindStoreIdentity(instance);
+  }
+
+  private requireCurrentArtifactPathCheck(): void {
+    if (!this.preflightResult?.artifactPathCheck) throw new RunnerClientError(null, 'RUNNER_ARTIFACT_PATH_CHECK_UNAVAILABLE',
+      'Runner 尚不支持库产物路径核对，请由维护者升级 Runner 后再开始新的测试或正式实验。');
+  }
+
+  private requireCurrentSamplingOrder(testpack: ValidationTestpack): void {
+    const spec = requireEvaluator(testpack);
+    const bundle = loadFormalEvaluatorBundle(spec.root, { requireQualified: true,
+      ...(this.options.allowTargetValidatedDigest ? { allowTargetValidatedDigest: this.options.allowTargetValidatedDigest } : {}),
+      expected: { evaluatorId: spec.id, version: spec.version, digest: spec.sha256 } });
+    if (!this.preflightResult) throw new Error('Runner preflight required');
+    requireRunnerSamplingOrder(this.preflightResult.health, readValidationTestPlan(bundle.root, bundle.manifest).sampling.order);
   }
 
   private async stage(
@@ -321,28 +362,25 @@ export class RpcExperimentTransitionAdapter {
     if (!this.preflightResult) await this.preflight(signal);
     signal?.throwIfAborted();
     const { experiment: _experiment, ...stagedPlan } = plan;
-    this.options.runtime.recordRemoteExecutionPlan(plan.experiment.experiment_id, stagedPlan);
+    try { this.options.runtime.recordRemoteExecutionPlan(plan.experiment.experiment_id, stagedPlan, this.preflightResult!.storeInstanceId); }
+    catch (error) {
+      if (error instanceof ExperimentStateChangedError) throw this.unknown(plan.experiment.experiment_id, '提交前实验状态已变化，请先核对原实验。');
+      throw error;
+    }
     try {
       const submitted = await this.options.backend.submitExperiment(plan, signal);
       if (submitted.experiment_id !== plan.experiment.experiment_id) throw new Error('runner acknowledged a different experiment identity');
     } catch (error) {
-      if (signal?.aborted) throw error;
-      // A concrete HTTP response means the Runner deterministically rejected
-      // the request. Reconciliation is only appropriate when acknowledgement
-      // may have been lost (timeout/connection failure); otherwise a follow-up
-      // 404 would hide the original plan/auth/payload error.
-      if (error instanceof RunnerClientError && error.status !== null) throw error;
+      // Only protocol errors emitted before persistence prove rejection. A
+      // 409, 5xx or interrupted request may refer to already accepted work.
+      if (!signal?.aborted && isRunnerSubmissionRejected(error)) throw error;
       // Submission acknowledgement can be lost after the runner durably accepts
       // the plan. Query the supplied Domain id; never submit a replacement.
       try {
         return await this.waitForTerminal(plan.experiment.experiment_id, signal);
       } catch (reconcileError) {
-        if (isNotFound(reconcileError)) {
-          this.options.runtime.markRemoteExperimentNotFound(plan.experiment.experiment_id);
-          throw new RemoteExperimentNotFoundError(plan.experiment.experiment_id, (error as Error).message);
-        }
-        this.options.runtime.markRemoteStateUnknown(plan.experiment.experiment_id, (reconcileError as Error).message);
-        throw reconcileError;
+        if (reconcileError instanceof RemoteExperimentUnknownError) throw reconcileError;
+        throw this.unknown(plan.experiment.experiment_id, `提交结果未确认；请核对原实验：${(reconcileError as Error).message}`);
       }
     }
     return this.waitForTerminal(plan.experiment.experiment_id, signal);
@@ -351,10 +389,10 @@ export class RpcExperimentTransitionAdapter {
   private async waitForTerminal(experimentId: string, signal?: AbortSignal): Promise<ExperimentStatusResponse> {
     let cancelRequested = false;
     let cancelDeadline = 0;
+    let observationError = '';
     while (true) {
       if (signal?.aborted && signal.reason === 'backend shutting down') {
-        this.options.runtime.markRemoteStateUnknown(experimentId, 'Control service stopped observing the Runner; reconcile this Experiment on resume.');
-        throw new RemoteExperimentUnknownError(experimentId, 'Control service stopped; the existing Runner execution is preserved for reconciliation.');
+        throw this.unknown(experimentId, 'Control service stopped; the existing Runner execution is preserved for reconciliation.');
       }
       if (signal?.aborted && !cancelRequested) {
         cancelRequested = true;
@@ -362,25 +400,49 @@ export class RpcExperimentTransitionAdapter {
         try {
           await this.options.backend.cancelExperiment(experimentId);
         } catch (error) {
-          this.options.runtime.markRemoteStateUnknown(experimentId, `cancel could not be confirmed: ${(error as Error).message}`);
+          observationError = `取消请求无法确认：${(error as Error).message}`;
         }
       }
 
+      let status: ExperimentStatusResponse | undefined;
       try {
-        const status = await this.options.backend.reconcileExperiment(experimentId);
-        this.options.runtime.synchronizeRemoteExperiment(status);
-        this.options.onStatus?.(status);
-        if (CONFIRMED_TERMINAL.has(status.status) || status.status === 'UNKNOWN') return status;
+        status = await this.options.backend.reconcileExperiment(experimentId);
       } catch (error) {
-        if (isNotFound(error)) throw error;
-        this.options.runtime.markRemoteStateUnknown(experimentId, (error as Error).message);
+        if (isNotFound(error)) {
+          throw this.unknown(experimentId, 'Runner 未找到原实验；无法确认作业是否曾执行，请核对原 Runner 和实验 ID。');
+        }
+        observationError = `无法核对原实验：${(error as Error).message}`;
+        if (!cancelRequested) throw this.unknown(experimentId, observationError);
+      }
+      if (status) {
+        try { this.options.runtime.synchronizeRemoteExperiment(status); }
+        catch (error) {
+          throw this.unknown(experimentId, `无法同步 Runner 实验状态：${(error as Error).message}`);
+        }
+        try { this.options.onStatus?.(status); }
+        catch (error) { throw this.unknown(experimentId, `无法保存实验进度：${(error as Error).message}`); }
+        if (CONFIRMED_TERMINAL.has(status.status) || status.status === 'UNKNOWN') return status;
       }
 
       if (cancelRequested && Date.now() >= cancelDeadline) {
-        throw new RemoteExperimentUnknownError(experimentId, 'runner did not confirm cancellation before the reconciliation deadline');
+        throw this.unknown(experimentId, `Runner 未在时限内确认停止。${observationError}`);
       }
       await delay(this.pollIntervalMs);
     }
+  }
+
+  private async synchronizeTerminalFacts(experimentId: string) {
+    try {
+      return await this.synchronizeFacts(experimentId);
+    } catch (error) {
+      throw this.unknown(experimentId, `实验终态已记录，但无法同步原始结果；请恢复连接并核对原实验：${(error as Error).message}`);
+    }
+  }
+
+  private unknown(experimentId: string, message: string): RemoteExperimentUnknownError {
+    try { this.options.runtime.markRemoteStateUnknown(experimentId, message); }
+    catch (error) { message += `；保存未知状态失败：${(error as Error).message}`; }
+    return new RemoteExperimentUnknownError(experimentId, message);
   }
 
   private async synchronizeFacts(experimentId: string, signal?: AbortSignal) {
@@ -504,40 +566,6 @@ function mapFormalArtifactPath(value: string, sourceRoot: string, stagedCandidat
   return value;
 }
 
-function validateFormalTestpackCompatibility(testpack: ValidationTestpack, bundle: LoadedFormalEvaluatorBundle): void {
-  const caseIds = testpack.correctness.cases.map((item) => item.case_id);
-  const workloadIds = testpack.performance.cases.map((item) => item.case_id);
-  if (JSON.stringify(caseIds) !== JSON.stringify(bundle.manifest.correctness.case_ids)) {
-    throw new Error('formal testpack correctness inventory differs from evaluator bundle');
-  }
-  if (JSON.stringify(workloadIds) !== JSON.stringify(bundle.manifest.performance.workload_ids)) {
-    throw new Error('formal testpack performance inventory differs from evaluator bundle');
-  }
-  for (let index = 0; index < testpack.correctness.cases.length; index += 1) {
-    const testCase = testpack.correctness.cases[index];
-    const declared = bundle.correctness.cases[index];
-    if (!parametersAreSubset(validationCaseParameters(testCase), formalCaseParameters(declared))) {
-      throw new Error(`formal testpack correctness parameters differ for '${testCase.case_id}'`);
-    }
-  }
-  for (let index = 0; index < testpack.performance.cases.length; index += 1) {
-    const testCase = testpack.performance.cases[index];
-    const declared = bundle.workloads.workloads[index];
-    if (!parametersAreSubset(validationCaseParameters(testCase), formalWorkloadParameters(declared))) {
-      throw new Error(`formal testpack performance parameters differ for '${testCase.case_id}'`);
-    }
-  }
-  if (testpack.performance.sampling.warmup !== bundle.manifest.performance.sampling.warmup_count ||
-      testpack.performance.sampling.samples !== bundle.manifest.performance.sampling.sample_count) {
-    throw new Error('formal testpack sampling differs from evaluator bundle');
-  }
-  const resources = bundle.manifest.resource_requirements;
-  if (testpack.resources.cpu_set !== resources.cpu_set || !testpack.resources.numa_nodes.includes(resources.numa_node) ||
-      JSON.stringify(testpack.resources.thread_counts) !== JSON.stringify(resources.thread_counts)) {
-    throw new Error('formal testpack resource policy differs from evaluator bundle');
-  }
-}
-
 function joinForTarget(root: string, relative: string): string {
   if (/^[A-Za-z]:[\\/]/.test(root) || root.includes('\\')) return path.win32.resolve(root, relative);
   return path.posix.resolve(root.replace(/\\/g, '/'), relative.split(path.sep).join('/'));
@@ -549,12 +577,6 @@ function isNotFound(error: unknown): boolean {
 
 function remoteFailureMessage(status: ExperimentStatusResponse): string {
   return status.failure?.message ?? `remote experiment ended with status ${status.status}`;
-}
-
-function abortError(message: string): Error {
-  const error = new Error(message);
-  error.name = 'AbortError';
-  return error;
 }
 
 function delay(milliseconds: number): Promise<void> {

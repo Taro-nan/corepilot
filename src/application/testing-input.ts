@@ -33,13 +33,15 @@ export function parseTestingInput(value: unknown): CreateTestingTask {
   if (typeof input.machine_id !== 'string' || !input.machine_id) invalid('请选择执行机器。');
   if (!['correctness', 'performance', 'both'].includes(String(input.mode))) invalid('请选择正确性、性能或两者都测。');
   if (input.name !== undefined && (typeof input.name !== 'string' || input.name.length > 160)) invalid('测试名称最多 160 字。');
+  if (input.analysis_project_id !== undefined && input.analysis_project_id !== null && (typeof input.analysis_project_id !== 'string' || !/^[a-f0-9-]{36}$/.test(input.analysis_project_id))) invalid('模型配置所属项目无效。');
   const plan = input.plan as Record<string, unknown> | null;
   if (!plan || ['package_id', 'package_version', 'target_id'].some(key => typeof plan[key] !== 'string' || !plan[key])) invalid('请选择已有测试方案。');
   if (input.mode !== 'correctness' && input.baseline === undefined) invalid('两库性能对比需要同时选择被测库和比较库。');
   for (const key of ['expected_evaluator_digest', 'expected_package_digest']) {
     if (input[key] !== undefined && (typeof input[key] !== 'string' || !/^[a-f0-9]{64}$/.test(input[key] as string))) invalid('测试方案版本无效，请重新读取。');
   }
-  return { ...(typeof input.name === 'string' && input.name.trim() ? { name: input.name.trim() } : {}), machine_id: input.machine_id,
+  return { ...(typeof input.name === 'string' && input.name.trim() ? { name: input.name.trim() } : {}),
+    ...(input.analysis_project_id === undefined ? {} : { analysis_project_id: input.analysis_project_id === null ? null : input.analysis_project_id as string }), machine_id: input.machine_id,
     mode: input.mode as CreateTestingTask['mode'], plan: { package_id: plan.package_id as string, package_version: plan.package_version as string, target_id: plan.target_id as string },
     candidate: subject(input.candidate), ...(input.baseline === undefined ? {} : { baseline: subject(input.baseline) }),
     ...(input.expected_evaluator_digest === undefined ? {} : { expected_evaluator_digest: input.expected_evaluator_digest as string }),

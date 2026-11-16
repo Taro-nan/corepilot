@@ -5,6 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isolatedWorkspaceBuild } from '../src/config/build-command.js';
 import { RUNNER_PROTOCOL_VERSION } from '../src/contracts/runner-rpc.js';
 import type { startWebFixture } from './web-fixture.js';
+import { fixtureRunnerStoreId, guardFixtureRunnerRequest } from './guarded-runner-fixture.js';
 
 /** Deterministic RPC receipts for review UX/identity tests; no hardware or performance claim. */
 export async function prepareReviewFixture(f: Awaited<ReturnType<typeof startWebFixture>>, multiple = false) {
@@ -19,23 +20,33 @@ export async function prepareReviewFixture(f: Awaited<ReturnType<typeof startWeb
     observed: { cpu_set: '0', max_runtime_threads: 1, numa_policy: { policy: 'bind', cpu_nodes: '0', memory_nodes: '0' } },
     enforcement: { cpu_set: 'ENFORCED', numa_node: 'ENFORCED', threads: 'ENFORCED' }, errors: [] };
   const now = new Date().toISOString();
-  const state = { status: 'SUCCEEDED', commandValidity: 'VALID', measurements: [
-    { kind: 'CORRECTNESS_CASE', role: 'EVALUATOR', subject_id: 'kernel-check', sample_index: null, value: 'PASS', unit: null, validity: 'VALID' },
-    ...(['BASELINE', 'CANDIDATE'] as const).flatMap(role => [0, 1].map(index => ({ kind: 'PERFORMANCE_SAMPLE', role,
-      subject_id: 'small', sample_index: index, value: role === 'BASELINE' ? 2 : 1, unit: 'seconds', validity: 'VALID' }))),
+  const trialId = `validation:${randomUUID()}`;
+  // Simulated Runner receipt, used only by the review API fixture.
+  const payload = (role: string) => {
+    const input = `/fixture/${role}.so`, fileId = { device: '1', inode: '42' };
+    return { artifact_identity: { input_path: input, resolved_symbol_path: input, sha256: 'a'.repeat(64) },
+      runner_artifact_path_check: { planned_path: input, input_realpath: input, input_file_id: fileId,
+        reported_paths: [{ field: 'input_path', path: input, realpath: input, file_id: fileId },
+          { field: 'resolved_symbol_path', path: input, realpath: input, file_id: fileId }] } };
+  };
+  const state = { status: 'SUCCEEDED', commandValidity: 'VALID', extraCommands: [] as Array<Record<string, unknown>>, measurements: [
+    { experiment_id: trialId, kind: 'CORRECTNESS_CASE', role: 'EVALUATOR', subject_id: 'kernel-check', sample_index: null, value: 'PASS', unit: null, validity: 'VALID', domain_payload: payload('candidate') },
+    ...(['BASELINE', 'CANDIDATE'] as const).flatMap(role => [0, 1].map(index => ({ experiment_id: trialId, kind: 'PERFORMANCE_SAMPLE', role,
+      subject_id: 'small', sample_index: index, value: role === 'BASELINE' ? 2 : 1, unit: 'seconds', validity: 'VALID', domain_payload: payload(role) }))),
   ] };
   const runner = http.createServer((req, res) => {
+    if (!guardFixtureRunnerRequest(req, res)) return;
     res.setHeader('content-type', 'application/json');
     if (req.url === '/health') res.end(JSON.stringify({ runner_id: 'review-fixture', protocol_version: RUNNER_PROTOCOL_VERSION,
-      status: 'READY', resource_enforcement: 'REQUIRED', capabilities: { controlled_validation: 1 } }));
+      store_instance_id: fixtureRunnerStoreId, status: 'READY', resource_enforcement: 'REQUIRED', capabilities: { controlled_validation: 1, store_identity_guard: 1, artifact_path_check: 1 } }));
     else if (req.url === '/machine') res.end(JSON.stringify(machine));
     else if (req.url?.endsWith('/commands')) res.end(JSON.stringify({ command_executions: ['BUILD', 'EVALUATOR_SETUP', 'CORRECTNESS', ...Array(4).fill('PERFORMANCE')].map((step, sequence) => ({
       step, sequence, command: 'fixture-test', args: [], exit_code: 0, stdout: '', stderr: '', duration_ms: 1,
       resource_context: { ...resource, validity: state.commandValidity },
-    })) }));
+    })).concat(state.extraCommands as never[]) }));
     else if (req.url?.endsWith('/measurements')) res.end(JSON.stringify({ measurements: state.measurements }));
     else if (req.url?.endsWith('/output')) res.end(JSON.stringify({ stdout: '', stderr: '', truncated: false }));
-    else res.end(JSON.stringify({ status: state.status, current_step: null, started_at: now,
+    else res.end(JSON.stringify({ experiment_id: trialId, status: state.status, current_step: null, started_at: now,
       ended_at: state.status === 'SUCCEEDED' ? now : null, failure: null, observed_context: { machine } }));
   });
   await new Promise<void>(resolve => runner.listen(0, '127.0.0.1', resolve));
@@ -55,10 +66,9 @@ export async function prepareReviewFixture(f: Awaited<ReturnType<typeof startWeb
     f.projects.saveConfig(project.project_id, { ...f.projects.config(project.project_id), runner: { mode: 'rpc', endpoint: `http://127.0.0.1:${address.port}`, token: 'review-fixture' },
       validation: { testpack: '', library_package: { package_id: pkg, package_version: version, target_id: target }, baseline_artifact: baseline } });
     const resolved = f.projects.packageLoader.resolveSelection({ package_id: pkg, package_version: version, target_id: target });
-    const trialId = `validation:${randomUUID()}`;
     const record = { schema_version: 1, trial_id: trialId, purpose: 'VALIDATION_DRAFT', project_id: project.project_id,
       package_id: pkg, package_version: version, target_id: target, evaluator_digest: resolved.bundle.content_digest,
-      source_commit: f.git('rev-parse', 'HEAD'), source_branch: 'main', machine_id: null, machine_name: 'Review fixture CPU',
+      source_commit: f.git('rev-parse', 'HEAD'), source_branch: 'main', machine_id: null, machine_name: 'Review fixture CPU', runner_store_instance_id: fixtureRunnerStoreId,
       case_ids: ['kernel-check'], workload_ids: ['small'], artifact_path: '/fixture/libfixture.so', created_at: now,
       mode: 'comparison', test_plan: f.projects.validationAssets.get(project, pkg, version, target).test_plan,
       baseline_digest: sha256, build_definition: isolatedWorkspaceBuild(resolved.build), preparation: { state: 'READY', phase: 'SUBMITTED', message: null } };

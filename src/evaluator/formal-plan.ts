@@ -64,13 +64,15 @@ export function createFormalEvaluatorSteps(input: FormalEvaluatorStepInput): Exp
   if (!input.includePerformance) return applyTestEnvironment(input, steps);
   for (const workload of input.bundle.workloads.workloads) {
     for (let index = 0; index < input.bundle.manifest.performance.sampling.warmup_count; index += 1) {
-      for (const role of performanceRoles(testPlan.sampling.order, index)) {
+      for (const role of performanceRoles(testPlan.sampling.order, index,
+        { seed: testPlan.sampling.order_seed ?? -1, workloadId: workload.workload_id, phase: 'warmup' })) {
         const artifact = role === 'BASELINE' ? input.baselineArtifact : input.candidateArtifact;
         steps.push(performanceStep(input, testPlan, performanceScript, workload, 'PERFORMANCE_WARMUP', 'warmup', role, artifact, index));
       }
     }
     for (let index = 0; index < input.bundle.manifest.performance.sampling.sample_count; index += 1) {
-      for (const role of performanceRoles(testPlan.sampling.order, index)) {
+      for (const role of performanceRoles(testPlan.sampling.order, index,
+        { seed: testPlan.sampling.order_seed ?? -1, workloadId: workload.workload_id, phase: 'sample' })) {
         const artifact = role === 'BASELINE' ? input.baselineArtifact : input.candidateArtifact;
         steps.push(performanceStep(input, testPlan, performanceScript, workload, 'PERFORMANCE_SAMPLE', 'sample', role, artifact, index));
       }

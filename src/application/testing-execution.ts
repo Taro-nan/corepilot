@@ -13,6 +13,7 @@ import type { TestingStore } from '../storage/testing-store.js';
 import type { TestingAssetService } from './testing-assets.js';
 import { freezeSourceSubject, stageBinarySubject, stageSourceSubject, type TestingBinaryStager, type TestingRunner, type TestingSubjectContext } from './testing-subjects.js';
 import type { ResolvedTestingPlan } from './testing-plan.js';
+import { requireRunnerArtifactPathCheck, requireRunnerSamplingOrder, requireRunnerStoreIdentity } from '../client/runner-client.js';
 
 export interface TestingPreparation {
   store: TestingStore;
@@ -29,10 +30,14 @@ export interface TestingPreparation {
 export function testingConnectionKey(machine: ResolvedExecutionMachine): string {
   return createHash('sha256').update(JSON.stringify({ runner: machine.runner, target: machine.target })).digest('hex');
 }
-function phase(context: TestingPreparation, name: string, message: string): TestingTaskRecord {
+function phase(context: TestingPreparation, name: string, message: string, submission = false): TestingTaskRecord {
   context.signal.throwIfAborted();
-  if (context.store.task(context.taskId).execution.cancel_requested) throw new Error('测试准备已取消。');
-  return context.store.updateTask(context.taskId, record => { record.execution.phase = name; record.execution.message = message; });
+  return context.store.updateTask(context.taskId, record => {
+    if (record.execution.cancel_requested) throw new Error('测试准备已取消。');
+    if (['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(record.execution.status)) throw new Error('测试已结束，不能继续准备。');
+    record.execution.phase = name; record.execution.message = message;
+    if (submission) record.execution.submission_attempted = true;
+  });
 }
 function subjectIdentity(subject: TestingPreparedSubject) {
   return { id: subject.kind === 'source' ? `source:${subject.version}` : `binary:${subject.asset_id}`, version: subject.version,
@@ -55,11 +60,15 @@ export async function prepareTestingExecution(context: TestingPreparation): Prom
   }
   record = phase(context, 'CHECKING_MACHINE', '正在核对执行机器、资源与 Runner 能力');
   const probe = await context.runner.probe(context.signal);
+  const runnerStoreInstanceId = requireRunnerStoreIdentity(probe.health);
+  context.runner.bindStoreIdentity(runnerStoreInstanceId);
+  requireRunnerArtifactPathCheck(probe.health);
   if (probe.health.resource_enforcement !== 'REQUIRED' || probe.health.capabilities?.controlled_validation !== 1) throw new Error('执行机器需要支持受控测试并启用资源约束，请由维护者更新 Runner。');
   if (record.input.candidate.kind === 'source' || record.input.baseline?.kind === 'source') {
     if (probe.health.capabilities?.source_archive_upload !== 1) throw new Error('请更新执行机器 Runner，以支持固定源码归档上传。');
   }
   const testPlan = record.plan.test_plan;
+  if (record.input.mode !== 'correctness') requireRunnerSamplingOrder(probe.health, testPlan.sampling.order);
   if (!testPlan.execution_matrix && !testPlan.resources.cpu_set) throw new Error('测试方案尚未指定 CPU 集合，请先完善测试条件。');
   if (testPlan.execution_matrix && probe.health.capabilities?.resource_matrix !== 1) throw new Error('请更新 Runner，以支持多线程和绑核矩阵。');
   const online = probe.machine.cpu_topology?.online_cpus;
@@ -72,13 +81,14 @@ export async function prepareTestingExecution(context: TestingPreparation): Prom
       if (!node || expandCpuSet(resources.cpu_set).some(cpu => !new Set(expandCpuSet(node)).has(cpu))) throw new Error('测试 CPU 集合与所选 NUMA 节点不匹配，请修改测试条件。');
     }
   }
-  context.store.updateTask(context.taskId, task => { task.machine.hardware = probe.machine; task.machine.runner_id = probe.health.runner_id; });
+  context.store.updateTask(context.taskId, task => { task.machine.hardware = probe.machine; task.machine.runner_id = probe.health.runner_id;
+    task.machine.runner_store_instance_id = runnerStoreInstanceId; });
   for (const role of ['candidate', 'baseline'] as const) {
     record = context.store.task(context.taskId);
     const subject = record.input[role]; if (!subject) continue;
     phase(context, 'STAGING_SUBJECTS', `正在准备${role === 'candidate' ? '被测' : '比较'}库及依赖`);
     const subjectContext: TestingSubjectContext = { ...shared, localRoot: path.join(context.store.taskRoot(context.taskId), role),
-      remoteRoot: path.posix.join(record.workspace.run_root, 'subjects', role), machineDigest: probe.machine.machine_identity_sha256 };
+      remoteRoot: path.posix.join(record.workspace.run_root, 'subjects', role), machineDigest: probe.machine.machine_identity_sha256, runnerStoreInstanceId };
     let prepared = record.subjects[role];
     if (subject.kind === 'source') {
       buildSteps.push(await stageSourceSubject(prepared!, subjectContext));
@@ -113,14 +123,18 @@ export async function prepareTestingExecution(context: TestingPreparation): Prom
       version: record.plan.evaluator.version, digest: record.plan.evaluator.digest }, baseline: record.subjects.baseline ? subjectIdentity(baseline) : { id: 'none' },
     declared_context: { classification: 'INDEPENDENT_TEST', mode: record.input.mode, formal_evidence: false,
       test_plan: record.plan.test_plan, evaluator_digest: record.plan.evaluator.digest,
-      machine_identity_sha256: probe.machine.machine_identity_sha256, subjects: record.subjects },
+      machine_identity_sha256: probe.machine.machine_identity_sha256, runner_store_instance_id: runnerStoreInstanceId, subjects: record.subjects },
     observed_context: null, evaluation: null, started_at: null, ended_at: null, created_at: record.created_at, updated_at: new Date().toISOString() };
   const plan: ExperimentExecutionPlan = { experiment, steps, output_directory: record.workspace.logs_root };
-  phase(context, 'SUBMITTING', '正在向 Runner 提交固定测试计划');
-  context.store.updateTask(context.taskId, task => { task.execution.submission_attempted = true; });
+  // This arbitration shares the same cross-process lock as cancel().
+  phase(context, 'SUBMITTING', '正在向 Runner 提交固定测试计划', true);
   const submitted = await context.runner.submitExperiment(plan);
   if (submitted.experiment_id !== context.taskId) throw new Error('Runner 提交回执与测试任务身份不一致。');
-  record = context.store.updateTask(context.taskId, task => { task.execution.status = 'PENDING'; task.execution.phase = 'SUBMITTED';
-    task.execution.message = '测试计划已提交，等待 Runner 执行。'; });
-  if (record.execution.cancel_requested) await context.runner.cancelExperiment(context.taskId);
+  record = context.store.updateTask(context.taskId, task => {
+    if (['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(task.execution.status)) return;
+    if (task.execution.status === 'PREPARING') task.execution.status = 'PENDING';
+    task.execution.phase = 'SUBMITTED';
+    task.execution.message = task.execution.cancel_requested ? '已请求取消，正在等待 Runner 确认停止。' : '测试计划已提交，等待 Runner 执行。';
+  });
+  if (record.execution.cancel_requested && !['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(record.execution.status)) await context.runner.cancelExperiment(context.taskId);
 }

@@ -60,11 +60,11 @@ export function AddProject({ close, added, projects }: { close: () => void; adde
   }
   return <><Modal title="添加源码项目" onClose={() => { if (!busy) close(); }}><form onSubmit={e => void submit(e)}><fieldset className="source-project-fields" disabled={busy}>
     <Field label="项目名称"><input required autoFocus value={name} onChange={e => setName(e.target.value)} placeholder="例如 IPPI-FT" /></Field>
-    <Field label="服务器上的源码目录" help="选择运行 CorePilot 的服务器上的源码目录；本机部署时可直接浏览本机各盘符。"><div className="input-button"><input required value={root} onChange={e => { setRoot(e.target.value); setError(''); }} placeholder="D:\sources\my-library 或 /srv/sources/my-library" /><button type="button" onClick={() => setBrowsing(true)}><Icon name="folder" size={17} />浏览</button></div></Field>
+    <Field label="服务器上的源码目录" help="选择运行 phyopt 的服务器上的源码目录；本机部署时可直接浏览本机各盘符。"><div className="input-button"><input required value={root} onChange={e => { setRoot(e.target.value); setError(''); }} placeholder="D:\sources\my-library 或 /srv/sources/my-library" /><button type="button" onClick={() => setBrowsing(true)}><Icon name="folder" size={17} />浏览</button></div></Field>
     {inspecting && <p className="hint">正在读取 Git 分支…</p>}
     {repository && <SourceBranchSelect repository={repository} value={branch} onChange={setBranch} />}
     {inspectionError && !error && <div className="source-inspection-error"><p className="hint">{inspectionError}</p><button type="button" onClick={() => setInspectionRetry(value => value + 1)}>重新读取分支</button></div>}
-    <div className="config-import"><p className="hint">首次使用无需准备配置文件。添加后先选择模型与机器，再到「构建与验证」准备编译和测试。</p><details><summary>导入已有 CorePilot 配置（可选）{config.trim() && ' · 已填写配置路径'}</summary><Field label="CorePilot 配置文件路径" help="已有 CLI 用户可填写 corepilot.yaml 的路径，复用模型、机器、构建与测试设置。支持绝对路径或相对源码目录的路径；后续保存配置会更新此文件。"><input value={config} onChange={e => setConfig(e.target.value)} placeholder="例如 corepilot.yaml 或 /srv/config/corepilot.yaml" /></Field></details></div>
+    <div className="config-import"><p className="hint">首次使用无需准备配置文件。添加后先选择模型与机器，再到「构建与验证」准备编译和测试。</p><details><summary>导入已有 phyopt 配置（可选）{config.trim() && ' · 已填写配置路径'}</summary><Field label="phyopt 配置文件路径" help="已有 CLI 用户可填写 corepilot.yaml 的路径，复用模型、机器、构建与测试设置。支持绝对路径或相对源码目录的路径；后续保存配置会更新此文件。"><input value={config} onChange={e => setConfig(e.target.value)} placeholder="例如 corepilot.yaml 或 /srv/config/corepilot.yaml" /></Field></details></div>
     {error && <Feedback text={error} bad />}
     <div className="form-actions"><button type="button" disabled={busy} onClick={close}>返回</button><button className="primary" disabled={busy}>{busy ? '添加中…' : '添加项目'}</button></div>
   </fieldset></form></Modal>

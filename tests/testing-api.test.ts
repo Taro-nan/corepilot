@@ -6,6 +6,8 @@ import { ApiClient } from '../src/client/api-client.js';
 import { parseOptimizeCliInput } from '../src/config/optimize-cli-input.js';
 import { startWebFixture, runFixtureCli } from './web-fixture.js';
 import { createTestingFixture, testingPlanRef, waitTestingPreparation } from './testing-fixture.js';
+import { runCommandArgs } from '../src/cli-interactive/commands.js';
+import type { WorkbenchContext } from '../src/cli-interactive/context.js';
 
 test('independent testing assets are available without a source project through HTTP and CLI', async () => {
   const fixture = await startWebFixture();
@@ -38,9 +40,10 @@ test('project submission preserves source-only mode and produces an explicitly u
     fs.writeFileSync(fixture.configPath, JSON.stringify(config));
     const api = new ApiClient(fixture.url, { token: fixture.token });
     const { project } = await api.addProject({ name: 'Source only', repository_root: fixture.repo, config_path: fixture.configPath });
-    const preflight = await api.projectAction(project.project_id, 'check', { function_name: 'kernel', verification_mode: 'source_only', source_branch: 'main' }) as { message: string };
+    const candidate_scope = { include: ['kernel.c'], exclude: [] };
+    const preflight = await api.projectAction(project.project_id, 'check', { function_name: 'kernel', verification_mode: 'source_only', source_branch: 'main', candidate_scope }) as { message: string };
     assert.match(preflight.message, /未验证|未测量|不.*测试|source.only/i);
-    const submitted = await api.submitOptimizationWorkflow({ project_id: project.project_id, function_name: 'kernel', source_branch: 'main', verification_mode: 'source_only' }, { requestId: 'source-only-api' }) as { workflow_id: string };
+    const submitted = await api.submitOptimizationWorkflow({ project_id: project.project_id, function_name: 'kernel', source_branch: 'main', verification_mode: 'source_only', candidate_scope }, { requestId: 'source-only-api' }) as { workflow_id: string };
     const deadline = Date.now() + 25000;
     let workflow = fixture.service.get(submitted.workflow_id)!;
     while (['CREATED', 'GENERATING'].includes(workflow.status) && Date.now() < deadline) {
@@ -60,7 +63,7 @@ test('project submission preserves source-only mode and produces an explicitly u
     assert.equal(fixture.git('show', 'main:kernel.c'), 'int kernel(void) { return 1 + 1; }');
     assert.ok(workflow.optimization_task_id);
     assert.equal(fixture.store.listExperiments(workflow.optimization_task_id).length, 0);
-    const repeated = await api.submitOptimizationWorkflow({ project_id: project.project_id, function_name: 'kernel', source_branch: 'main', verification_mode: 'source_only' }, { requestId: 'source-only-api' }) as { workflow_id: string };
+    const repeated = await api.submitOptimizationWorkflow({ project_id: project.project_id, function_name: 'kernel', source_branch: 'main', verification_mode: 'source_only', candidate_scope }, { requestId: 'source-only-api' }) as { workflow_id: string };
     assert.equal(repeated.workflow_id, workflow.workflow_id);
     const cli = await runFixtureCli(fixture.url, fixture.token, ['workflow', 'watch', workflow.workflow_id, '--output', path.join(fixture.root, 'export'), '--timeout', '2']);
     assert.equal(cli.code, 0, cli.stderr);
@@ -69,11 +72,63 @@ test('project submission preserves source-only mode and produces an explicitly u
 });
 
 test('CLI source-only is explicit and does not silently change old optimization requests', () => {
-  const source = parseOptimizeCliInput(['--project', 'project-1', '--function', 'kernel', '--source-only']);
+  const source = parseOptimizeCliInput(['--project', 'project-1', '--function', 'kernel', '--source-only', '--allow', 'kernel.c']);
   assert.equal(source.verificationMode, 'source_only');
+  assert.deepEqual(source.candidateScope, { include: ['kernel.c'], exclude: [] });
   assert.equal(source.enablePerformance, false);
+  assert.throws(() => parseOptimizeCliInput(['--project', 'project-1', '--source-only', '--file', 'kernel.c']), /--allow/);
+  assert.deepEqual(parseOptimizeCliInput(['--project', 'project-1', '--source-only', '--allow', 'src/', '--allow', 'kernel.c', '--exclude', 'src/tests/']).candidateScope,
+    { include: ['kernel.c', 'src/'], exclude: ['src/tests/'] });
   assert.equal(parseOptimizeCliInput(['--project', 'project-1']).verificationMode, undefined);
   assert.throws(() => parseOptimizeCliInput(['--project', 'project-1', '--source-only', '--performance']), /不能/);
+});
+
+test('CLI and HTTP preflight require explicit source scope for both modes when no Package is selected', async () => {
+  const fixture = await startWebFixture();
+  try {
+    const project = fixture.projects.add({ name: 'Scope preflight', repository_root: fixture.repo, config_path: fixture.configPath, source_branch: 'main' });
+    const url = `${fixture.url}/v1/projects/${encodeURIComponent(project.project_id)}/check`;
+    const headers = { authorization: `Bearer ${fixture.token}`, 'content-type': 'application/json' };
+    for (const body of [
+      { function_name: 'kernel', candidate_scope: { include: ['kernel.c'], exclude: [] } },
+      { function_name: 'kernel', verification_mode: 'verified', candidate_scope: { include: ['kernel.c'], exclude: [] } },
+    ]) {
+      const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
+      assert.equal(response.status, 200);
+      assert.match((await response.json() as { message: string }).message, /允许修改：kernel\.c/);
+    }
+    const source = await fetch(url, { method: 'POST', headers, body: JSON.stringify({ function_name: 'kernel', verification_mode: 'source_only',
+      candidate_scope: { include: ['kernel.c'], exclude: ['tests/'] } }) });
+    assert.equal(source.status, 200);
+    assert.match((await source.json() as { message: string }).message, /允许修改：kernel\.c/);
+    const verified = await fetch(url, { method: 'POST', headers, body: JSON.stringify({ function_name: 'kernel', verification_mode: 'verified' }) });
+    assert.equal(verified.status, 400);
+    assert.match((await verified.json() as { error: { message: string } }).error.message, /允许修改/);
+
+    const cliVerified = await runFixtureCli(fixture.url, fixture.token, ['check', '--config', fixture.configPath, '--function', 'kernel', '--allow', 'kernel.c']);
+    assert.equal(cliVerified.code, 0, cliVerified.stderr);
+    assert.match(cliVerified.stdout, /允许修改：kernel\.c/);
+    const cliMissing = await runFixtureCli(fixture.url, fixture.token, ['check', '--config', fixture.configPath, '--function', 'kernel', '--exclude', 'tests/']);
+    assert.equal(cliMissing.code, 1);
+    assert.match(cliMissing.stderr, /允许修改/);
+    const cliSource = await runFixtureCli(fixture.url, fixture.token, ['check', '--config', fixture.configPath, '--function', 'kernel',
+      '--source-only', '--allow', 'kernel.c', '--exclude', 'tests/']);
+    assert.equal(cliSource.code, 0, cliSource.stderr);
+    assert.match(cliSource.stdout, /允许修改：kernel\.c/);
+    assert.match(cliSource.stdout, /排除：tests\//);
+    const help = await runFixtureCli(fixture.url, fixture.token, ['check', '--help']);
+    assert.equal(help.code, 0, help.stderr);
+    assert.match(help.stdout, /非接入包任务须明确授权修改范围/);
+    const projectCli = await runFixtureCli(fixture.url, fixture.token, ['project', 'check', project.project_id, '--allow', 'kernel.c']);
+    assert.equal(projectCli.code, 0, projectCli.stderr);
+    assert.match(projectCli.stdout, /允许修改：kernel\.c/);
+    const noIo = { print: () => {}, error: () => {}, prompt: async () => null, select: async <T>() => null as T | null, confirm: async () => false };
+    const interactive = await runCommandArgs({ configPath: fixture.configPath } as WorkbenchContext, '/check', ['--allow', 'kernel.c'], noIo);
+    assert.equal(interactive.ok, true, interactive.message);
+    assert.match(interactive.message, /允许修改：kernel\.c/);
+    assert.equal(fixture.modelRequests.inference, 0);
+    assert.equal(fixture.service.list().length, 0);
+  } finally { await fixture.close(); }
 });
 
 test('HTTP and CLI share an independent file comparison, its persisted identity, results and cancellation', async () => {

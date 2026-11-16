@@ -20,6 +20,7 @@ export interface FormalEvaluatorFixtureOptions {
   omitCorrectnessValue?: boolean;
   pythonImportExecutable?: string;
   measurementNamespace?: string;
+  balancedOrderSeed?: number;
 }
 
 export function createFormalEvaluatorFixture(root: string, options: FormalEvaluatorFixtureOptions = {}) {
@@ -147,6 +148,11 @@ if(phase==='sample'){const values=role==='BASELINE'?[9,3,6,12,15,18,21]:[4,2,8,1
       const filename = path.join(root, relative);
       fs.writeFileSync(filename, fs.readFileSync(filename, 'utf8').replaceAll('COREPILOT_', `${namespace}_`));
     }
+  }
+  if (options.balancedOrderSeed !== undefined) {
+    writeJson(path.join(root, 'test-plan.json'), { schema_version: 1, resources: { cpu_set: '0', numa_node: 0 },
+      sampling: { warmup_count: warmupCount, sample_count: sampleCount, order: 'balanced-random-v1', order_seed: options.balancedOrderSeed },
+      seed: 42, inner_iterations: 1, timing_scope: 'kernel', candidate_api: api, baseline_api: api });
   }
   writeJson(path.join(root, 'manifest.json'), manifest);
   manifest.digest = evaluatorContentSha256(root);

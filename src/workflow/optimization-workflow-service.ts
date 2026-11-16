@@ -1,20 +1,27 @@
 import { createHash, randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { createStagingCache } from './staging-cache.js';
 import { candidateRelativePath } from '../config/runtime-path.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { TaskStore } from '../storage/task-store.js';
 import { canRetryWorkflowValidation, isWorkflowValidationBlocked, type OptimizationWorkflowRecord } from '../contracts/workflow.js';
 import type { PublicWorkflowRequest } from '../contracts/public-workflow.js';
+import type { OptimizationTask } from '../contracts/optimization-domain.js';
 import { loadPublicOptimizationPreflight } from './public-optimization.js';
 import { createPiModels, COREPILOT_PI_PROVIDER_ID, type PiRuntimeModelConfig } from '../model/pi-provider.js';
 import { verifyToolCalling } from '../model/tool-verification.js';
 import { createModelTransport, type ModelTransport } from '../model/model-transport.js';
 import type { AgentTool } from '../agent/pi-agent-runtime.js';
-import { PiOptimizationSession, readOptimizationSessionEvents } from '../agent/pi-optimization-session.js';
+import { PiOptimizationSession, readOptimizationSessionEvents, withContinuationInstruction } from '../agent/pi-optimization-session.js';
 import { resolveOptimizationBudget, type OptimizationSessionBudget, type OptimizationSessionEvents } from '../contracts/optimization-session.js';
 import { buildCandidateFeedbackPrompt, runPublicAgentWorkflow, type PublicDevelopmentInvestigation, type PublicAgentWorkflowCheckpoint } from './public-agent-workflow.js';
-import { ensureCandidateRepository, type CandidateWorkspaceState } from '../workspace/candidate-workspace.js';
+import { candidateSourceChangesSinceBaseline, ensureCandidateRepository, type CandidateWorkspaceState } from '../workspace/candidate-workspace.js';
+import { experimentReview } from '../application/experiment-review.js';
+import { assertCandidateSourceScope } from '../library-package/candidate-scope.js';
+import { parseSourceScope } from '../contracts/source-scope.js';
+import type { CandidateSourceScope } from '../contracts/library-package.js';
 import { snapshotEditingSource } from '../workspace/git-source-archive.js';
 import { stageRpcSource } from '../workspace/rpc-source-staging.js';
 import { freezeValidationTestpack } from '../testpack/validation-freeze.js';
@@ -22,12 +29,12 @@ import { stageRemoteBaseline, stageRemoteEvaluator, type StagedRemoteBaseline, t
 import { stageVerifiedBinaryBaseline } from '../workspace/baseline-bundle-staging.js';
 import { packageBaselineBinding } from '../library-package/task-definition.js';
 import type { TargetConfig } from '../config/target-config.js';
-import { initialOptimizationWorkflowRecord, SqliteOptimizationWorkflowStore } from './optimization-workflow.js';
+import { finishWorkflowExecution, initialOptimizationWorkflowRecord, SqliteOptimizationWorkflowStore } from './optimization-workflow.js';
 import { OptimizationRuntime } from '../core/optimization-runtime.js';
-import { RunnerClient, RunnerClientError } from '../client/runner-client.js';
+import { RunnerClient } from '../client/runner-client.js';
 import type { ExperimentExecutionPlan } from '../contracts/runner-rpc.js';
 import { RunnerClientExperimentExecutionBackend } from '../core/experiment-execution-backend.js';
-import { RpcExperimentTransitionAdapter, RemoteExperimentUnknownError } from '../core/rpc-experiment-transition-adapter.js';
+import { RpcExperimentTransitionAdapter, RemoteExperimentUnknownError, RUNNER_UNKNOWN_ABORT } from '../core/rpc-experiment-transition-adapter.js';
 import { RunnerDevelopmentInvestigation, stageRemoteDevelopmentAssets, type PreparedDevelopmentWorkspace } from '../core/development-investigation.js';
 import { loadFormalEvaluatorBundle } from '../evaluator/formal-evaluator.js';
 import { packageOptimizationTaskInput } from '../library-package/task-definition.js';
@@ -43,6 +50,7 @@ import { WorkflowApprovalService } from '../application/workflow-approval-servic
 import { localWorktreeRoot } from './optimization-workflow-paths.js';
 import { loadSourceOptimizationPreflight, sourceOptimizationContractDigest, sourceOptimizationIntake, type SourceOptimizationPreflight } from './source-optimization.js';
 import { executeSourceOptimization } from './source-optimization-execution.js';
+import { OptimizationIntakeClosedError, OptimizationIntakeConflictError } from '../contracts/optimization-intake.js';
 
 export interface OptimizationWorkflowServiceOptions {
   /** 保留 host 参数仅用于已有服务装配；public workflow 不依赖旧 task runner。 */
@@ -98,17 +106,37 @@ export class OptimizationWorkflowService {
     this.records = new SqliteOptimizationWorkflowStore(options.store);
     this.runtime = new OptimizationRuntime(options.store);
     this.reproductions = new ReproductionService(options.store, this.records);
-    for (const record of this.records.list(200)) {
+    for (const json of options.store.listRecoverableWorkflowJson()) {
+      const record = JSON.parse(json) as OptimizationWorkflowRecord;
+      const timestamp = new Date().toISOString();
       if (record.reproduction && ['PREPARING', 'RUNNING'].includes(record.reproduction.status)) {
         record.reproduction.status = 'UNKNOWN'; record.reproduction.error = 'Control 已重启；继续时先查询原复现实验，不重复提交新 ID';
-        this.records.save(record);
+        record.reproduction.updated_at = timestamp;
       }
-      if (record.agent_session && ['CREATED', 'GENERATING'].includes(record.status)) {
+      const referencedTask = record.optimization_task_id ? options.store.getOptimizationTask(record.optimization_task_id) : null;
+      const task = referencedTask && (referencedTask.workflow_id === null || referencedTask.workflow_id === record.workflow_id)
+        ? referencedTask : null;
+      const wasRunning = record.status === 'GENERATING'
+        || (record.status === 'CREATED' && (!!record.agent_session || task?.status === 'RUNNING'));
+      if (wasRunning) {
         record.status = 'INTERRUPTED';
-        record.progress = { ...record.progress, phase: 'INTERRUPTED', last_event: '后台已重新启动，优化现场已保留，可继续原会话。' };
-        this.records.save(record);
-        if (record.optimization_task_id) this.runtime.setTaskStatus(record.optimization_task_id, 'INTERRUPTED');
+        const taskProblem = !record.optimization_task_id ? '缺少领域任务身份'
+          : !referencedTask ? '关联的领域任务记录不存在'
+            : !task ? '关联的领域任务属于其他工作流' : null;
+        const message = taskProblem ? `后台已重新启动，但${taskProblem}；请联系维护者核对记录。`
+          : task && !['CREATED', 'RUNNING', 'INTERRUPTED'].includes(task.status)
+            ? `后台已重新启动；领域任务保留原状态 ${task.status}，请核对记录后再继续。`
+            : record.agent_session ? '后台已重新启动；若已保存检查点，可继续原会话。'
+              : '后台已重新启动，但会话尚未保存；请保留原记录并创建新任务。';
+        if (taskProblem) record.error = record.error ? `${record.error}\n${message}` : message;
+        record.progress = { ...record.progress, phase: 'INTERRUPTED', last_event: message };
       }
+      // Also repair a partial write left by earlier versions when the workflow
+      // became INTERRUPTED before its still-running Task was updated.
+      const recoverTask = task && ['CREATED', 'RUNNING'].includes(task.status) && (wasRunning || record.status === 'INTERRUPTED')
+        ? { ...task, status: 'INTERRUPTED' as const, updated_at: timestamp } : null;
+      record.updated_at = timestamp;
+      options.store.saveRecoveredWorkflow(record.workflow_id, JSON.stringify(record), recoverTask);
     }
     this.approvals = new WorkflowApprovalService(options.store, this.records,
       options.evidenceRoot ?? (options.worktreeRoot ? path.join(path.dirname(options.worktreeRoot), 'evidence') : path.join(os.tmpdir(), 'corepilot-evidence')));
@@ -124,6 +152,21 @@ export class OptimizationWorkflowService {
   /** Process attachment is an observation, never a persisted Experiment outcome. */
   activeWorkflowIds(): string[] { return [...this.controllers.keys()]; }
 
+  intakeStatus(requestId: string) { return this.options.store.getOptimizationIntakeStatus(requestId); }
+
+  closeIntake(requestId: string) { return this.options.store.closeOptimizationIntake(requestId); }
+
+  /** New records can be replayed without reading the project's mutable defaults. */
+  replayIntake(requestId: string, inputDigest: string): string | null {
+    const state = this.intakeStatus(requestId);
+    if (state.status === 'CLOSED') throw new OptimizationIntakeClosedError();
+    if (state.status !== 'CREATED') return null;
+    const record = this.records.get(state.workflow_id)!;
+    if (!record.request_input_digest) return null; // Historical records retain their original digest semantics.
+    if (record.request_input_digest !== inputDigest) throw new OptimizationIntakeConflictError();
+    return record.workflow_id;
+  }
+
   report(workflowId: string): OptimizationReportResponse | null {
     const workflow = this.records.get(workflowId);
     if (!workflow) return null;
@@ -131,13 +174,34 @@ export class OptimizationWorkflowService {
     return { report, markdown: renderOptimizationReport(report) };
   }
 
-  submitPublic(request: PublicWorkflowRequest, options: { cliApiKey?: string; requestId?: string; packageLoader?: LibraryPackageLoader } = {}): { workflowId: string } {
+  /** A bounded diagnostic projection; it never creates Evidence or changes facts. */
+  experimentReview(workflowId: string, experimentId: string) {
+    const snapshot = this.options.store.readExperimentReviewSnapshot(workflowId, experimentId);
+    return snapshot ? experimentReview(snapshot) : null;
+  }
+
+  private createIntake(record: OptimizationWorkflowRecord, task: OptimizationTask) {
+    record.optimization_task_id = task.task_id;
+    if (this.options.publicExecution === true) {
+      // If Control exits after the commit but before launching, startup recovery
+      // can distinguish this request from an intentionally non-executing intake.
+      record.status = 'GENERATING';
+      record.progress = { phase: 'PUBLIC_INTAKE_STARTING', last_event: '任务已保存，正在启动优化。' };
+    }
+    return this.options.store.createOptimizationIntake(task, record);
+  }
+
+  submitPublic(request: PublicWorkflowRequest, options: { cliApiKey?: string; requestId?: string; requestInputDigest?: string; packageLoader?: LibraryPackageLoader } = {}): { workflowId: string } {
     if (this.stopping) throw new Error('后台正在停止，请稍后重试。');
     if (request.verification_mode === 'source_only' && request.enable_performance === true) throw new Error('仅优化源码不执行性能测试，请选择优化并验证。');
+    if (request.candidate_scope) {
+      request = { ...request, candidate_scope: parseSourceScope(request.candidate_scope) };
+    }
     const requestDigest = createHash('sha256').update(JSON.stringify({
       config_path: path.resolve(request.config_path),
       function_name: request.function_name,
       entry_file: request.entry_file,
+      ...(request.candidate_scope ? { candidate_scope: request.candidate_scope } : {}),
       repository_root: path.resolve(request.repository_root ?? path.dirname(request.config_path)),
       ...(request.source_branch === undefined ? {} : { source_branch: request.source_branch }),
       ...(request.machine_id === undefined ? {} : { machine_id: request.machine_id }),
@@ -146,19 +210,23 @@ export class OptimizationWorkflowService {
       ...(request.budget ? { budget: request.budget } : {}),
     })).digest('hex');
     if (options.requestId) {
+      if (this.intakeStatus(options.requestId).status === 'CLOSED') throw new OptimizationIntakeClosedError();
       const previous = this.options.store.getOptimizationWorkflowByRequestId(options.requestId);
       if (previous) {
         const record = JSON.parse(previous) as OptimizationWorkflowRecord;
-        if (record.request_digest !== requestDigest) throw new Error('Idempotency-Key already used with different optimization inputs');
+        const matches = record.request_input_digest && options.requestInputDigest
+          ? record.request_input_digest === options.requestInputDigest : record.request_digest === requestDigest;
+        if (!matches) throw new OptimizationIntakeConflictError();
         return { workflowId: record.workflow_id };
       }
     }
     if (request.verification_mode === 'source_only') {
       const preflight = loadSourceOptimizationPreflight(request, { ...options, readMachine: id => this.options.store.getExecutionMachine(id) });
-      const { record, task } = sourceOptimizationIntake(`workflow:${randomUUID()}`, preflight);
-      record.optimization_task_id = this.runtime.createTask(task).task_id;
-      if (options.requestId) { record.request_id = options.requestId; record.request_digest = requestDigest; }
-      this.records.save(record);
+      const { record, task: taskInput } = sourceOptimizationIntake(`workflow:${randomUUID()}`, preflight);
+      const task = this.runtime.prepareTask(taskInput);
+      if (options.requestId) { record.request_id = options.requestId; record.request_digest = requestDigest; record.request_input_digest = options.requestInputDigest; }
+      const saved = this.createIntake(record, task);
+      if (!saved.created) return { workflowId: saved.workflowId };
       if (this.options.publicExecution === true) this.launchSourceWorkflow(record.workflow_id, preflight);
       return { workflowId: record.workflow_id };
     }
@@ -176,9 +244,10 @@ export class OptimizationWorkflowService {
     const performanceBaseline = preflight.testpack.testpack.performance.baselines.comparison;
     record.session_budget = resolveOptimizationBudget(request.budget);
     record.execution_contract_digest = executionContractDigest(preflight);
+    if (preflight.request.candidate_scope) record.source_scope_authorization = { kind: 'AT_CREATION', candidate_scope: structuredClone(preflight.request.candidate_scope), authorized_at: record.created_at };
     if (preflight.executionMachine) record.execution_machine = { ...preflight.executionMachine };
     if (preflight.source) { record.source_branch = preflight.source.branch; record.baseline_commit = preflight.source.commit; }
-    if (options.requestId) { record.request_id = options.requestId; record.request_digest = requestDigest; }
+    if (options.requestId) { record.request_id = options.requestId; record.request_digest = requestDigest; record.request_input_digest = options.requestInputDigest; }
     const taskInput = {
       workflowId,
       target: {
@@ -187,6 +256,7 @@ export class OptimizationWorkflowService {
         scope: {
           entry_file: request.entry_file,
           repository_root: request.repository_root ?? preflight.config.configDir,
+          ...(preflight.request.candidate_scope ? { candidate_scope: structuredClone(preflight.request.candidate_scope) } : {}),
           ...(preflight.source ? { source_branch: preflight.source.branch } : {}),
           testpack_id: preflight.testpack.testpack.testpack_id,
           function_family: preflight.testpack.testpack.function_family,
@@ -244,7 +314,7 @@ export class OptimizationWorkflowService {
         acceptance_policy: { ...preflight.testpack.testpack.performance.thresholds },
       },
     };
-    const task = this.runtime.createTask(preflight.libraryPackage
+    const task = this.runtime.prepareTask(preflight.libraryPackage
       ? packageOptimizationTaskInput(preflight.libraryPackage, {
         workflowId,
         sourceBaseline: taskInput.sourceBaseline,
@@ -252,9 +322,9 @@ export class OptimizationWorkflowService {
         declaredContext: taskInput.declaredContext,
       })
       : taskInput);
-    record.optimization_task_id = task.task_id;
     record.progress = { phase: 'PUBLIC_INTAKE_VALIDATED', last_event: 'public config and validation testpack accepted' };
-    this.records.save(record);
+    const saved = this.createIntake(record, task);
+    if (!saved.created) return { workflowId: saved.workflowId };
     if (this.options.publicExecution === true) {
       const controller = new AbortController();
       this.controllers.set(workflowId, controller);
@@ -267,14 +337,14 @@ export class OptimizationWorkflowService {
     return { workflowId };
   }
 
-  private async executePublic(workflowId: string, preflight: ReturnType<typeof loadPublicOptimizationPreflight>, signal: AbortSignal, resume = false, continuationMessage?: string, retryValidation = false): Promise<void> {
+  private async executePublic(workflowId: string, preflight: ReturnType<typeof loadPublicOptimizationPreflight>, signal: AbortSignal, resume = false, continuationMessage?: string, retryValidation = false, reconcileOnly = false): Promise<void> {
     const update = (patch: Partial<OptimizationWorkflowRecord>) => {
       const record = this.records.get(workflowId);
       if (!record) return;
       Object.assign(record, patch, { updated_at: new Date().toISOString() });
       this.records.save(record);
     };
-    const clean = (text: string) => redact(redact(text, preflight.credential.apiKey), preflight.runner.mode === 'rpc' ? preflight.runner.token : null);
+    const clean = (text: string) => redact(redact(text, preflight.credential?.apiKey ?? null), preflight.runner.mode === 'rpc' ? preflight.runner.token : null);
     const taskId = this.records.get(workflowId)?.optimization_task_id;
     if (!taskId) {
       update({ status: 'FAILED', error: 'optimization task identity is missing', progress: { phase: 'FAILED', last_event: 'optimization task identity is missing' } });
@@ -293,7 +363,7 @@ export class OptimizationWorkflowService {
       const modelConfig: PiRuntimeModelConfig = {
         modelId: preflight.config.config.model.model_id,
         endpoint: preflight.config.config.model.endpoint,
-        apiKey: preflight.credential.apiKey,
+        apiKey: preflight.credential?.apiKey ?? '',
         reasoningEffort: preflight.config.config.model.reasoning_effort,
         maxOutputTokens: preflight.config.config.model.max_output_tokens,
       };
@@ -326,7 +396,7 @@ export class OptimizationWorkflowService {
         thinkingLevel: preflight.config.config.model.reasoning_effort ?? 'off', fetch: modelFetch, timeoutMs: preflight.config.config.model.timeout_ms,
         onEvent: async event => {
           if (event.type === 'tool_end' && event.isError && session && await session.readRecord('development-job')) {
-            this.controllers.get(workflowId)?.abort('runner state unknown');
+            this.controllers.get(workflowId)?.abort(RUNNER_UNKNOWN_ABORT);
           }
           const message = event.type === 'turn_start' ? 'Agent 正在分析下一步'
             : event.type === 'tool_start' ? `正在调用 ${event.toolName}`
@@ -349,20 +419,55 @@ export class OptimizationWorkflowService {
           || resumeFrom.workspace.candidate_commit !== candidate.source.commit || resumeFrom.workspace.candidate_tree !== candidate.source.tree) {
           throw new Error('保存的源码检查点与当前冻结候选不一致，未启动重试。');
         }
-        resumeFrom = { ...resumeFrom, phase: 'VALIDATION', validationOnly: true, activeExperimentId: null,
+        resumeFrom = { ...resumeFrom, phase: 'VALIDATION', validationOnly: true, activeExperimentId: null, experimentIntent: null,
           evaluationFeedback: null, pendingDecision: null, pendingParentHypothesisId: null,
           validation: null, performance: null, revalidation: null };
         await session.checkpoint(resumeFrom);
         await session.progress({ phase: 'RETRYING_VALIDATION', last_event: `重新验证冻结候选 ${candidate.candidate_id}；保持源码与测试口径，创建新实验。` });
+      } else if (reconcileOnly) {
+        const pendingDevelopment = await session.readRecord<ExperimentExecutionPlan | null>('development-job');
+        if (pendingDevelopment) throw new RemoteExperimentUnknownError(pendingDevelopment.experiment.experiment_id,
+          `原开发实验 ${pendingDevelopment.experiment.experiment_id} 未固定 Runner 数据库身份，无法安全自动核对；请维护者核对原作业，现场已保留。`);
+        const id = resumeFrom?.activeExperimentId ?? resumeFrom?.experimentIntent?.experiment_id;
+        const experiment = id ? this.options.store.getExperiment(id) : null;
+        if (!id || !resumeFrom || !['VALIDATION', 'REVALIDATION'].includes(resumeFrom.phase) || !experiment ||
+            experiment.task_id !== taskId || !['PENDING', 'RUNNING', 'UNKNOWN'].includes(experiment.status)) {
+          throw new RemoteExperimentUnknownError(id ?? 'unknown', '未能从原检查点确认待核对的实验身份，请保留现场人工核对；未调用 Agent 或启动新实验。');
+        }
+        resumeFrom = { ...resumeFrom, validationOnly: true };
+        await session.checkpoint(resumeFrom);
       } else if (resumeFrom?.validationOnly && !resumeFrom.activeExperimentId && resumeFrom.evaluationFeedback
         && (resumeFrom.validation?.build.ok === false || resumeFrom.evaluationFeedback.correctness_status === 'FAILED'
           || resumeFrom.evaluationFeedback.performance_summary.status === 'FAILED')) {
-        resumeFrom = { ...resumeFrom, phase: 'AGENT', validationOnly: false, pendingDecision: null,
+        resumeFrom = { ...resumeFrom, phase: 'AGENT', validationOnly: false, pendingDecision: null, experimentIntent: null,
           prompt: buildCandidateFeedbackPrompt(preflight, resumeFrom.evaluationFeedback) };
         afterSavedEvaluation = true;
         await session.checkpoint(resumeFrom);
       }
+      const checkpointExperimentId = resumeFrom?.activeExperimentId ?? (reconcileOnly ? resumeFrom?.experimentIntent?.experiment_id : null);
+      if (checkpointExperimentId && resumeFrom) {
+        const experiment = this.runtime.getExperiment(checkpointExperimentId);
+        const workflow = this.records.get(workflowId)!;
+        const type = resumeFrom.phase === 'VALIDATION' ? 'FORMAL_EVALUATION' : resumeFrom.phase === 'REVALIDATION' ? 'REVALIDATION' : null;
+        const reference = type === 'FORMAL_EVALUATION' ? workflow.experiment_id : workflow.revalidation_experiment_id;
+        const declaredIntent = experiment.declared_context.workflow_experiment_intent;
+        if (!type || experiment.task_id !== taskId || experiment.candidate_id !== resumeFrom.candidateId ||
+            workflow.candidate_id !== resumeFrom.candidateId || experiment.type !== type || reference !== experiment.experiment_id ||
+            (resumeFrom.experimentIntent ? !isDeepStrictEqual(declaredIntent, resumeFrom.experimentIntent) ||
+              !isDeepStrictEqual(workflow.experiment_creation_intent, resumeFrom.experimentIntent) : declaredIntent !== undefined)) {
+          throw new Error(`保存的原实验 ${experiment.experiment_id} 与任务、候选或阶段不一致，请保留现场并核对。`);
+        }
+      }
+      const resumableExperimentId = resumeFrom?.phase === 'VALIDATION' || resumeFrom?.phase === 'REVALIDATION'
+        ? resumeFrom.activeExperimentId ?? resumeFrom.experimentIntent?.experiment_id ?? null : null;
+      const unrelatedActive = this.options.store.listExperiments(taskId).find(experiment =>
+        ['FORMAL_EVALUATION', 'REVALIDATION'].includes(experiment.type) &&
+        ['PENDING', 'RUNNING', 'UNKNOWN'].includes(experiment.status) && experiment.experiment_id !== resumableExperimentId);
+      if (unrelatedActive) {
+        throw new Error(`任务仍有未确认终态的原实验 ${unrelatedActive.experiment_id}；请先核对原实验，系统不会继续调查或启动新实验。`);
+      }
       if (!resumeFrom?.validationOnly) {
+        if (!preflight.credential) throw new Error('继续 Agent 工作需要有效的模型凭据；原实验未被重新提交。');
         const verification = await verifyToolCalling(modelConfig, { models, timeoutMs: preflight.config.config.model.timeout_ms, signal, fetch: modelFetch });
         if (!verification.ok) throw new Error(`模型工具调用能力验证失败：${verification.error ?? '未返回合法 tool call'}`);
       }
@@ -377,23 +482,36 @@ export class OptimizationWorkflowService {
         const evaluatorSpec = preflight.testpack.testpack.evaluator;
         if (!evaluatorSpec) throw new Error('RPC formal execution requires a verified evaluator bundle');
         const evaluatorStages = new Map<string, Promise<StagedRemoteEvaluator>>();
-        let stagedBaseline: Promise<StagedRemoteBaseline> | undefined;
         const runnerClient = new RunnerClient({
           baseUrl: preflight.runner.endpoint,
           token: preflight.runner.token,
           requestTimeoutMs: preflight.runner.requestTimeoutMs,
         });
         const backend = new RunnerClientExperimentExecutionBackend(runnerClient);
+        const resumedExperiment = resumableExperimentId ? this.options.store.getExperiment(resumableExperimentId) : null;
+        const remoteResumeId = resumedExperiment && (resumedExperiment.declared_context.runner_execution_plan || resumedExperiment.status !== 'PENDING' ||
+          resumedExperiment.started_at !== null || resumedExperiment.ended_at !== null || resumedExperiment.runner_terminal_facts ||
+          this.options.store.listCommandExecutions(resumedExperiment.experiment_id).length || this.options.store.listMeasurements(resumedExperiment.experiment_id).length)
+          ? resumedExperiment.experiment_id : null;
+        const preserveUnknownResume = (error: unknown): never => {
+          let message = `原实验 ${remoteResumeId} 的 Runner 身份尚未确认：${clean((error as Error).message)}。请维护者核对原作业。`;
+          try { this.runtime.markRemoteStateUnknown(remoteResumeId!, message); }
+          catch { message += ' 本地未知状态暂时无法保存。'; }
+          throw new RemoteExperimentUnknownError(remoteResumeId!, message);
+        };
+        if (remoteResumeId) {
+          try {
+            if (!resumedExperiment!.declared_context.runner_execution_plan) throw new Error('Saved Runner execution plan is missing; remote work was not restarted');
+            const instance = resumedExperiment!.declared_context.runner_store_instance_id;
+            if (typeof instance !== 'string') throw new Error('历史实验没有固定 Runner 数据库身份，不能自动核对或取消');
+            backend.bindStoreIdentity(instance);
+          } catch (error) { preserveUnknownResume(error); }
+        }
         const pendingDevelopment = await session.readRecord<ExperimentExecutionPlan | null>('development-job');
         if (pendingDevelopment) {
           const id = pendingDevelopment.experiment.experiment_id;
           update({ progress: { phase: 'RECONCILING_DEVELOPMENT', last_event: `正在核对已有开发实验 ${id}` } });
           try {
-            try { await backend.getExperiment(id, signal); }
-            catch (error) {
-              if (!(error instanceof RunnerClientError) || error.status !== 404) throw error;
-              await backend.submitExperiment(pendingDevelopment, signal);
-            }
             while (true) {
               signal.throwIfAborted();
               const status = await backend.getExperiment(id, signal);
@@ -405,27 +523,26 @@ export class OptimizationWorkflowService {
             const diagnostic = facts.command_executions.at(-1);
             continuationMessage = `${continuationMessage ?? ''}\n上次开发实验已核对：${id}。${diagnostic ? JSON.stringify({ exit_code: diagnostic.exit_code, stdout: diagnostic.stdout.slice(-8192), stderr: diagnostic.stderr.slice(-8192) }) : '尚无命令输出。'}`;
             await session.record('development-job', null);
-          } catch (error) { throw new RemoteExperimentUnknownError(id, `开发实验现场已保留：${(error as Error).message}`); }
+          } catch (error) { throw new RemoteExperimentUnknownError(id, `开发实验 ${id} 的现场已保留：${(error as Error).message}`); }
         }
         const comparisonBaseline = preflight.testpack.testpack.performance.baselines.comparison;
-        const prepareComparisonBaseline = async (stageSignal?: AbortSignal): Promise<StagedRemoteBaseline> => {
+        const prepareComparisonBaseline = createStagingCache(async (stageSignal?: AbortSignal): Promise<StagedRemoteBaseline> => {
           const root = preflight.config.config.target.workspace_root.replace(/\\/g, '/').replace(/\/+$/, '');
           const remoteWorkspace = path.posix.join(root, runId, 'baselines', safePathSegment(comparisonBaseline.id),
             safePathSegment(comparisonBaseline.version), comparisonBaseline.sha256.toLowerCase());
-          stagedBaseline ??= (async () => {
-            const binding = preflight.libraryPackage ? packageBaselineBinding(preflight.libraryPackage, comparisonBaseline.path) : null;
-            if (binding?.bundle && binding.bundleRoot && binding.entryPath) {
-              stageSignal?.throwIfAborted();
-              return stageVerifiedBinaryBaseline({ bundle: binding.bundle, bundleRoot: binding.bundleRoot,
-                entryPath: binding.entryPath, expectedDigest: comparisonBaseline.sha256, remoteRoot: remoteWorkspace,
-                target: preflight.config.config.target, runner: rpcRunner });
-            }
-            return stageRemoteBaseline({ sourceArtifact: comparisonBaseline.path,
-              ...(preflight.libraryPackage ? { sourceLocation: 'control' as const } : {}),
-              expectedDigest: comparisonBaseline.sha256, transport, remoteWorkspace, signal: stageSignal });
-          })();
-          return stagedBaseline;
-        };
+          const binding = preflight.libraryPackage ? packageBaselineBinding(preflight.libraryPackage, comparisonBaseline.path) : null;
+          if (binding?.bundle && binding.bundleRoot && binding.entryPath) {
+            stageSignal?.throwIfAborted();
+            const storeInstanceId = runnerClient.boundStoreIdentity;
+            if (!storeInstanceId) throw new Error('Runner 数据库身份尚未核验，无法检查比较库。');
+            return stageVerifiedBinaryBaseline({ bundle: binding.bundle, bundleRoot: binding.bundleRoot,
+              entryPath: binding.entryPath, expectedDigest: comparisonBaseline.sha256, remoteRoot: remoteWorkspace,
+              target: preflight.config.config.target, runner: { ...rpcRunner, storeInstanceId } });
+          }
+          return stageRemoteBaseline({ sourceArtifact: comparisonBaseline.path,
+            ...(preflight.libraryPackage ? { sourceLocation: 'control' as const } : {}),
+            expectedDigest: comparisonBaseline.sha256, transport, remoteWorkspace, signal: stageSignal });
+        });
         experimentExecution = new RpcExperimentTransitionAdapter({
           backend,
           runtime: this.runtime,
@@ -505,95 +622,106 @@ export class OptimizationWorkflowService {
           requireQualified: true,
           expected: { evaluatorId: evaluatorSpec.id, version: evaluatorSpec.version, digest: evaluatorSpec.sha256 },
         });
-        await experimentExecution.preflight(signal);
-        update({ progress: { phase: 'PREPARING_BASELINE', last_event: '正在将已固定比较基线同步到 Runner，并核验文件身份' } });
-        const developmentBaseline = await prepareComparisonBaseline(signal);
-        update({ progress: { phase: 'BASELINE_READY', last_event: `比较基线已准备：${developmentBaseline.remote_artifact}` } });
+        try { await experimentExecution.preflight(signal, { allowLegacyArtifactPathCheck: !!remoteResumeId }); }
+        catch (error) { if (remoteResumeId) preserveUnknownResume(error); throw error; }
+        const hasUnresolvedExperiment = this.options.store.listExperiments(taskId).some(experiment =>
+          ['FORMAL_EVALUATION', 'REVALIDATION'].includes(experiment.type) && ['PENDING', 'RUNNING', 'UNKNOWN'].includes(experiment.status));
+        // A resumed Runner job may still be reading this shared baseline; reconcile it first.
+        if (!resumeFrom?.activeExperimentId && !hasUnresolvedExperiment) {
+          update({ progress: { phase: 'PREPARING_BASELINE', last_event: '正在将已固定比较基线同步到 Runner，并核验文件身份' } });
+          const staged = await prepareComparisonBaseline(signal);
+          update({ progress: { phase: 'BASELINE_READY', last_event: `比较基线已准备：${staged.remote_artifact}` } });
+        }
         const developmentBuild = preflight.config.config.build;
         createDevelopmentInvestigation = (workspace) => {
           const snapshots = new Map<string, Promise<PreparedDevelopmentWorkspace>>();
           let assets: ReturnType<typeof stageRemoteDevelopmentAssets> | undefined;
-          const controller = new RunnerDevelopmentInvestigation({
-            backend,
-            taskId,
-            buildCommand: {
-              executable: developmentBuild.executable,
-              args: [...developmentBuild.args],
-              cwd: path.resolve(workspace.repository, developmentBuild.cwd),
-              environment: { ...developmentBuild.environment },
-              timeout_ms: developmentBuild.timeout_ms,
-            },
-            buildCwdRelative: developmentBuild.cwd,
-            candidateArtifactRelativePath: candidateArtifactRelativePath(preflight.testpack.testpack.performance.baselines.current.path),
-            baseline: {
-              id: comparisonBaseline.id,
-              version: comparisonBaseline.version,
-              digest: comparisonBaseline.sha256,
-              details: { path: developmentBaseline.remote_artifact, library: comparisonBaseline.library,
-                libraryPaths: developmentBaseline.library_paths, dependencies: developmentBaseline.dependencies },
-            },
-            resources: {
-              cpuSet: preflight.testpack.testpack.resources.cpu_set,
-              numaNode: preflight.testpack.testpack.resources.numa_nodes[0] ?? 0,
-            },
-            workloads: developmentBundle.workloads.workloads.filter((item) => !preflight.libraryPackage ||
-              preflight.libraryPackage.target.development_benchmark.workload_ids.includes(item.workload_id)),
-            evaluatorSetup: {
-              executable: developmentBundle.manifest.correctness.command.executable,
-              script: 'scripts/build-evaluator.sh',
-            },
-            performanceCommand: developmentBundle.manifest.performance.command,
-            testPlan: readValidationTestPlan(developmentBundle.root, developmentBundle.manifest, developmentBundle.manifest.domain.api),
-            inspectionSymbols: [
-              preflight.request.function_name,
-              developmentBundle.manifest.domain.api,
-            ],
-            pollIntervalMs: rpcRunner.pollIntervalMs,
-            onPlan: plan => session!.record('development-job', plan),
-            onCompleted: () => session!.record('development-job', null),
-            prepareWorkspace: async ({ signal: developmentSignal }) => {
-              const source = await snapshotEditingSource(workspace);
-              const existing = snapshots.get(source.tree);
-              if (existing) return existing;
-              const targetRoot = preflight.config.config.target.workspace_root.replace(/\\/g, '/').replace(/\/+$/, '');
-              const generation = this.records.get(workflowId)?.continuation_count ?? 0;
-              const requestRoot = path.posix.join(targetRoot, runId, 'development', 'sources', source.tree, `${source.commit.slice(0, 12)}-c${generation}`);
-              const prepared = (async (): Promise<PreparedDevelopmentWorkspace> => {
-              const staged = await stageRpcSource({ repository: workspace.repository, commit: source.commit,
-                runner: runnerClient, remoteRoot: requestRoot, localDirectory: path.join(snapshotDir, 'source-archives'), signal: developmentSignal });
-              assets ??= stageRemoteDevelopmentAssets({
-                evaluatorRoot: evaluatorSpec.root,
-                transport,
-                remoteWorkspace: path.posix.join(targetRoot, runId, 'development', 'assets'),
-                signal: developmentSignal,
-              });
-              const stagedAssets = await assets;
-              return {
-                candidate: {
-                  candidate_id: `development-source:${source.commit}`,
-                  commit: source.commit,
-                  tree: source.tree,
-                  source_sha256: staged.source_sha256,
-                  workspace_path: staged.workspace_path,
-                },
-                assetsRoot: stagedAssets.remote_workspace,
-              };
-              })();
-              snapshots.set(source.tree, prepared);
-              try { return await prepared; }
-              catch (error) { snapshots.delete(source.tree); assets = undefined; throw error; }
-            },
+          const getController = createStagingCache(async (developmentSignal?: AbortSignal) => {
+            update({ progress: { phase: 'PREPARING_BASELINE', last_event: '正在将已固定比较基线同步到 Runner，并核验文件身份' } });
+            const developmentBaseline = await prepareComparisonBaseline(developmentSignal);
+            update({ progress: { phase: 'BASELINE_READY', last_event: `比较基线已准备：${developmentBaseline.remote_artifact}` } });
+            return new RunnerDevelopmentInvestigation({
+              backend,
+              taskId,
+              buildCommand: {
+                executable: developmentBuild.executable,
+                args: [...developmentBuild.args],
+                cwd: path.resolve(workspace.repository, developmentBuild.cwd),
+                environment: { ...developmentBuild.environment },
+                timeout_ms: developmentBuild.timeout_ms,
+              },
+              buildCwdRelative: developmentBuild.cwd,
+              candidateArtifactRelativePath: candidateArtifactRelativePath(preflight.testpack.testpack.performance.baselines.current.path),
+              baseline: {
+                id: comparisonBaseline.id,
+                version: comparisonBaseline.version,
+                digest: comparisonBaseline.sha256,
+                details: { path: developmentBaseline.remote_artifact, library: comparisonBaseline.library,
+                  libraryPaths: developmentBaseline.library_paths, dependencies: developmentBaseline.dependencies },
+              },
+              resources: {
+                cpuSet: preflight.testpack.testpack.resources.cpu_set,
+                numaNode: preflight.testpack.testpack.resources.numa_nodes[0] ?? 0,
+              },
+              workloads: developmentBundle.workloads.workloads.filter((item) => !preflight.libraryPackage ||
+                preflight.libraryPackage.target.development_benchmark.workload_ids.includes(item.workload_id)),
+              evaluatorSetup: {
+                executable: developmentBundle.manifest.correctness.command.executable,
+                script: 'scripts/build-evaluator.sh',
+              },
+              performanceCommand: developmentBundle.manifest.performance.command,
+              testPlan: readValidationTestPlan(developmentBundle.root, developmentBundle.manifest, developmentBundle.manifest.domain.api),
+              inspectionSymbols: [
+                preflight.request.function_name,
+                developmentBundle.manifest.domain.api,
+              ],
+              pollIntervalMs: rpcRunner.pollIntervalMs,
+              onPlan: plan => session!.record('development-job', plan),
+              onCompleted: () => session!.record('development-job', null),
+              prepareWorkspace: async ({ signal: developmentSignal }) => {
+                const source = await snapshotEditingSource(workspace);
+                const existing = snapshots.get(source.tree);
+                if (existing) return existing;
+                const targetRoot = preflight.config.config.target.workspace_root.replace(/\\/g, '/').replace(/\/+$/, '');
+                const generation = this.records.get(workflowId)?.continuation_count ?? 0;
+                const requestRoot = path.posix.join(targetRoot, runId, 'development', 'sources', source.tree, `${source.commit.slice(0, 12)}-c${generation}`);
+                const prepared = (async (): Promise<PreparedDevelopmentWorkspace> => {
+                  const staged = await stageRpcSource({ repository: workspace.repository, commit: source.commit,
+                    runner: runnerClient, remoteRoot: requestRoot, localDirectory: path.join(snapshotDir, 'source-archives'), signal: developmentSignal });
+                  assets ??= stageRemoteDevelopmentAssets({
+                    evaluatorRoot: evaluatorSpec.root,
+                    transport,
+                    remoteWorkspace: path.posix.join(targetRoot, runId, 'development', 'assets'),
+                    signal: developmentSignal,
+                  });
+                  const stagedAssets = await assets;
+                  return {
+                    candidate: {
+                      candidate_id: `development-source:${source.commit}`,
+                      commit: source.commit,
+                      tree: source.tree,
+                      source_sha256: staged.source_sha256,
+                      workspace_path: staged.workspace_path,
+                    },
+                    assetsRoot: stagedAssets.remote_workspace,
+                  };
+                })();
+                snapshots.set(source.tree, prepared);
+                try { return await prepared; }
+                catch (error) { snapshots.delete(source.tree); assets = undefined; throw error; }
+              },
+            });
           });
           return {
             toolOptions: {
               requireDevelopmentFindingsBeforeMutation: true,
-              inspectMachine: async (developmentSignal) => developmentToolText(await controller.inspectMachine(developmentSignal)),
-              inspectBinary: async (toolInput, developmentSignal) => developmentToolText(await controller.inspectBinary(toolInput, developmentSignal)),
-              disassemble: async (toolInput, developmentSignal) => developmentToolText(await controller.disassemble(toolInput, developmentSignal)),
-              runDevBenchmark: async (toolInput, developmentSignal) => developmentToolText(await controller.runDevBenchmark(toolInput, developmentSignal)),
-              profilePerfStat: async (toolInput, developmentSignal) => developmentToolText(await controller.profilePerfStat(toolInput, developmentSignal)),
+              inspectMachine: async (developmentSignal) => developmentToolText(await (await getController(developmentSignal)).inspectMachine(developmentSignal)),
+              inspectBinary: async (toolInput, developmentSignal) => developmentToolText(await (await getController(developmentSignal)).inspectBinary(toolInput, developmentSignal)),
+              disassemble: async (toolInput, developmentSignal) => developmentToolText(await (await getController(developmentSignal)).disassemble(toolInput, developmentSignal)),
+              runDevBenchmark: async (toolInput, developmentSignal) => developmentToolText(await (await getController(developmentSignal)).runDevBenchmark(toolInput, developmentSignal)),
+              profilePerfStat: async (toolInput, developmentSignal) => developmentToolText(await (await getController(developmentSignal)).profilePerfStat(toolInput, developmentSignal)),
             },
-            runGate: (workloadIds, developmentSignal) => controller.runDevelopmentGate(workloadIds, developmentSignal),
+            runGate: async (workloadIds, developmentSignal) => (await getController(developmentSignal)).runDevelopmentGate(workloadIds, developmentSignal),
           };
         };
       }
@@ -607,6 +735,7 @@ export class OptimizationWorkflowService {
         runId,
         maxRounds: this.options.publicMaxRounds ?? budget.max_candidates,
         ...(resumeFrom ? { resumeFrom } : {}),
+        ...(reconcileOnly ? { reconcileOnly: true } : {}),
         saveCheckpoint: checkpoint => session!.checkpoint(JSON.parse(JSON.stringify(checkpoint, (key, value) => ['stdout', 'stderr'].includes(key) && typeof value === 'string' ? value.slice(-8192) : value))),
         ...(this.options.publicInitialFeedback === undefined ? {} : { initialFeedback: this.options.publicInitialFeedback }),
         enablePerformance: recordPerformance(this.records.get(workflowId), this.options.publicEnablePerformance),
@@ -623,7 +752,7 @@ export class OptimizationWorkflowService {
         signal,
         lifecycle: {
           candidateCheckpointed: ({ workspace, checkpoint, agent }) => {
-            const candidate = this.runtime.recordCandidate({
+            const candidate = this.runtime.prepareCandidate({
               taskId,
               hypothesisId: agent.hypothesis_id!,
               workspace,
@@ -638,18 +767,13 @@ export class OptimizationWorkflowService {
                 tool_calls: agent.tool_calls,
               },
             });
-            update({ candidate_id: candidate.candidate_id });
-            return candidate.candidate_id;
+            return this.options.store.attachOptimizationCandidate(workflowId, candidate).candidate_id;
           },
-          experimentStarted: ({ candidateId }) => {
-            const experiment = this.runtime.startExperiment({
-              taskId,
-              candidateId,
-              type: 'FORMAL_EVALUATION',
-              initialStatus: preflight.runner.mode === 'rpc' ? 'PENDING' : 'RUNNING',
-            });
-            update({ experiment_id: experiment.experiment_id });
-            return experiment.experiment_id;
+          experimentStarted: ({ candidateId, intent }) => {
+            const experiment = this.runtime.prepareExperiment({ taskId, candidateId, type: 'FORMAL_EVALUATION',
+              experimentId: intent.experiment_id, declaredContext: { ...this.runtime.getTask(taskId).declared_context, workflow_experiment_intent: intent },
+              initialStatus: preflight.runner.mode === 'rpc' ? 'PENDING' : 'RUNNING' });
+            return this.options.store.attachOptimizationExperiment(workflowId, experiment, intent).experiment_id;
           },
           experimentCompleted: ({ experimentId, validation, performance }) => {
             this.runtime.completeValidationExperiment({
@@ -659,15 +783,13 @@ export class OptimizationWorkflowService {
               factsAlreadyPersisted: preflight.runner.mode === 'rpc',
             });
           },
-          revalidationStarted: ({ candidateId }) => {
-            const experiment = this.runtime.startExperiment({
-              taskId,
-              candidateId,
-              type: 'REVALIDATION',
-              initialStatus: preflight.runner.mode === 'rpc' ? 'PENDING' : 'RUNNING',
-            });
-            update({ revalidation_experiment_id: experiment.experiment_id });
-            return experiment.experiment_id;
+          revalidationStarted: ({ candidateId, intent }) => {
+            const formalExperimentId = this.records.get(workflowId)?.experiment_id;
+            if (!formalExperimentId) throw new Error('缺少原正式实验身份，不能创建独立复验。');
+            const experiment = this.runtime.prepareExperiment({ taskId, candidateId, type: 'REVALIDATION',
+              experimentId: intent.experiment_id, declaredContext: { ...this.runtime.getTask(taskId).declared_context, workflow_experiment_intent: intent, revalidation_of: formalExperimentId },
+              initialStatus: preflight.runner.mode === 'rpc' ? 'PENDING' : 'RUNNING' });
+            return this.options.store.attachOptimizationExperiment(workflowId, experiment, intent).experiment_id;
           },
           revalidationCompleted: ({ experimentId, revalidation: result_ }) => {
             this.runtime.completeRevalidationExperiment({
@@ -696,20 +818,30 @@ export class OptimizationWorkflowService {
           ...(progress.hypothesis_id ? { hypothesis_id: progress.hypothesis_id } : {}),
         }); await session!.progress({ phase: progress.phase, ...(progress.last_event ? { last_event: clean(progress.last_event) } : {}) }); },
         runAgent: async (tools: readonly AgentTool[], prompt: string, agentSignal: AbortSignal) => {
-          const result = await session!.run(continuationMessage ? `${prompt}\n用户补充要求：${continuationMessage}` : prompt,
-            tools, agentSignal, budget.time_limit_ms - (Date.now() - continuationStarted), afterSavedEvaluation);
-          afterSavedEvaluation = false;
-          continuationMessage = undefined;
-          update({ agent_session: await session!.summary() });
-          const pending = await session!.readRecord<ExperimentExecutionPlan | null>('development-job');
-          if (pending) return { ...result, ok: false, no_source_mutation: false, interrupted: true,
-            error: `Runner 开发实验 ${pending.experiment.experiment_id} 的状态尚未确认，现场已保留；继续时先核对原实验。` };
-          return result;
+          try {
+            const result = await session!.run(withContinuationInstruction(prompt, continuationMessage),
+              tools, agentSignal, budget.time_limit_ms - (Date.now() - continuationStarted), afterSavedEvaluation);
+            afterSavedEvaluation = false;
+            continuationMessage = undefined;
+            update({ agent_session: await session!.summary() });
+            const pending = await session!.readRecord<ExperimentExecutionPlan | null>('development-job');
+            if (pending) return { ...result, ok: false, no_source_mutation: false, interrupted: true,
+              error: `Runner 开发实验 ${pending.experiment.experiment_id} 的状态尚未确认，现场已保留；继续时先核对原实验。` };
+            return result;
+          } catch (error) {
+            let pending: ExperimentExecutionPlan | null | undefined;
+            try { pending = await session!.readRecord<ExperimentExecutionPlan | null>('development-job'); }
+            catch { throw new RemoteExperimentUnknownError('unknown', '无法读取开发实验的恢复记录；请核对 Runner 和原会话后继续。'); }
+            if (pending) throw new RemoteExperimentUnknownError(pending.experiment.experiment_id,
+              `Runner 开发实验 ${pending.experiment.experiment_id} 的状态尚未确认，现场已保留；继续时先核对原实验。`);
+            if (agentSignal.reason === RUNNER_UNKNOWN_ABORT) throw new RemoteExperimentUnknownError('unknown', 'Runner 开发实验的状态尚未确认，请核对原会话后继续。');
+            throw error;
+          }
         },
       });
       const terminalStatus = result.status;
       const stopReason = result.status === 'VALIDATION_BLOCKED' || resumeFrom?.validationOnly ? result.error ?? result.performance?.reason : result.agent?.text;
-      update({
+      finishWorkflowExecution(this.options.store, workflowId, taskId, {
         status: terminalStatus,
         ...(['NO_CANDIDATE', 'PERFORMANCE_THRESHOLD_NOT_MET', 'VALIDATION_BLOCKED'].includes(result.status) && stopReason ? { stop_reason: clean(stopReason.slice(0, 8192)) } : {}),
         progress: { phase: result.status, round: result.rounds, last_event: clean(result.error ?? (result.status === 'BUDGET_EXHAUSTED' ? '本次探索预算已用完，工作区和会话已保留，可继续优化。' : result.status === 'WAITING_APPROVAL' ? '测试与独立复验完成，等待人工审阅。' : '本次优化已结束，过程和实验记录已保存。')) },
@@ -723,20 +855,11 @@ export class OptimizationWorkflowService {
         ...(result.agent ? { development_findings: result.agent.development_findings } : {}),
         ...(result.development_gate !== undefined ? { development_gate: result.development_gate } : {}),
         ...(result.error ? { error: clean(result.error) } : {}),
-      });
-      this.runtime.setTaskStatus(taskId, result.status === 'WAITING_APPROVAL'
-        ? 'WAITING_APPROVAL'
-        : result.status === 'PERFORMANCE_THRESHOLD_NOT_MET' || result.status === 'NO_CANDIDATE'
-          ? 'COMPLETED'
-          : result.status === 'BUDGET_EXHAUSTED' || result.status === 'INTERRUPTED' || result.status === 'VALIDATION_BLOCKED' ? result.status
-          : result.status === 'CANCELLED'
-            ? 'CANCELLED'
-            : 'FAILED');
+      }, clean);
     } catch (error) {
       const message = clean((error as Error).message);
-      const status = error instanceof RemoteExperimentUnknownError || signal.reason === 'backend shutting down' ? 'INTERRUPTED' : signal.aborted ? 'CANCELLED' : 'FAILED';
-      update({ status, error: message, progress: { phase: status, last_event: message } });
-      this.runtime.setTaskStatus(taskId, status);
+      const status = error instanceof RemoteExperimentUnknownError || signal.reason === 'backend shutting down' || signal.reason === RUNNER_UNKNOWN_ABORT ? 'INTERRUPTED' : signal.aborted ? 'CANCELLED' : 'FAILED';
+      finishWorkflowExecution(this.options.store, workflowId, taskId, { status, error: message, progress: { phase: status, last_event: message } }, clean);
     } finally {
       if (session) {
         try { update({ agent_session: await session.summary() }); await session.close(); }
@@ -786,25 +909,45 @@ export class OptimizationWorkflowService {
     this.running.set(workflowId, running);
   }
 
-  private resumeSourceWorkflow(record: OptimizationWorkflowRecord, input: { message?: string; budget?: Partial<OptimizationSessionBudget>; cliApiKey?: string }): { workflow_id: string; status: string } {
+  private resumeSourceWorkflow(record: OptimizationWorkflowRecord, input: { message?: string; budget?: Partial<OptimizationSessionBudget>; cliApiKey?: string; candidateScope?: CandidateSourceScope }): { workflow_id: string; status: string } {
     if (!record.agent_session || !['BUDGET_EXHAUSTED', 'INTERRUPTED', 'FAILED', 'NO_CANDIDATE', 'CANDIDATE_READY'].includes(record.status)) throw new Error('此任务没有可继续的源码会话。');
-    const selectedMachine = this.runtime.getTask(record.optimization_task_id!).declared_context.requested_machine_id;
+    const expectedWorkflowJson = JSON.stringify(record);
+    const task = this.runtime.getTask(record.optimization_task_id!);
+    const selectedMachine = task.declared_context.requested_machine_id;
+    const authorization = record.source_scope_authorization;
+    const taskScope = task.target.scope.candidate_scope as CandidateSourceScope | undefined;
+    const continuation = task.declared_context.source_scope_authorization as OptimizationWorkflowRecord['source_scope_authorization'];
+    if (authorization && JSON.stringify(authorization.kind === 'AT_CREATION' ? taskScope : continuation?.candidate_scope) !== JSON.stringify(authorization.candidate_scope)) {
+      throw new Error('保存的源码授权范围不一致，请保留现场并核对任务记录。');
+    }
+    if (authorization && input.candidateScope) throw new Error('任务的修改范围已固定，不能继续时更改；需要其他范围请新建任务。');
+    const candidateScope = authorization?.candidate_scope ?? (input.candidateScope ? parseSourceScope(input.candidateScope) : undefined);
+    if (!candidateScope) throw new Error('历史任务未记录源码授权范围。请明确允许修改的文件或目录后再继续，已有候选不会被改写。');
     const preflight = loadSourceOptimizationPreflight({ verification_mode: 'source_only', function_name: record.function_name,
       entry_file: record.entry_file, config_path: record.config_path, repository_root: record.repository_root,
+      ...(authorization?.kind === 'AT_CREATION' ? { candidate_scope: candidateScope } : {}),
       ...(typeof selectedMachine === 'string' ? { machine_id: selectedMachine } : {}),
-    }, { cliApiKey: input.cliApiKey, readMachine: id => this.options.store.getExecutionMachine(id) });
+    }, { cliApiKey: input.cliApiKey, historicalScope: authorization?.kind !== 'AT_CREATION', readMachine: id => this.options.store.getExecutionMachine(id) });
     if (record.execution_contract_digest !== sourceOptimizationContractDigest(preflight)) throw new Error('源码范围、声明目标或构建上下文已改变，请创建新任务；原任务保持源码优化模式。');
+    preflight.request = { ...preflight.request, candidate_scope: candidateScope };
+    if (!authorization) {
+      if (!record.workspace_editing || !record.baseline_commit) throw new Error('历史工作区或源码基线缺失，无法核对已有改动；请查看历史记录并新建任务。');
+      assertCandidateSourceScope(candidateScope, candidateSourceChangesSinceBaseline({ editing: record.workspace_editing, baseline_commit: record.baseline_commit }));
+      record.source_scope_authorization = { kind: 'CONTINUATION', candidate_scope: candidateScope, authorized_at: new Date().toISOString(), previous_candidate_id: record.candidate_id ?? null };
+    }
     if (record.baseline_commit) preflight.source = { branch: record.source_branch ?? 'detached', commit: record.baseline_commit };
     record.session_budget = resolveOptimizationBudget(input.budget ?? record.session_budget);
     record.continuation_count = (record.continuation_count ?? 0) + 1;
     record.status = 'GENERATING'; record.error = null; delete record.stop_reason;
     record.progress = { phase: 'RESUMING', last_event: '正在恢复源码工作区与原 Agent 会话' };
-    record.updated_at = new Date().toISOString(); this.records.save(record);
+    record.updated_at = new Date().toISOString();
+    if (authorization) this.records.save(record);
+    else this.options.store.authorizeLegacySourceContinuation(expectedWorkflowJson, record);
     this.launchSourceWorkflow(record.workflow_id, preflight, true, input.message);
     return { workflow_id: record.workflow_id, status: record.status };
   }
 
-  resumePublic(workflowId: string, input: { message?: string; budget?: Partial<OptimizationSessionBudget>; cliApiKey?: string; packageLoader?: LibraryPackageLoader } = {}): { workflow_id: string; status: string } {
+  resumePublic(workflowId: string, input: { message?: string; budget?: Partial<OptimizationSessionBudget>; cliApiKey?: string; packageLoader?: LibraryPackageLoader; candidateScope?: CandidateSourceScope } = {}): { workflow_id: string; status: string } {
     if (this.stopping) throw new Error('后台正在停止，请稍后重试。');
     const record = this.records.get(workflowId);
     if (!record) throw new Error('workflow not found');
@@ -812,19 +955,39 @@ export class OptimizationWorkflowService {
     if (this.controllers.has(workflowId)) return { workflow_id: workflowId, status: record.status };
     if (input.message !== undefined && (typeof input.message !== 'string' || !input.message.trim() || input.message.length > 16_384)) throw new Error('补充要求需为 1–16384 字符');
     if (record.verification_mode === 'source_only') return this.resumeSourceWorkflow(record, input);
-    if (isWorkflowValidationBlocked(record)) throw new Error('验证环境异常不会通过修改候选修复；请使用「重新验证当前候选」或 workflow retry-validation。');
     if (!record.agent_session || !['BUDGET_EXHAUSTED', 'INTERRUPTED', 'FAILED', 'PERFORMANCE_THRESHOLD_NOT_MET', 'NO_CANDIDATE', 'GENERATING', 'CREATED'].includes(record.status)) throw new Error('此任务没有可继续的 Agent 会话；旧记录仍可查看报告。');
+    const expectedWorkflowJson = JSON.stringify(record);
+    const task = this.runtime.getTask(record.optimization_task_id!);
+    const unresolvedExperiment = this.options.store.listExperiments(task.task_id).some(experiment =>
+      ['FORMAL_EVALUATION', 'REVALIDATION'].includes(experiment.type) && ['PENDING', 'RUNNING', 'UNKNOWN'].includes(experiment.status));
+    if (isWorkflowValidationBlocked(record) && !unresolvedExperiment) throw new Error('验证环境异常不会通过修改候选修复；请使用「重新验证当前候选」或 workflow retry-validation。');
+    const authorization = record.source_scope_authorization;
+    const taskScope = task.target.scope.candidate_scope as CandidateSourceScope | undefined;
+    const continuation = task.declared_context.source_scope_authorization as OptimizationWorkflowRecord['source_scope_authorization'];
+    if (task.library_package && (!taskScope || input.candidateScope)) throw new Error('接入包固定的源码范围不可更改，请核对任务记录。');
+    if (authorization && JSON.stringify(authorization.kind === 'AT_CREATION' ? taskScope : continuation?.candidate_scope) !== JSON.stringify(authorization.candidate_scope)) throw new Error('保存的源码授权范围不一致，请保留现场并核对任务记录。');
+    if (authorization && input.candidateScope) throw new Error('任务的修改范围已固定，不能继续时更改；需要其他范围请新建任务。');
+    const candidateScope = task.library_package ? taskScope : authorization?.candidate_scope ?? (input.candidateScope ? parseSourceScope(input.candidateScope) : undefined);
+    const reconcileOnly = !candidateScope && unresolvedExperiment;
+    if (!candidateScope && !reconcileOnly) throw new Error('历史任务未记录源码授权范围。请明确允许修改的文件或目录（CLI 使用 --allow）后再继续，已有候选不会被改写。');
+    if (reconcileOnly && input.message) throw new Error('仅核对原实验时不能发送 Agent 补充要求；需要继续修改源码时请先明确授权范围。');
+    if (!task.library_package && !authorization && candidateScope) {
+      if (!record.workspace_editing || !record.baseline_commit) throw new Error('历史工作区或源码基线缺失，无法核对已有改动；请查看历史记录并新建任务。');
+      assertCandidateSourceScope(candidateScope, candidateSourceChangesSinceBaseline({ editing: record.workspace_editing, baseline_commit: record.baseline_commit }));
+      record.source_scope_authorization = { kind: 'CONTINUATION', candidate_scope: candidateScope, authorized_at: new Date().toISOString(), previous_candidate_id: record.candidate_id ?? null };
+    }
     const budget = resolveOptimizationBudget(input.budget ?? record.session_budget);
-    const preflight = this.continuationPreflight(record, input);
+    const preflight = this.continuationPreflight(record, input, reconcileOnly);
     record.session_budget = budget;
     record.continuation_count = (record.continuation_count ?? 0) + 1;
     record.status = 'GENERATING'; record.error = null; delete record.stop_reason;
-    record.progress = { ...record.progress, phase: 'RESUMING', last_event: '正在恢复原会话、源码工作区和已有 Runner 实验' };
+    record.progress = { ...record.progress, phase: 'RESUMING', last_event: reconcileOnly ? '正在核对原实验，不调用 Agent 或修改源码。' : '正在恢复原会话、源码工作区和已有 Runner 实验' };
     record.updated_at = new Date().toISOString();
-    this.records.save(record);
+    if (!task.library_package && !authorization && candidateScope) this.options.store.authorizeLegacySourceContinuation(expectedWorkflowJson, record);
+    else this.records.save(record);
     const controller = new AbortController();
     this.controllers.set(workflowId, controller);
-    const running = this.executePublic(workflowId, preflight, controller.signal, true, input.message).finally(() => {
+    const running = this.executePublic(workflowId, preflight, controller.signal, true, input.message, false, reconcileOnly).finally(() => {
       this.controllers.delete(workflowId); this.running.delete(workflowId);
     });
     this.running.set(workflowId, running);
@@ -850,7 +1013,7 @@ export class OptimizationWorkflowService {
       && !['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(experiment.status))) {
       throw new Error('当前候选仍有未确认终态的实验或复验；请先继续并核对原实验，不能重复启动。');
     }
-    const preflight = this.continuationPreflight(record, input);
+    const preflight = this.continuationPreflight(record, input, true);
     record.status = 'GENERATING'; record.error = null; delete record.stop_reason;
     record.validation_retry_count = (record.validation_retry_count ?? 0) + 1;
     record.candidate_evaluation_decision = null;
@@ -864,12 +1027,14 @@ export class OptimizationWorkflowService {
     return { workflow_id: workflowId, status: 'GENERATING' };
   }
 
-  private continuationPreflight(record: OptimizationWorkflowRecord, input: { cliApiKey?: string; packageLoader?: LibraryPackageLoader }) {
+  private continuationPreflight(record: OptimizationWorkflowRecord, input: { cliApiKey?: string; packageLoader?: LibraryPackageLoader }, withoutModel = false) {
     const preflight = loadPublicOptimizationPreflight({ function_name: record.function_name, entry_file: record.entry_file,
       config_path: record.config_path, repository_root: record.repository_root, enable_performance: record.enable_performance,
+      ...(record.source_scope_authorization?.kind === 'AT_CREATION' ? { candidate_scope: record.source_scope_authorization.candidate_scope } : {}),
       ...(record.execution_machine ? { machine_id: record.execution_machine.machine_id } : {}) },
-    { cliApiKey: input.cliApiKey, resolveMachine: id => new ExecutionMachineService(this.options.store).resolve(id), packageLoader: input.packageLoader });
+    { cliApiKey: input.cliApiKey, resolveMachine: id => new ExecutionMachineService(this.options.store).resolve(id), packageLoader: input.packageLoader, allowUnscopedHistorical: true, withoutModel });
     if (record.execution_contract_digest !== executionContractDigest(preflight)) throw new Error('构建、验证方案或执行机器已改变；请使用新配置创建任务，原会话的实验口径保持固定。模型与凭据可以更新后继续。');
+    if (record.source_scope_authorization?.kind === 'CONTINUATION') preflight.request = { ...preflight.request, candidate_scope: record.source_scope_authorization.candidate_scope };
     if (record.baseline_commit) preflight.source = { branch: record.source_branch ?? 'detached', commit: record.baseline_commit };
     return preflight;
   }
@@ -883,7 +1048,7 @@ export class OptimizationWorkflowService {
     if (!record) return { ok: false, status: 'NOT_FOUND', message: `workflow '${workflowId}' not found` };
     if (['DELIVERABLE', 'FAILED', 'CANCELLED', 'PERFORMANCE_THRESHOLD_NOT_MET', 'CANDIDATE_READY', 'NO_CANDIDATE'].includes(record.status)) return { ok: true, status: record.status, message: 'workflow already terminal' };
     const controller = this.controllers.get(workflowId);
-    if (!controller) return { ok: false, status: record.status, message: 'workflow is not active in this backend process' };
+    if (!controller) return { ok: false, status: record.status, message: '当前后台未接管此任务，未提交取消请求；请先核对原任务和 Runner 状态。' };
     controller.abort('cancelled by user');
     // A request is not a confirmed process fact. executePublic records the
     // terminal workflow/task state only after the selected backend responds.
@@ -904,6 +1069,7 @@ export class OptimizationWorkflowService {
 
 function executionContractDigest(preflight: ReturnType<typeof loadPublicOptimizationPreflight>): string {
   return createHash('sha256').update(JSON.stringify({ function_name: preflight.request.function_name,
+    ...(preflight.request.candidate_scope ? { candidate_scope: preflight.request.candidate_scope } : {}),
     build: preflight.config.config.build, testpack: preflight.testpack.rawSha256,
     machine: preflight.executionMachine?.machine_id ?? null,
     runner: preflight.runner.mode === 'rpc' ? preflight.runner.endpoint : 'legacy',

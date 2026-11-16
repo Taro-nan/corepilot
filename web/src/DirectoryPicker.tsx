@@ -111,7 +111,7 @@ export function DirectoryPicker({ initial, projects, selected, close }: {
   }
 
   return <dialog ref={dialog} className="directory-picker" aria-labelledby={titleId} onCancel={event => { event.preventDefault(); close(); }} onKeyDown={keyboard}>
-    <header className="picker-heading"><div className="picker-heading-icon"><Icon name="folder" size={23} /></div><div><h2 id={titleId}>选择源码文件夹</h2><p>从 CorePilot 服务器选择项目目录</p></div><button type="button" className="icon-btn" aria-label="关闭文件夹选择器" onClick={close}><Icon name="close" size={19} /></button></header>
+    <header className="picker-heading"><div className="picker-heading-icon"><Icon name="folder" size={23} /></div><div><h2 id={titleId}>选择源码文件夹</h2><p>从 phyopt 服务器选择项目目录</p></div><button type="button" className="icon-btn" aria-label="关闭文件夹选择器" onClick={close}><Icon name="close" size={19} /></button></header>
     <div className="picker-toolbar">
       <div className="picker-navigation"><button type="button" className="icon-btn" aria-label="后退" title="后退 · Alt + ←" disabled={history.index <= 0 || busy} onClick={() => navigateHistory(-1)}><Icon name="back" size={18} /></button><button type="button" className="icon-btn" aria-label="前进" title="前进 · Alt + →" disabled={history.index >= history.paths.length - 1 || busy} onClick={() => navigateHistory(1)}><Icon name="arrow" size={18} /></button><button type="button" className="icon-btn" aria-label="上一级" title="上一级 · Alt + ↑" disabled={!listing || listing.path === listing.parent || busy} onClick={() => listing && void browse(listing.parent)}><Icon name="up" size={18} /></button></div>
       <div className={`picker-address ${editingAddress ? 'editing' : ''}`}>

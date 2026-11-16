@@ -4,6 +4,25 @@ import type { OptimizationSessionBudget, OptimizationSessionSummary } from './op
 import type { WorkflowDeliveryOperation } from './delivery.js';
 import type { WorkflowEvidenceSnapshot } from './optimization-approval.js';
 import type { OptimizationVerificationMode } from './public-workflow.js';
+import type { OptimizationTaskStatus } from './optimization-domain.js';
+import type { CandidateSourceScope } from './library-package.js';
+
+export interface SourceScopeAuthorization {
+  kind: 'AT_CREATION' | 'CONTINUATION';
+  candidate_scope: CandidateSourceScope;
+  authorized_at: string;
+  /** The continuation permission does not apply retroactively to this candidate. */
+  previous_candidate_id?: string | null;
+}
+
+/** One durable creation attempt; retry or independent revalidation has a new ID. */
+export interface WorkflowExperimentIntent {
+  schema_version: 1;
+  experiment_id: string;
+  candidate_id: string;
+  type: 'FORMAL_EVALUATION' | 'REVALIDATION';
+  round: number;
+}
 
 /** public optimize 工作流的持久化状态；不包含旧候选补丁或授权对象。 */
 export type OptimizationWorkflowStatus =
@@ -33,6 +52,8 @@ export interface OptimizationWorkflowProgress {
 export interface OptimizationWorkflowRecord {
   /** Missing on historical workflows means verified. */
   verification_mode?: OptimizationVerificationMode;
+  /** Missing on a non-Package task denotes a legacy task without recorded permission. */
+  source_scope_authorization?: SourceScopeAuthorization;
   review_evidence?: WorkflowEvidenceSnapshot;
   review_evidence_history?: WorkflowEvidenceSnapshot[];
   /** Persisted before Git changes; absent for historical deliveries. */
@@ -41,7 +62,7 @@ export interface OptimizationWorkflowRecord {
   delivery_history?: WorkflowDeliveryOperation[];
   reproduction?: { experiment_id: string; status: 'PREPARING' | 'RUNNING' | 'SUCCEEDED' | 'FAILED' | 'INCONCLUSIVE' | 'UNKNOWN' | 'CANCELLED';
     phase: string; created_at: string; updated_at: string; error: string | null; source_commit: string; evaluator_digest: string;
-    original_experiment_id: string; remote_root: string; machine_identity: string; passed?: boolean };
+    original_experiment_id: string; remote_root: string; machine_identity: string; passed?: boolean; cancel_requested?: boolean };
   delivery?: { commit: string; tree: string; candidate_id: string | null; approved_at: string; commit_message: string; approval_id?: string; evidence_id?: string };
   agent_session?: OptimizationSessionSummary;
   session_budget?: OptimizationSessionBudget;
@@ -51,12 +72,16 @@ export interface OptimizationWorkflowRecord {
   workflow_id: string;
   request_id?: string;
   request_digest?: string;
+  /** Digest of the submitted intent before resolving mutable project defaults. */
+  request_input_digest?: string;
   /** Compatibility links to the append-oriented domain records. */
   optimization_task_id?: string;
   candidate_id?: string;
   hypothesis_id?: string;
   experiment_id?: string;
   revalidation_experiment_id?: string;
+  /** The latest creation identity, atomically linked to its Experiment. */
+  experiment_creation_intent?: WorkflowExperimentIntent;
   status: OptimizationWorkflowStatus;
   function_name: string;
   entry_file: string | null;
@@ -91,6 +116,22 @@ export interface OptimizationWorkflowRecord {
   stop_reason?: string;
   created_at: string;
   updated_at: string;
+}
+
+/** A worker outcome does not include the separate human-delivery state. */
+export type WorkflowExecutionOutcome = Exclude<OptimizationWorkflowStatus, 'CREATED' | 'GENERATING' | 'DELIVERABLE'>;
+export type WorkflowExecutionOutcomePatch = { status: WorkflowExecutionOutcome } & Partial<Pick<OptimizationWorkflowRecord,
+  'error' | 'stop_reason' | 'progress' | 'workspace_editing' | 'workspace_validation' | 'baseline_commit' |
+  'candidate_commit' | 'candidate_tree' | 'candidate_files' | 'source_archive_sha256' | 'validation_result' |
+  'performance_result' | 'revalidation_result' | 'development_findings' | 'development_gate'>>;
+
+export function taskStatusForExecutionOutcome(status: WorkflowExecutionOutcome): OptimizationTaskStatus {
+  switch (status) {
+    case 'NO_CANDIDATE': case 'PERFORMANCE_THRESHOLD_NOT_MET': return 'COMPLETED';
+    case 'BUDGET_EXHAUSTED': case 'INTERRUPTED': case 'VALIDATION_BLOCKED': case 'WAITING_APPROVAL':
+    case 'CANDIDATE_READY': case 'FAILED': case 'CANCELLED': return status;
+    default: throw new Error('unsupported workflow execution outcome');
+  }
 }
 
 /** UI eligibility; the service additionally requires a confirmed remote terminal state. */

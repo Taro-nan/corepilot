@@ -1,12 +1,15 @@
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { ApiClient } from './api-client.js';
+import { ApiClientError, type ApiClient } from './api-client.js';
 import type { OptimizationWorkflowRecord } from '../contracts/workflow.js';
 import { writeOptimizationReport } from '../report/write-report.js';
+import { writeNewPrivateFile } from '../workspace/private-output.js';
+import { verifyExperimentReviewBytes } from '../application/experiment-review-verification.js';
 
-export const WORKFLOW_USAGE = 'workflow list | workflow status|watch|report|evidence|human-approve|deliver|reproduce|events|resume|retry-validation|message|cancel|delivery-check|delivery-resume|delivery-withdraw|delivery-cleanup <workflow-id> [--json]';
+export const WORKFLOW_USAGE = 'workflow list | workflow status|watch|report|experiment-review|evidence|human-approve|deliver|reproduce|events|resume|retry-validation|message|cancel|delivery-check|delivery-resume|delivery-withdraw|delivery-cleanup <workflow-id> [--json]；历史未授权任务首次继续编辑：workflow resume <id> --allow <文件或目录/> [--exclude <路径>]';
 export function isWorkflowFinished(record: OptimizationWorkflowRecord): boolean {
   return ['CANDIDATE_READY', 'WAITING_APPROVAL', 'PERFORMANCE_THRESHOLD_NOT_MET', 'NO_CANDIDATE', 'BUDGET_EXHAUSTED', 'INTERRUPTED', 'VALIDATION_BLOCKED', 'DELIVERABLE', 'FAILED', 'CANCELLED'].includes(record.status);
 }
@@ -20,6 +23,7 @@ export function workflowStatusText(w: OptimizationWorkflowRecord): string {
     ...(w.error ? [`错误：${w.error}`] : []),
     ...(w.stop_reason ? [`结束原因：${w.stop_reason}`] : []),
     ...(w.agent_session ? [`会话：${w.agent_session.turns} 次模型轮次 · ${w.agent_session.tool_calls} 次工具调用 · ${w.agent_session.compactions} 次上下文整理`] : []),
+    ...(w.verification_mode === 'source_only' && !w.source_scope_authorization ? [`历史任务未记录源码授权；继续时请指定 --allow <文件或目录/>。`] : []),
     ...(['BUDGET_EXHAUSTED', 'INTERRUPTED'].includes(w.status) ? [`继续：corepilot workflow resume ${w.workflow_id}`] : []),
     ...(w.status === 'VALIDATION_BLOCKED' ? [`验证受阻，候选已保留。修复环境后重试：corepilot workflow retry-validation ${w.workflow_id}`] : []),
     ...(w.status === 'CANDIDATE_READY' ? ['代码候选已生成；正确性未验证，性能未测量。请创建独立测试任务验证此候选。'] : []),
@@ -42,9 +46,11 @@ export async function executeWorkflowCommand(api: ApiClient, args: string[], opt
 } = {}): Promise<WorkflowCommandResult> {
   const parsed = parseArgs({ args, allowPositionals: true, strict: true, options: {
     json: { type: 'boolean' }, limit: { type: 'string' }, output: { type: 'string' },
+    experiment: { type: 'string' },
     interval: { type: 'string' }, timeout: { type: 'string' },
     'commit-message': { type: 'string' }, 'expected-baseline-commit': { type: 'string' },
     message: { type: 'string' }, 'budget-minutes': { type: 'string' }, 'max-candidates': { type: 'string' }, after: { type: 'string' },
+    allow: { type: 'string', multiple: true }, exclude: { type: 'string', multiple: true },
     plan: { type: 'boolean' }, cancel: { type: 'boolean' }, 'confirm-stopped': { type: 'boolean' }, 'operation-id': { type: 'string' },
     prepare: { type: 'boolean' }, reviewer: { type: 'string' }, 'authorization-reference': { type: 'string' }, 'evidence-digest': { type: 'string' },
   } });
@@ -52,11 +58,11 @@ export async function executeWorkflowCommand(api: ApiClient, args: string[], opt
   const value = parsed.values;
   const allowed: Record<string, string[]> = {
     list: ['json', 'limit'], status: ['json'], watch: ['json', 'interval', 'timeout', 'output'],
-    report: ['json', 'output'], evidence: ['json', 'prepare', 'output'], 'human-approve': ['json', 'reviewer', 'authorization-reference', 'evidence-digest'],
+    report: ['json', 'output'], 'experiment-review': ['json', 'output', 'experiment'], evidence: ['json', 'prepare', 'output'], 'human-approve': ['json', 'reviewer', 'authorization-reference', 'evidence-digest'],
     cancel: ['json'], 'retry-validation': ['json'], approve: ['json', 'commit-message', 'expected-baseline-commit'], deliver: ['json', 'commit-message', 'expected-baseline-commit'],
     reproduce: ['json', 'plan', 'cancel'],
     'delivery-check': ['json'], 'delivery-resume': ['json', 'confirm-stopped'], 'delivery-withdraw': ['json', 'confirm-stopped', 'operation-id'], 'delivery-cleanup': ['json'],
-    resume: ['json', 'message', 'budget-minutes', 'max-candidates'], message: ['json', 'message'], events: ['json', 'after', 'limit'],
+    resume: ['json', 'message', 'budget-minutes', 'max-candidates', 'allow', 'exclude'], message: ['json', 'message'], events: ['json', 'after', 'limit'],
   };
   if (!action || !allowed[action] || extra.length || (action === 'list' ? !!id : !id)) throw new Error(WORKFLOW_USAGE);
   for (const name of Object.keys(value)) if (!allowed[action].includes(name)) throw new Error(`${action} does not support --${name}`);
@@ -75,6 +81,16 @@ export async function executeWorkflowCommand(api: ApiClient, args: string[], opt
       return result({ files, report: response.report }, `已导出优化测试报告：\n${files.markdown}\n${files.json}`);
     }
     return result(response.report, response.markdown);
+  }
+  if (action === 'experiment-review') {
+    if (!value.experiment?.trim() || !value.output?.trim()) throw new Error('experiment-review 需要 --experiment <实验 ID> 和 --output <新文件>。');
+    const { review } = await api.getExperimentReview(id, value.experiment);
+    const bytes = Buffer.from(`${JSON.stringify(review, null, 2)}\n`, 'utf8');
+    try { verifyExperimentReviewBytes(bytes); }
+    catch { throw new Error('服务端返回的单实验数值包包含不支持或无效的内容；未生成文件，请核对服务版本和原记录。'); }
+    writeNewPrivateFile(value.output, bytes);
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    return result({ sha256, review: 'REVIEW_REQUIRED' }, `已生成待人工审阅的单实验数值包，SHA-256：${sha256}\n数值仍可能敏感；不证明来源、测试有效性、批准或交付。`);
   }
   if (action === 'evidence') {
     if (value.prepare && value.output) throw new Error('先准备证据，再使用 --output 下载已准备的证据。');
@@ -140,7 +156,8 @@ export async function executeWorkflowCommand(api: ApiClient, args: string[], opt
       if (!Number.isInteger(count) || count < 1 || count > 1000) throw new Error('--max-candidates must be from 1 to 1000');
       budget.max_candidates = count;
     }
-    const data = await api.resumeOptimizationWorkflow(id, { ...(value.message ? { message: value.message } : {}), ...(Object.keys(budget).length ? { budget } : {}) });
+    const data = await api.resumeOptimizationWorkflow(id, { ...(value.message ? { message: value.message } : {}), ...(Object.keys(budget).length ? { budget } : {}),
+      ...(value.allow || value.exclude ? { candidate_scope: { include: value.allow ?? [], exclude: value.exclude ?? [] } } : {}) });
     return result(data, `已继续原优化会话：${id}。使用 workflow watch 查看进展。`);
   }
   if (action === 'approve' || action === 'deliver') {
@@ -167,10 +184,33 @@ export async function executeWorkflowCommand(api: ApiClient, args: string[], opt
   const timeout = seconds(value.timeout, 0, 0) * 1000;
   const started = Date.now();
   let previous = '';
+  const observe = async <T>(operation: () => Promise<T>): Promise<{ state: 'read'; value: T } | { state: 'unavailable' } | { state: 'stopped' }> => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (options.signal?.aborted) return { state: 'stopped' };
+      if (attempt && timeout > 0 && Date.now() - started >= timeout) return { state: 'unavailable' };
+      try {
+        const observed = await operation();
+        if (attempt) options.print?.(value.json ? JSON.stringify({ event: 'connection_restored', workflow_id: id }) : '连接已恢复，继续读取原任务。');
+        return { state: 'read', value: observed };
+      } catch (error) {
+        if (options.signal?.aborted) return { state: 'stopped' };
+        if (!(error instanceof ApiClientError) || error.code !== 'CONNECTION_FAILED' || error.status !== null) throw error;
+        if (attempt === 2 || timeout > 0 && Date.now() - started >= timeout) return { state: 'unavailable' };
+        options.print?.(value.json ? JSON.stringify({ event: 'connection_interrupted', workflow_id: id, retry: attempt + 1 })
+          : '连接暂时中断，正在按原任务 ID 重新读取；当前状态尚未确认。');
+        const pause = timeout > 0 ? Math.min(interval, Math.max(0, timeout - (Date.now() - started))) : interval;
+        try { await delay(pause, undefined, { signal: options.signal }); }
+        catch (waitError) { if (options.signal?.aborted) return { state: 'stopped' }; throw waitError; }
+      }
+    }
+    return { state: 'unavailable' };
+  };
   while (!options.signal?.aborted) {
-    let w: OptimizationWorkflowRecord;
-    try { w = await read(); }
-    catch (error) { if (options.signal?.aborted) break; throw error; }
+    const observed = await observe(read);
+    if (observed.state === 'stopped') break;
+    if (observed.state === 'unavailable') return result({ workflow_id: id, watching: false, observation: 'UNKNOWN' },
+      `无法连接并读取原任务 ${id}；当前状态未知。请检查控制端连接后重新使用 workflow watch，不会重复启动任务。`, false);
+    const w = observed.value;
     const fingerprint = JSON.stringify([w.status, w.progress, w.error]);
     if (fingerprint !== previous) {
       options.print?.(value.json ? JSON.stringify({ workflow: w }) : workflowStatusText(w));
@@ -178,7 +218,11 @@ export async function executeWorkflowCommand(api: ApiClient, args: string[], opt
     }
     if (detached(w)) return result({ workflow: w, execution_attached: false }, w.agent_session ? `原会话已保留。使用 corepilot workflow resume ${id} 继续。` : detachedMessage, false);
     if (isWorkflowFinished(w)) {
-      const response = await api.getOptimizationReport(id);
+      const report = await observe(() => api.getOptimizationReport(id));
+      if (report.state === 'stopped') break;
+      if (report.state === 'unavailable') return result({ workflow: w, watching: false, observation: 'REPORT_UNAVAILABLE' },
+        `无法连接并读取原任务 ${id} 的报告；上次查询到的任务状态已保留。请检查连接后使用 workflow report 重试。`, false);
+      const response = report.value;
       const root = value.output ?? path.join(options.reportRoot ?? path.resolve('.corepilot', 'reports'), id.replace(/^workflow:/, '').replace(/[^a-zA-Z0-9._-]/g, '_'));
       const files = await writeOptimizationReport(root, response);
       return result({ workflow: w, files }, `观察结束：${w.status}\n报告：${files.markdown}\n原始记录：${files.json}\n${w.status === 'WAITING_APPROVAL' ? '测试已完成，等待人工审阅；报告生成不会自动批准或合并源码。' : w.status === 'VALIDATION_BLOCKED' ? `验证受阻。修复环境后使用 corepilot workflow retry-validation ${id} 重新验证当前候选。` : ['BUDGET_EXHAUSTED', 'INTERRUPTED'].includes(w.status) ? `现场已保留。使用 corepilot workflow resume ${id} 继续。` : '报告保留已完成和失败的实验事实。'}`, !['FAILED', 'CANCELLED', 'PERFORMANCE_THRESHOLD_NOT_MET', 'BUDGET_EXHAUSTED', 'INTERRUPTED', 'VALIDATION_BLOCKED'].includes(w.status));

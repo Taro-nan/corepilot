@@ -12,6 +12,12 @@
 
 已保存测试草稿、试跑结果与方案资格是不同状态。AI 起草的代码仍须审阅和验证；检查通过只说明当前检查项满足条件，不代表正式实验已执行、正确性已通过或性能已提升。`#/validation` 与 `#/settings/validation` 旧链接继续可用于查看原有配置。
 
+仅源码任务和未绑定 Package 的自动验证任务，都须明确选择允许 Agent 修改的仓库相对文件或目录；预检和创建使用同一范围。绑定 Package 的自动验证任务沿用包内固定范围，不接受请求覆盖。目录授权包括目录内的测试、参考实现及构建脚本，务必审阅并排除不应修改的路径。该范围表达用户授权，不能证明 oracle 独立，也不提供进程隔离；仓库内评价资产及同账户构建命令仍需独立审查和隔离。
+
+没有记录范围的历史任务可继续查看原候选与证据。继续由 Agent 编辑前须追加授权，系统检查现有工作区相对原基线的全部改动；原任务验证身份与旧证据不回写。对已冻结候选执行 `workflow retry-validation` 不需要追加源码授权，也不调用模型或要求模型凭据。若原正式实验或复验状态尚未确认，可在页面点击「核对原实验」，或不带 `--allow` 执行 `workflow resume`；系统只恢复与原检查点关联的作业，不调用 Agent 或要求模型凭据。检查点缺失或无法证明关联时保留现场并提示人工核对。
+
+旧开发调查的 `development-job` 独立保存在 Agent 会话，不一定进入正式实验列表，且旧记录未固定 Runner 数据库身份；当前无授权的只核对入口尚不能自动定位或安全对账这类作业。应保留原会话与作业 ID，让维护者核对原 Runner；不要将未确认终态当成失败并重新启动。未来接入固定身份后仍需独立验证。
+
 任务准备默认列出当前项目自建或已绑定、且目标函数匹配的方案。首次绑定外部目录中的其他方案时，可在「选择已有库接入方案」中进入完整目录，核对目标并保存，再返回任务；目前系统不会记录所有曾经绑定过的外部方案。测试条件和代码的未保存修改在当前网页会话内保留；刷新或关闭前浏览器会提示，尚未应用的 JSON、参数名和线程数需先应用才能保存或试跑。
 
 ## 生命周期与执行者
@@ -21,6 +27,10 @@
 开发调查与正式实验复用试跑的 CMake 构建隔离规则：相对构建目录指向本次执行的新目录，声明的产物路径随之映射；原编译选项、目标与并行数保持不变。开发测试代码使用已保存的测试资产、种子、单样本调用次数和计时口径。
 
 Agent 可在同一轮中完成删除、重建、重命名和多文件修改，全部完成后通过 `submit_candidate` 提交候选。单次写文件或删除文件不会结束编辑。候选构建失败会携带 Runner 实验 ID、命令记录与错误输出反馈给下一轮修复；它不作为性能退化统计。`revert_file` 从本任务固定的源码基线恢复文件，支持修复已删除文件的失败候选。基础设施、状态未知和取消不被改称为候选性能失败；修复轮次用尽后保留最后的具体失败。
+
+自动验证的优化任务向 Agent 提供 `inspect_candidate_history`：修改完成后可比较当前工作树的临时 Git tree 与**本任务中已关联假设的候选**，返回匹配候选和其最近实验的身份、执行状态及已记录评价。它不覆盖其他任务或未关联假设的旧候选；无匹配不代表从未尝试。模型需实际调用该工具才能收到结果，当前并不强制调用。无法读取历史、历史源码身份不完整、索引被锁、索引变化或编辑 HEAD 与保存的工作区不一致时返回 `UNKNOWN`，不当作新方案。相同 tree 也不证明 commit、构建二进制、评价器、机器或资源一致；结果只供调查，系统不复用旧实验，也不阻止再次测试或独立复验。
+
+检查复制当前 Git 索引到临时目录，按候选 checkpoint 的规则暂存跟踪变更与非构建产物的未跟踪文件，生成 Git tree；它不主动修改原索引、HEAD 或源码，也不创建 Candidate，但会在仓库对象库写入未被引用的 blob/tree。与实际 checkpoint 一样，Git 暂存可能执行仓库配置的 clean filter；该能力不是沙箱，filter 自身的副作用不受本工具隔离。源码、索引或 filter 输出随后变化时，预览不能保证等于最终冻结的 tree。
 
 ```mermaid
 flowchart TD
@@ -62,7 +72,7 @@ flowchart TD
 默认每次探索为 60 分钟、最多评估 8 个候选；可通过创建任务页面的「探索预算」或 CLI `--budget-minutes`、`--max-candidates` 调整。达到预算时为 `BUDGET_EXHAUSTED`，Control 中断时为 `INTERRUPTED`，两者均保留现场。时间预算在新模型请求和工具执行边界检查，正在进行的有超时约束的测试会先结束。关闭浏览器或停止 `watch` 不取消任务。
 
 ```text
-corepilot optimize --project <project-id> --performance --budget-minutes 60 --max-candidates 8
+corepilot optimize --project <project-id> --performance --allow src/kernel.c --budget-minutes 60 --max-candidates 8
 corepilot workflow events <workflow-id> --json
 corepilot workflow message <workflow-id> --message "先检查大尺寸负载的缓存行为"
 corepilot workflow resume <workflow-id> --budget-minutes 30 --max-candidates 4
@@ -91,12 +101,12 @@ corepilot package list
 corepilot package inspect ippi-ft 0.1.0
 corepilot package init /path/to/new-library --target public_symbol
 corepilot package init /path/to/new-library --target public_symbol --config corepilot.yaml
-corepilot optimize --config corepilot.yaml --function public_symbol --file src/entry.c --performance
+corepilot optimize --config corepilot.yaml --function public_symbol --file src/entry.c --allow src/kernel.c --performance
 corepilot workflow status <workflow-id>
 corepilot workflow cancel <workflow-id>
 ```
 
-路径、symbol 和 Workflow ID 必须使用实际值。Package 配置见 [Library Package](library-packages.md)；`--file` 只是优先读取入口，不能扩大 Package/Hypothesis writable scope。正式 Package preflight 要求 RPC，按 evaluator owner/id/version/digest 核验 Qualified bundle。模型、Runner endpoint/token 和机器路径由运行配置绑定，不放入 Package。
+路径、symbol 和 Workflow ID 必须使用实际值。上述 `--allow` 示例适用于未绑定 Package 的任务；使用 Package 时省略它。Package 配置见 [Library Package](library-packages.md)；`--file` 只是优先读取入口，不能扩大用户或 Package 授权的范围。正式 Package preflight 要求 RPC，按 evaluator owner/id/version/digest 核验 Qualified bundle。模型、Runner endpoint/token 和机器路径由运行配置绑定，不放入 Package。
 
 `corepilot package init` 的全部选项以 [CLI 实现](../../src/cli.ts)为准：`--id`、`--version`、`--target`、`--config`、`--api-key`、`--output-root`。不应从概念阶段推导出 `package qualify`、`evaluator qualify`、`evidence freeze`、`workflow export` 等命令。
 
@@ -142,7 +152,7 @@ CLI 可用 `corepilot workflow delivery-check <workflow-id>` 核对，`corepilot
 
 ## 统计口径
 
-未声明 `statistics` 的历史 gate v2 使用 median ratio 和 workload weight 计算 weighted geomean。有 `ci_lower` 时使用它；没有时以 speedup ratio 替代，`overall_ci_lower` 也不是总体统计量的真实区间。显式启用统计的新方案使用 gate v3 `paired-block-bootstrap-v1`，从配对分块样本计算总体和逐负载区间；证据不足保存候选并停止验证。方法、A/A 校准和复现入口见[性能可信度与复现](performance-assurance.md)。
+未声明 `statistics` 的历史 gate v2 使用 median ratio 和 workload weight 计算 weighted geomean。有 `ci_lower` 时使用它；没有时以 speedup ratio 替代，`overall_ci_lower` 也不是总体统计量的真实区间。历史统计方案使用 gate v3 `paired-block-bootstrap-v1`；新方案默认 gate v4 `paired-block-bootstrap-v2`，两者均从配对分块样本计算总体和逐负载区间，按各自版本判定；证据不足保存候选并停止验证。方法、A/A 校准和复现入口见[性能可信度与复现](performance-assurance.md)。
 
 C002 两次记录的 Acceptance PASS 和 raw measurements 原样保留，但 `confidence_level = 0.95` 只是配置，不能作为已经证明 95% CI 的结论。该限制应随案例、结果表和 Evidence 引用一起解释，不修改既有 policy 或结果。
 

@@ -13,6 +13,7 @@ import { RUNNER_PROTOCOL_VERSION } from '../src/contracts/runner-rpc.js';
 import type { ExperimentExecutionPlan } from '../src/contracts/runner-rpc.js';
 import type { ValidationAssetDraft } from '../src/contracts/validation-assets.js';
 import { isolateCmakeBuildCommand, isolatedCmakeArtifact, commandBuild } from '../src/config/build-command.js';
+import { fixtureRunnerStoreId, guardFixtureRunnerRequest } from './guarded-runner-fixture.js';
 
 test('CMake build isolation preserves flags, quoting, subdirectory source roots and separate build trees', () => {
   const command = '# build fixture\ncmake -S. -B"build output" -G "Unix Makefiles" \\\n  \'-DCMAKE_CXX_FLAGS=-O2 -DNAME=cmake -B keep\' && cmake --build "build output" --target kernel -j8\ncmake --install "build output"';
@@ -45,9 +46,10 @@ test('trial returns its ID before staging finishes, recovers via API and freezes
   const isolatedCommand = 'cmake -S "$COREPILOT_SOURCE_ROOT" -B "$COREPILOT_BUILD_ROOT" -DCMAKE_BUILD_TYPE=Release\ncmake --build "$COREPILOT_BUILD_ROOT" -j2';
   const digest = createHash('sha256').update(bytes).digest('hex');
   const runner = http.createServer((req, res) => {
+    if (!guardFixtureRunnerRequest(req, res)) return;
     res.setHeader('content-type', 'application/json');
     if (req.url === '/health') res.end(JSON.stringify({ runner_id: 'trial-fixture', protocol_version: RUNNER_PROTOCOL_VERSION,
-      status: 'READY', resource_enforcement: 'REQUIRED', capabilities: { controlled_validation: 1, source_archive_upload: 1 } }));
+      store_instance_id: fixtureRunnerStoreId, status: 'READY', resource_enforcement: 'REQUIRED', capabilities: { controlled_validation: 1, source_archive_upload: 1, store_identity_guard: 1, artifact_path_check: 1 } }));
     else if (req.url === '/machine') res.end(JSON.stringify({ hostname: 'fixture', architecture: 'aarch64', cpu_count: 2,
       machine_identity_sha256: 'a'.repeat(64) }));
     else if (req.url?.startsWith('/source-archives?') && req.method === 'PUT') {
@@ -112,11 +114,13 @@ test('trial returns its ID before staging finishes, recovers via API and freezes
     assert.equal((await trials.status(project, start.trial_id)).status.status, 'SUCCEEDED');
     assert.equal(trials.list(project)[0].trial_id, start.trial_id);
     const saved = trials.list(project)[0];
+    assert.equal(saved.runner_store_instance_id, fixtureRunnerStoreId);
     assert.match(saved.remote_workspace!.run_root, /projects\/Trial-.*\/branches\/main-.*\/runs\/.*-baseline-/);
     assert.equal(saved.build_definition!.args.at(-1), isolatedCommand);
     assert.equal(saved.requested_build_definition!.args.at(-1), rawCommand);
     assert.equal(saved.build!.environment.COREPILOT_BUILD_ROOT, saved.remote_workspace!.build_root);
     assert.ok(submittedPlan);
+    assert.equal((submittedPlan as ExperimentExecutionPlan).experiment.declared_context.runner_store_instance_id, fixtureRunnerStoreId);
     assert.equal((submittedPlan as ExperimentExecutionPlan).steps[0].command.args.at(-1), isolatedCommand);
     assert.equal((submittedPlan as ExperimentExecutionPlan).build_directory, saved.remote_workspace!.build_root);
     const after = await api.projectAction(project.project_id, contextUrl) as typeof before;
@@ -157,11 +161,13 @@ for (const matrix of [false, true]) test(`comparison pins ${matrix ? 'matrix' : 
   let submitted: ExperimentExecutionPlan | null = null;
   let runnerStatus = 'RUNNING';
   let completedMeasurements = 1;
+  let extremeMeasurements = false;
   const bytes = Buffer.from('frozen comparison bytes');
   const digest = createHash('sha256').update(bytes).digest('hex');
   const runner = http.createServer((req, res) => {
+    if (!guardFixtureRunnerRequest(req, res)) return;
     res.setHeader('content-type', 'application/json');
-    if (req.url === '/health') res.end(JSON.stringify({ runner_id: 'comparison-fixture', protocol_version: RUNNER_PROTOCOL_VERSION, status: 'READY', resource_enforcement: 'REQUIRED', capabilities: { controlled_validation: 1, source_archive_upload: 1, resource_matrix: 1 } }));
+    if (req.url === '/health') res.end(JSON.stringify({ runner_id: 'comparison-fixture', protocol_version: RUNNER_PROTOCOL_VERSION, store_instance_id: fixtureRunnerStoreId, status: 'READY', resource_enforcement: 'REQUIRED', capabilities: { controlled_validation: 1, source_archive_upload: 1, resource_matrix: 1, store_identity_guard: 1, artifact_path_check: 1 } }));
     else if (req.url === '/machine') res.end(JSON.stringify({ hostname: 'fixture', architecture: 'aarch64', cpu_count: 4, machine_identity_sha256: 'a'.repeat(64), cpu_topology: { online_cpus: '0-3', node_cpu_lists: { node0: '0-3' } } }));
     else if (req.url?.startsWith('/source-archives?') && req.method === 'PUT') {
       const chunks: Buffer[] = []; req.on('data', chunk => chunks.push(chunk));
@@ -174,11 +180,11 @@ for (const matrix of [false, true]) test(`comparison pins ${matrix ? 'matrix' : 
     } else if (req.url?.endsWith('/commands')) res.end(JSON.stringify({ command_executions: [] }));
     else if (req.url?.endsWith('/measurements')) {
       const contexts = submitted!.steps.map(item => item.formal_context).filter(item => item && item.phase !== 'PERFORMANCE_WARMUP');
-      res.end(JSON.stringify({ measurements: contexts.slice(0, completedMeasurements).map(item => ({ kind: item!.phase === 'CORRECTNESS_CASE' ? 'CORRECTNESS_CASE' : 'PERFORMANCE_SAMPLE',
+      res.end(JSON.stringify({ measurements: contexts.slice(0, completedMeasurements).map(item => ({ experiment_id: submitted!.experiment.experiment_id, kind: item!.phase === 'CORRECTNESS_CASE' ? 'CORRECTNESS_CASE' : 'PERFORMANCE_SAMPLE',
         role: item!.role, subject_id: item!.subject_id, sample_index: item!.iteration_index,
-        value: item!.phase === 'CORRECTNESS_CASE' ? 'PASS' : item!.role === 'BASELINE' ? 2 : 1,
+        value: item!.phase === 'CORRECTNESS_CASE' ? 'PASS' : extremeMeasurements ? 1e308 : item!.role === 'BASELINE' ? 2 : 1,
         unit: item!.phase === 'CORRECTNESS_CASE' ? null : 'seconds', validity: 'VALID' })) }));
-    } else res.end(JSON.stringify({ status: runnerStatus, current_step: runnerStatus === 'RUNNING' ? 'CORRECTNESS' : null, failure: null }));
+    } else res.end(JSON.stringify({ experiment_id: submitted?.experiment.experiment_id, status: runnerStatus, current_step: runnerStatus === 'RUNNING' ? 'CORRECTNESS' : null, failure: null }));
   });
   await new Promise<void>(resolve => runner.listen(0, '127.0.0.1', resolve));
   try {
@@ -193,7 +199,7 @@ for (const matrix of [false, true]) test(`comparison pins ${matrix ? 'matrix' : 
     f.projects.saveConfig(project.project_id, { ...f.projects.config(project.project_id), validation: { testpack: '',
       library_package: { package_id: packageId, package_version: version, target_id: targetId }, baseline_artifact: baseline } });
     const original = f.projects.validationAssets.get(project, packageId, version, targetId);
-    const saved = f.projects.validationAssets.save(project, packageId, version, targetId, { ...original, source: 'edited', expected_digest: original.evaluator_digest,
+    let saved = f.projects.validationAssets.save(project, packageId, version, targetId, { ...original, source: 'edited', expected_digest: original.evaluator_digest,
       candidate_artifact: 'build/lib/libfixture.so',
       test_plan: { ...original.test_plan, resources: { cpu_set: '0-1', numa_node: 0 }, seed: 42, inner_iterations: 17,
         sampling: { warmup_count: 1, sample_count: 2, order: 'alternating' },
@@ -209,6 +215,14 @@ for (const matrix of [false, true]) test(`comparison pins ${matrix ? 'matrix' : 
     }));
     (f.projects as unknown as { validationTrials: ValidationTrialService }).validationTrials = trials;
     const api = new ApiClient(f.url, { token: f.token });
+    if (!matrix) {
+      const balanced = f.projects.validationAssets.save(project, packageId, version, targetId, { ...saved, source: 'edited', expected_digest: saved.evaluator_digest,
+        test_plan: { ...saved.test_plan, sampling: { ...saved.test_plan.sampling, order: 'balanced-random-v1', order_seed: 73 } } });
+      await assert.rejects(trials.start(project, packageId, version, targetId, undefined, 'VALIDATION_DRAFT',
+        { mode: 'comparison', expected_digest: balanced.evaluator_digest }), /升级 Runner/);
+      assert.equal(submitted, null);
+      saved = f.projects.validationAssets.save(project, packageId, version, targetId, { ...saved, source: 'edited', expected_digest: balanced.evaluator_digest });
+    }
     await assert.rejects(trials.start(project, packageId, version, targetId, undefined, 'VALIDATION_DRAFT', { mode: 'comparison', expected_digest: '0'.repeat(64) }), /已变化/);
     const start = await trials.start(project, packageId, version, targetId, undefined, 'VALIDATION_DRAFT', { mode: 'comparison', expected_digest: saved.evaluator_digest });
     assert.equal(submitted, null);
@@ -262,6 +276,16 @@ for (const matrix of [false, true]) test(`comparison pins ${matrix ? 'matrix' : 
     if (matrix) assert.deepEqual(result.summary.comparisons.map(row => [row.profile_name, row.threads, row.cpu_set]), [['按线程分配', 1, '0'], ['按线程分配', 2, '0-1'], ['固定 CPU 池', 1, '2-3'], ['固定 CPU 池', 2, '2-3']]);
     assert.equal(result.summary.comparisons[0].speedup, 2);
     assert.deepEqual(result.summary.comparisons[0].baseline_samples, [2, 2]);
+    if (!matrix) {
+      extremeMeasurements = true;
+      const invalid = await api.projectAction(project.project_id, `validation-trials/${encodeURIComponent(start.trial_id)}`) as typeof result;
+      assert.equal(invalid.status.status, 'SUCCEEDED', 'the Runner completion remains a separate fact');
+      assert.equal(invalid.passed, false, 'a completed trial with non-representable arithmetic cannot qualify');
+      assert.ok(invalid.summary.issues.length);
+      assert.equal(invalid.summary.comparisons[0].speedup, null);
+      assert.deepEqual(invalid.summary.comparisons[0].baseline_samples, [1e308, 1e308]);
+      extremeMeasurements = false;
+    }
     const snapshot = await api.downloadProjectTests(project.project_id, `validation-trials/${encodeURIComponent(start.trial_id)}/download`);
     assert.ok(snapshot.length > 0);
     const files = await api.projectAction(project.project_id, `validation-trials/${encodeURIComponent(start.trial_id)}/files`) as { evaluator_digest: string; files: Array<{ path: string; content: string }> };
@@ -286,6 +310,7 @@ for (const matrix of [false, true]) test(`comparison pins ${matrix ? 'matrix' : 
       assert.equal(new Set(identities).size, 1, 'both roles load exactly the same built artifact');
       const calibrated = await trials.status(project, started.trial_id);
       assert.equal(calibrated.summary.calibration?.status, 'BIAS_DETECTED', 'role-biased fixture measurements must be detected');
+      assert.equal(calibrated.summary.calibration?.statistics.policy.method, 'paired-block-bootstrap-v2');
       assert.equal(calibrated.formal_evidence, false);
       assert.equal(f.projects.validationAssets.get(project, packageId, version, targetId).qualification, 'DRAFT');
     }

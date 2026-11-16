@@ -3,10 +3,13 @@ import os from 'node:os';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { parseOptimizeCliInput, OptimizeCliInputError } from './config/optimize-cli-input.js';
+import { parseOptimizeCliInput, renderOptimizeCliHelp, OptimizeCliInputError } from './config/optimize-cli-input.js';
 import { isBuildConfigured, loadOptimizationConfig, resolveOptimizationApiKey, resolveOptimizationProxy } from './config/optimization-config.js';
 import { SqliteTaskStore } from './storage/sqlite-task-store.js';
+import { ControlIdentityGuard } from './storage/control-identity.js';
 import { TaskHost } from './core/task-host.js';
+import { PrecisionLocalService } from './application/precision-local-service.js';
+import { PrecisionAgentService } from './application/precision-agent-service.js';
 import { OptimizationWorkflowService } from './workflow/optimization-workflow-service.js';
 import { createHttpServer } from './http/server.js';
 import { MockRemoteTransport, AsyncSshTransport } from './testpack/remote-transport.js';
@@ -28,9 +31,51 @@ import { checkOptimization } from './workflow/check-optimization.js';
 import { ProjectService } from './application/project-service.js';
 import { TestingService } from './application/testing-service.js';
 import { executeTestingCommand } from './client/testing-commands.js';
+import { verifyFrozenEvidenceArchive } from './workspace/frozen-evidence.js';
+import { recalculateFrozenEvidenceArchive } from './application/evidence-statistics-recalculation.js';
+import { exportReviewSamples, verifyReviewSamples } from './application/evidence-review-samples.js';
+import { verifyExperimentReview } from './application/experiment-review-verification.js';
 
 function fail(message: string): number { console.error(`corepilot: ${message}`); return 1; }
 function serverUrl(): string { return process.env.COREPILOT_SERVER_URL ?? 'http://127.0.0.1:4317'; }
+
+function evidenceCommand(args: string[]): number {
+  try {
+    const parsed = parseArgs({ args, allowPositionals: true, strict: true,
+      options: { sha256: { type: 'string' }, output: { type: 'string' }, json: { type: 'boolean' }, 'recalculate-performance': { type: 'boolean' } } });
+    const [action, filename] = parsed.positionals;
+    if (parsed.positionals.length !== 2 || !filename || !parsed.values.sha256 ||
+        (action !== 'verify' && action !== 'export-review' && action !== 'verify-review' && action !== 'verify-experiment-review') ||
+        (action === 'export-review' ? !parsed.values.output : !!parsed.values.output) ||
+        (action !== 'verify' && parsed.values['recalculate-performance'])) {
+      throw new Error('用法：corepilot evidence verify|export-review|verify-review|verify-experiment-review <文件> --sha256 <可信 SHA-256>；export-review 还需 --output <新文件>');
+    }
+    if (action === 'verify-experiment-review') {
+      const result = verifyExperimentReview(filename, parsed.values.sha256);
+      console.log(JSON.stringify({ ok: true, ...result }, null, 2));
+      return 0;
+    }
+    if (action === 'export-review' || action === 'verify-review') {
+      const result = action === 'export-review'
+        ? exportReviewSamples(filename, parsed.values.sha256, parsed.values.output!) : verifyReviewSamples(filename, parsed.values.sha256);
+      console.log(JSON.stringify({ ok: true, ...result }, null, 2));
+      return 0;
+    }
+    const recalculation = parsed.values['recalculate-performance'] ? recalculateFrozenEvidenceArchive(parsed.positionals[1], parsed.values.sha256) : null;
+    const result = recalculation ?? verifyFrozenEvidenceArchive(parsed.positionals[1], parsed.values.sha256);
+    const ok = !recalculation || recalculation.performance_recalculation.status === 'MATCH';
+    console.log(JSON.stringify({ ok, ...result }, null, 2));
+    return ok ? 0 : 2;
+  } catch (error) {
+    const message = (error as Error).message;
+    if (!args.includes('--json')) return fail(message);
+    const code = args[0] === 'export-review' ? 'EVIDENCE_REVIEW_EXPORT_FAILED'
+      : args[0] === 'verify-review' ? 'EVIDENCE_REVIEW_VERIFICATION_FAILED'
+      : args[0] === 'verify-experiment-review' ? 'EXPERIMENT_REVIEW_VERIFICATION_FAILED' : 'EVIDENCE_VERIFICATION_FAILED';
+    console.error(JSON.stringify({ ok: false, code, message }));
+    return 1;
+  }
+}
 
 export function main(argv: string[]): number {
   if (argv[0] === '--help' || argv[0] === '-h') { console.log(renderCliHelp()); return 0; }
@@ -66,7 +111,7 @@ async function optimize(args: string[]): Promise<number> {
     const input = parseOptimizeCliInput(args);
     if (input.projectId) {
       const api = new ApiClient(serverUrl());
-      const submitted = await api.submitOptimizationWorkflow({ project_id: input.projectId, ...(input.budget ? { budget: input.budget } : {}), ...(input.functionName ? { function_name: input.functionName } : {}), ...(input.sourceBranch ? { source_branch: input.sourceBranch } : {}), entry_file: input.entryFile, enable_performance: input.enablePerformance, ...(input.verificationMode ? { verification_mode: input.verificationMode } : {}) }, { apiKey: input.apiKey }) as { workflow_id: string };
+      const submitted = await api.submitOptimizationWorkflow({ project_id: input.projectId, ...(input.budget ? { budget: input.budget } : {}), ...(input.functionName ? { function_name: input.functionName } : {}), ...(input.sourceBranch ? { source_branch: input.sourceBranch } : {}), entry_file: input.entryFile, ...(input.candidateScope ? { candidate_scope: input.candidateScope } : {}), enable_performance: input.enablePerformance, ...(input.verificationMode ? { verification_mode: input.verificationMode } : {}) }, { apiKey: input.apiKey }) as { workflow_id: string };
       console.log(`已提交优化工作流：${submitted.workflow_id}`);
       if (input.watch) return await watchWorkflow(api, ['watch', submitted.workflow_id, ...(input.reportOutput ? ['--output', input.reportOutput] : [])]);
       return 0;
@@ -81,6 +126,7 @@ async function optimize(args: string[]): Promise<number> {
       function_name: input.functionName,
       ...(input.budget ? { budget: input.budget } : {}),
       entry_file: input.entryFile,
+      ...(input.candidateScope ? { candidate_scope: input.candidateScope } : {}),
       config_path: input.configPath,
       repository_root: input.repositoryRoot,
       ...(input.sourceBranch ? { source_branch: input.sourceBranch } : {}),
@@ -102,7 +148,7 @@ async function optimize(args: string[]): Promise<number> {
 async function serve(args: string[]): Promise<number> {
   let parsed: ReturnType<typeof parseArgs>;
   try {
-    parsed = parseArgs({ args, options: { db: { type: 'string' }, host: { type: 'string' }, port: { type: 'string' }, web: { type: 'boolean' }, 'data-dir': { type: 'string' }, transport: { type: 'string' }, 'ssh-alias': { type: 'string' }, 'ssh-host': { type: 'string' }, 'ssh-username': { type: 'string' }, 'ssh-port': { type: 'string' }, 'ssh-identity-file': { type: 'string' } }, allowPositionals: false, strict: true });
+    parsed = parseArgs({ args, options: { db: { type: 'string' }, host: { type: 'string' }, port: { type: 'string' }, web: { type: 'boolean' }, 'data-dir': { type: 'string' }, 'initialize-control-data': { type: 'boolean' }, transport: { type: 'string' }, 'ssh-alias': { type: 'string' }, 'ssh-host': { type: 'string' }, 'ssh-username': { type: 'string' }, 'ssh-port': { type: 'string' }, 'ssh-identity-file': { type: 'string' } }, allowPositionals: false, strict: true });
   } catch (error) { return fail((error as Error).message); }
   const hostName = typeof parsed.values.host === 'string' ? parsed.values.host : '127.0.0.1';
   const port = typeof parsed.values.port === 'string' ? Number(parsed.values.port) : 4317;
@@ -132,6 +178,10 @@ async function serve(args: string[]): Promise<number> {
       ? { host: configuredHost, username: configuredUsername, port: configuredPort, ...(configuredIdentityFile ? { identity_file: configuredIdentityFile } : {}), workspace_root: '/tmp/corepilot' }
       : 'localhost';
   const store = new SqliteTaskStore(dbPath);
+  try { store.init(); } catch (error) { store.close(); throw error; }
+  const controlIdentity = ControlIdentityGuard.initialize(store, dataDir, { initializeNewDataDir: parsed.values['initialize-control-data'] === true });
+  try { controlIdentity.current(); }
+  catch { console.warn('控制端身份暂不可核对；新版优化任务创建与恢复已暂停，请按部署指南检查数据库和数据目录标识。'); }
   const host = new TaskHost(store);
   await host.start();
   const transport = (target?: TargetConfig | string) => transportKind === 'mock' ? new MockRemoteTransport() : new AsyncSshTransport(target ?? configuredTarget);
@@ -146,13 +196,17 @@ async function serve(args: string[]): Promise<number> {
   const token = process.env[MANAGED_BACKEND_TOKEN_ENV];
   const projects = new ProjectService(store, dataDir);
   const testing = new TestingService({ dataDir, projects, catalog: projects.packageLoader, machines: projects.machines });
+  const precisionAgent = new PrecisionAgentService(dataDir, projects, testing);
+  let precision: PrecisionLocalService | undefined;
   server = createHttpServer(host, { host: hostName, port, workflowService: service, projectService: projects, testingService: testing,
+    precisionAgent, precisionLocal: () => precision ??= new PrecisionLocalService(dataDir, projects.machines), controlIdentity,
     accessToken, ...(web ? { webRoot } : {}), ...(token ? { managedShutdown: { token, requestShutdown: shutdown } } : {}) });
   process.once('SIGINT', shutdown);
   process.once('SIGTERM', shutdown);
   console.log(`corepilot server listening on http://${hostName}:${port}`);
   if (web) console.log(`CorePilot 网页与 CLI 共用此 API；数据目录：${dataDir}`);
   await new Promise<void>((resolve) => server.once('close', resolve));
+  if (precision) await precision.close();
   await host.stop();
   return 0;
 }
@@ -194,9 +248,12 @@ async function watchWorkflow(api: ApiClient, args: string[], reportRoot?: string
 
 async function check(args: string[]): Promise<number> {
   try {
-    const parsed = parseArgs({ args, strict: true, options: { config: { type: 'string' }, function: { type: 'string' }, 'source-only': { type: 'boolean' }, branch: { type: 'string' } } });
+    const parsed = parseArgs({ args, strict: true, options: { config: { type: 'string' }, function: { type: 'string' }, 'source-only': { type: 'boolean' }, branch: { type: 'string' }, allow: { type: 'string', multiple: true }, exclude: { type: 'string', multiple: true } } });
     const result = await checkOptimization(path.resolve(parsed.values.config ?? 'corepilot.yaml'), parsed.values.function,
-      { ...(parsed.values['source-only'] ? { verificationMode: 'source_only' as const } : {}), repositoryRoot: process.cwd(), sourceBranch: parsed.values.branch });
+      { ...(parsed.values['source-only'] ? { verificationMode: 'source_only' as const } : {}),
+        ...(parsed.values['source-only'] || parsed.values.allow !== undefined || parsed.values.exclude !== undefined
+          ? { candidateScope: { include: parsed.values.allow ?? [], exclude: parsed.values.exclude ?? [] } } : {}),
+        repositoryRoot: process.cwd(), sourceBranch: parsed.values.branch });
     console.log(result.message);
     return 0;
   } catch (error) { return fail(`运行条件检查失败：${(error as Error).message}`); }
@@ -204,15 +261,23 @@ async function check(args: string[]): Promise<number> {
 
 async function projectCommand(args: string[]): Promise<number> {
   try {
-    const parsed = parseArgs({ args, allowPositionals: true, options: { root: { type: 'string' }, name: { type: 'string' }, config: { type: 'string' }, branch: { type: 'string' }, function: { type: 'string' }, inspect: { type: 'boolean' }, file: { type: 'string' }, directory: { type: 'string' }, entry: { type: 'string' }, generate: { type: 'boolean' }, propose: { type: 'boolean' }, 'accept-plan': { type: 'string' }, scope: { type: 'string' }, prompt: { type: 'string' }, download: { type: 'string' }, compare: { type: 'boolean' }, calibrate: { type: 'boolean' }, 'library-name': { type: 'string' }, 'library-version': { type: 'string' }, 'build-script': { type: 'string' }, 'build-cwd': { type: 'string' }, artifact: { type: 'string' } } });
+    const parsed = parseArgs({ args, allowPositionals: true, options: { root: { type: 'string' }, name: { type: 'string' }, config: { type: 'string' }, branch: { type: 'string' }, function: { type: 'string' }, allow: { type: 'string', multiple: true }, exclude: { type: 'string', multiple: true }, 'source-only': { type: 'boolean' }, inspect: { type: 'boolean' }, file: { type: 'string' }, directory: { type: 'string' }, entry: { type: 'string' }, generate: { type: 'boolean' }, propose: { type: 'boolean' }, 'accept-plan': { type: 'string' }, scope: { type: 'string' }, prompt: { type: 'string' }, download: { type: 'string' }, compare: { type: 'boolean' }, calibrate: { type: 'boolean' }, 'library-name': { type: 'string' }, 'library-version': { type: 'string' }, 'build-script': { type: 'string' }, 'build-cwd': { type: 'string' }, 'request-id': { type: 'string' }, artifact: { type: 'string' } } });
     const [action, id] = parsed.positionals;
+    if (action !== 'check' && (parsed.values.allow || parsed.values.exclude || parsed.values['source-only'])) return fail('--allow、--exclude 和 --source-only 仅用于 project check');
+    if (parsed.values['request-id'] !== undefined && !['trial', 'baseline-branch'].includes(action)) return fail('--request-id 只能用于 project trial 或 baseline-branch');
+    if (parsed.values['request-id'] !== undefined && (!parsed.values['request-id'].trim() || parsed.values['request-id'].length > 200)) return fail('--request-id 必须是 1 到 200 个字符');
     if (parsed.values.prompt !== undefined && !(action === 'validation' && (parsed.values.generate || parsed.values.propose))) return fail('--prompt 只能与 project validation --generate 或 --propose 一起使用');
     const api = new ApiClient(serverUrl());
     let result: unknown;
     if (action === 'list') result = await api.listProjects();
     else if (action === 'add' && parsed.values.root && parsed.values.name) result = await api.addProject({ name: parsed.values.name, repository_root: parsed.values.root, config_path: parsed.values.config, source_branch: parsed.values.branch });
     else if (action === 'inspect' && id) result = await api.projectAction(id);
-    else if (action === 'check' && id) result = await api.projectAction(id, 'check', {});
+    else if (action === 'check' && id) result = await api.projectAction(id, 'check', {
+      ...(parsed.values.function ? { function_name: parsed.values.function } : {}),
+      ...(parsed.values.branch ? { source_branch: parsed.values.branch } : {}),
+      ...(parsed.values['source-only'] ? { verification_mode: 'source_only' } : {}),
+      ...(parsed.values.allow || parsed.values.exclude ? { candidate_scope: { include: parsed.values.allow ?? [], exclude: parsed.values.exclude ?? [] } } : {}),
+    });
     else if (action === 'setup' && id) result = parsed.values.inspect ? await api.projectAction(id, 'source-inspection', {}) : await api.projectAction(id, 'setup');
     else if (action === 'validation-plans' && id && parsed.values.function?.trim()) result = await api.projectAction(id, `validation-plans?function_name=${encodeURIComponent(parsed.values.function.trim())}`);
     else if (action === 'build-options' && id) result = await api.projectAction(id, `build-options${parsed.positionals[2] ? `?machine_id=${encodeURIComponent(parsed.positionals[2])}` : ''}`);
@@ -251,17 +316,17 @@ async function projectCommand(args: string[]): Promise<number> {
     else if (action === 'trial' && id && parsed.positionals.length === 5) {
       if (parsed.values.compare && parsed.values.calibrate) throw new Error('--compare 与 --calibrate 不能同时使用');
       const [, , packageId, version, targetId] = parsed.positionals;
-      result = await api.projectAction(id, 'validation-trials', { package_id: packageId, package_version: version,
-        target_id: targetId, mode: parsed.values.calibrate ? 'calibration' : parsed.values.compare ? 'comparison' : 'correctness', ...(parsed.values.branch ? { source_branch: parsed.values.branch } : {}) });
+      result = await api.startProjectTrial(id, { package_id: packageId, package_version: version,
+        target_id: targetId, mode: parsed.values.calibrate ? 'calibration' : parsed.values.compare ? 'comparison' : 'correctness', ...(parsed.values.branch ? { source_branch: parsed.values.branch } : {}) }, parsed.values['request-id']);
     }
     else if (action === 'trial-status' && id && parsed.positionals.length === 3) {
       result = await api.projectAction(id, `validation-trials/${encodeURIComponent(parsed.positionals[2])}`);
     }
     else if (action === 'baseline-branch' && id && parsed.positionals.length === 5 && parsed.values.branch) {
       const [, , packageId, version, targetId] = parsed.positionals;
-      result = await api.projectAction(id, 'validation-trials', { package_id: packageId, package_version: version,
+      result = await api.startProjectTrial(id, { package_id: packageId, package_version: version,
         target_id: targetId, source_branch: parsed.values.branch, purpose: 'BASELINE_BUILD',
-        ...(parsed.values['build-script'] ? { build: { command: fs.readFileSync(path.resolve(parsed.values['build-script']), 'utf8'), cwd: parsed.values['build-cwd'] ?? '.' } } : {}) });
+        ...(parsed.values['build-script'] ? { build: { command: fs.readFileSync(path.resolve(parsed.values['build-script']), 'utf8'), cwd: parsed.values['build-cwd'] ?? '.' } } : {}) }, parsed.values['request-id']);
     }
     else if (action === 'baseline-freeze' && id && parsed.positionals.length === 3) {
       result = await api.projectAction(id, `validation-trials/${encodeURIComponent(parsed.positionals[2])}/freeze-baseline`,
@@ -317,7 +382,7 @@ async function backend(args: string[]): Promise<number> {
     }
     if (action === 'status') {
       const result = await probeBackend(spec.url);
-      console.log(result.kind === 'ok' ? `后台正常：${spec.url}` : `后台状态：${result.kind}`);
+      console.log(result.kind === 'ok' ? `后台正常：${spec.url}` : result.kind === 'unhealthy' ? `后台不可执行：${result.reason}` : `后台状态：${result.kind}`);
       return result.kind === 'ok' ? 0 : 1;
     }
     if (action === 'stop') {
@@ -431,6 +496,10 @@ async function libraryPackageCommand(args: string[]): Promise<number> {
 
 export async function runCli(argv: string[]): Promise<number> {
   const [command, ...args] = argv;
+  if (command === 'optimize' && (args.includes('--help') || args.includes('-h'))) { console.log(renderOptimizeCliHelp()); return 0; }
+  if (command === 'check' && (args.includes('--help') || args.includes('-h'))) { console.log(renderCliHelp()); return 0; }
+  if (command === 'workflow' && (args.includes('--help') || args.includes('-h'))) { console.log(renderCliHelp()); return 0; }
+  if (command === 'evidence' && (args.includes('--help') || args.includes('-h'))) { console.log(renderCliHelp()); return 0; }
   if (!command) {
     if (!process.stdin.isTTY || !process.stdout.isTTY) return fail('交互式工作台需要终端；使用 corepilot --help 查看命令');
     const { startInteractive } = await import('./cli-interactive/start.js');
@@ -445,6 +514,7 @@ export async function runCli(argv: string[]): Promise<number> {
       return result.exitCode;
     } catch (error) { return fail((error as Error).message); }
   }
+  if (command === 'evidence') return evidenceCommand(args);
   if (command === 'workflow') return workflow(args);
   if (command === 'check') return check(args);
   if (command === 'backend') return backend(args);

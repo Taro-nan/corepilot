@@ -28,6 +28,7 @@ export interface CommandRunResult {
   timed_out: boolean;
   cancelled: boolean;
   stdout: string;
+  stdout_truncated?: boolean;
   stderr: string;
   duration_ms: number;
 }
@@ -58,6 +59,8 @@ export interface ValidationCycleResult {
   correctness_coverage: CorrectnessCoverage;
   /** False for the legacy aggregate-command compatibility path. */
   formal_correctness_complete: boolean;
+  /** A tagged result was malformed; the original command output remains authoritative. */
+  invalid_correctness_output?: boolean;
   performance: CommandRunResult | null;
   passed: boolean;
 }
@@ -98,6 +101,9 @@ export interface RevalidationCycleResult {
 
 export interface PerformanceCaseMeasurement {
   case_id: string;
+  /** Number of invalid structured observations in the command output, not a synthetic sample. */
+  invalid_observation_count?: number;
+  truncated_output?: boolean;
   candidate_time?: number;
   comparison_time?: number;
   candidate_samples?: number[];
@@ -124,7 +130,7 @@ export interface PerformanceWorkloadResult {
 }
 
 export interface PerformanceGateResult {
-  gate_version?: 2 | 3;
+  gate_version?: 2 | 3 | 4;
   passed: boolean;
   weighted_geomean: number;
   overall_ci_lower: number | null;
@@ -233,6 +239,7 @@ export function runValidationCommand(command: ValidationCommand, workspace: stri
       return;
     }
     let stdout = '';
+    let stdoutTruncated = false;
     let stderr = '';
     let timedOut = false;
     let cancelled = false;
@@ -259,14 +266,14 @@ export function runValidationCommand(command: ValidationCommand, workspace: stri
       child.kill();
     }, command.timeout_ms);
     options.signal?.addEventListener('abort', onAbort, { once: true });
-    child.stdout.on('data', (chunk: Buffer) => { stdout = appendBounded(stdout, chunk); options.onStdout?.(chunk); });
+    child.stdout.on('data', (chunk: Buffer) => { if (stdout.length + chunk.toString().length > MAX_OUTPUT) stdoutTruncated = true; stdout = appendBounded(stdout, chunk); options.onStdout?.(chunk); });
     child.stderr.on('data', (chunk: Buffer) => { stderr = appendBounded(stderr, chunk); options.onStderr?.(chunk); });
     child.on('error', (error) => {
       stderr = appendBounded(stderr, error.message);
-      finish(commandResult(command, cwd, startedAt, started, { ok: false, exit_code: null, timed_out: timedOut, cancelled, stdout, stderr }));
+      finish(commandResult(command, cwd, startedAt, started, { ok: false, exit_code: null, timed_out: timedOut, cancelled, stdout, stdout_truncated: stdoutTruncated, stderr }));
     });
     child.on('close', (code) => {
-      finish(commandResult(command, cwd, startedAt, started, { ok: !timedOut && !cancelled && code === 0, exit_code: code, timed_out: timedOut, cancelled, stdout, stderr }));
+      finish(commandResult(command, cwd, startedAt, started, { ok: !timedOut && !cancelled && code === 0, exit_code: code, timed_out: timedOut, cancelled, stdout, stdout_truncated: stdoutTruncated, stderr }));
     });
   });
 }
@@ -294,31 +301,59 @@ function parseStructuredCorrectness(
     }
   }
   const byId = new Map(cases.map((testCase) => [testCase.case_id, testCase]));
-  const seen = new Set<string>();
   const output: CorrectnessCaseResult[] = [];
   for (const value of values) {
     if (!value || typeof value !== 'object') continue;
     const item = value as Record<string, unknown>;
     const caseId = typeof item.case_id === 'string' ? item.case_id : typeof item.subject_id === 'string' ? item.subject_id : null;
-    if (caseId === null || seen.has(caseId)) continue;
+    if (caseId === null) continue;
     const declared = byId.get(caseId);
     if (!declared) continue;
     const passed = item.passed === true || item.status === 'PASS' || item.status === 'PASSED' || item.value === 'PASS';
     const failed = item.passed === false || item.status === 'FAIL' || item.status === 'FAILED' || item.value === 'FAIL';
-    if (!passed && !failed) continue;
-    seen.add(caseId);
+    const invalid = (passed && failed) || (!passed && !failed) ||
+      (Object.hasOwn(item, 'validity') && item.validity !== 'VALID');
     const payload = item.domain_payload && typeof item.domain_payload === 'object' && !Array.isArray(item.domain_payload)
       ? item.domain_payload as Record<string, unknown>
       : {};
     output.push({
       case_id: caseId,
       parameters: caseParameters(declared),
-      status: passed ? 'PASSED' : 'FAILED',
-      error: typeof item.error === 'string' ? item.error : typeof payload.error_reason === 'string' ? payload.error_reason : null,
+      status: invalid ? 'INVALID' : passed ? 'PASSED' : 'FAILED',
+      error: invalid ? '正确性结果无效或包含相互矛盾的判定。' : typeof item.error === 'string' ? item.error : typeof payload.error_reason === 'string' ? payload.error_reason : null,
       command: null,
     });
   }
-  return output;
+  return markDuplicateCorrectnessResults(output);
+}
+
+function markDuplicateCorrectnessResults(results: CorrectnessCaseResult[]): CorrectnessCaseResult[] {
+  const unique = new Map<string, CorrectnessCaseResult>();
+  for (const result of results) {
+    const previous = unique.get(result.case_id);
+    if (previous) unique.set(result.case_id, { ...previous, status: 'INVALID', error: '同一正确性用例出现多条结果，无法确认唯一判定。' });
+    else unique.set(result.case_id, result);
+  }
+  return [...unique.values()];
+}
+
+function hasMalformedTaggedCorrectness(stdout: string): boolean {
+  return stdout.split(/\r?\n/).some(line => {
+    const payload = measurementPayload(line.trim());
+    if (payload === null) return false;
+    try { JSON.parse(payload); return false; } catch { return true; }
+  });
+}
+
+function perCaseCommandVerdict(result: CommandRunResult, declared?: ValidationTestpack['correctness']['cases'][number]):
+  Pick<CorrectnessCaseResult, 'status' | 'error'> {
+  if (result.stdout_truncated || hasMalformedTaggedCorrectness(result.stdout)) {
+    return { status: 'INVALID', error: '正确性命令输出被截断或包含格式错误的测量记录。' };
+  }
+  if (!result.ok) return { status: result.cancelled || result.timed_out || result.exit_code === null ? 'INVALID' : 'FAILED',
+    error: result.stderr.trim() || `command exited with ${result.exit_code ?? 'unknown status'}` };
+  const explicit = declared ? parseStructuredCorrectness(result.stdout, [declared])[0] : undefined;
+  return explicit ? { status: explicit.status, error: explicit.error } : { status: 'PASSED', error: null };
 }
 
 function coverage(planned: number, results: readonly CorrectnessCaseResult[]): CorrectnessCoverage {
@@ -342,6 +377,7 @@ function aggregateCaseCommands(commands: readonly CommandRunResult[], fallback: 
     timed_out: commands.some((item) => item.timed_out),
     cancelled: commands.some((item) => item.cancelled),
     stdout: commands.map((item) => item.stdout).join('\n'),
+    ...(commands.some(item => item.stdout_truncated === true) ? { stdout_truncated: true } : {}),
     stderr: commands.map((item) => item.stderr).filter(Boolean).join('\n'),
     duration_ms: commands.reduce((sum, item) => sum + item.duration_ms, 0),
   };
@@ -351,7 +387,7 @@ async function runCorrectnessCases(input: {
   workspace: string;
   testpack: ValidationTestpack;
   options: { testpackDir?: string; sourceRoot?: string; remote?: RemoteValidationSession; signal?: AbortSignal };
-}): Promise<{ command: CommandRunResult; cases: CorrectnessCaseResult[]; coverage: CorrectnessCoverage; formalComplete: boolean; passed: boolean }> {
+}): Promise<{ command: CommandRunResult; cases: CorrectnessCaseResult[]; coverage: CorrectnessCoverage; formalComplete: boolean; passed: boolean; invalidOutput?: boolean }> {
   const declared = input.testpack.correctness.cases;
   const base = input.testpack.correctness.command;
   if (declared.every((item) => item.args !== undefined)) {
@@ -364,8 +400,7 @@ async function runCorrectnessCases(input: {
       results.push({
         case_id: testCase.case_id,
         parameters: caseParameters(testCase),
-        status: result.ok ? 'PASSED' : (result.cancelled || result.timed_out || result.exit_code === null ? 'INVALID' : 'FAILED'),
-        error: result.ok ? null : (result.stderr.trim() || `command exited with ${result.exit_code ?? 'unknown status'}`),
+        ...perCaseCommandVerdict(result, testCase),
         command: result,
       });
       if (result.cancelled) break;
@@ -377,7 +412,7 @@ async function runCorrectnessCases(input: {
       command: aggregate,
       cases: results,
       coverage: summary,
-      formalComplete: summary.complete,
+      formalComplete: summary.complete && !results.some(result => result.status === 'INVALID'),
       passed: summary.complete && summary.passed >= input.testpack.correctness.pass_required && summary.failed === 0,
     };
   }
@@ -386,17 +421,20 @@ async function runCorrectnessCases(input: {
   // qualify the result; an exit code alone remains usable for the old workflow
   // but is explicitly marked incomplete and cannot form formal Evidence.
   const command = await runValidationCommand(base, input.workspace, input.options);
-  const results = parseStructuredCorrectness(command.stdout, declared).map(item => ({ ...item, command }));
+  const results = parseStructuredCorrectness(command.stdout, declared).map(item => ({ ...item, ...(command.stdout_truncated ? { status: 'INVALID' as const, error: '正确性命令输出被截断，无法核对完整记录。' } : {}), command }));
   const summary = coverage(declared.length, results);
-  const formalComplete = summary.complete;
+  const invalidOutput = hasMalformedTaggedCorrectness(command.stdout);
+  if (invalidOutput) summary.complete = false;
+  const formalComplete = summary.complete && !command.stdout_truncated;
   return {
     command,
     cases: results,
     coverage: summary,
     formalComplete,
-    passed: formalComplete
+    invalidOutput,
+    passed: !invalidOutput && !command.stdout_truncated && (formalComplete
       ? command.ok && summary.passed >= input.testpack.correctness.pass_required && summary.failed === 0
-      : command.ok,
+      : command.ok && summary.failed === 0),
   };
 }
 
@@ -416,9 +454,9 @@ export async function runValidationCycle(input: {
   const notRunCoverage = { planned: input.testpack.correctness.cases.length, executed: 0, passed: 0, failed: 0, complete: false };
   if (!build.ok) return { build, correctness: null, correctness_cases: [], correctness_coverage: notRunCoverage, formal_correctness_complete: false, performance: null, passed: false };
   const correctness = await runCorrectnessCases({ workspace: input.workspace, testpack: input.testpack, options });
-  if (!correctness.passed || !input.includePerformance) return { build, correctness: correctness.command, correctness_cases: correctness.cases, correctness_coverage: correctness.coverage, formal_correctness_complete: correctness.formalComplete, performance: null, passed: correctness.passed };
+  if (!correctness.passed || !input.includePerformance) return { build, correctness: correctness.command, correctness_cases: correctness.cases, correctness_coverage: correctness.coverage, formal_correctness_complete: correctness.formalComplete, invalid_correctness_output: correctness.invalidOutput, performance: null, passed: correctness.passed };
   const performance = await runValidationCommand(input.testpack.performance.command, input.workspace, options);
-  return { build, correctness: correctness.command, correctness_cases: correctness.cases, correctness_coverage: correctness.coverage, formal_correctness_complete: correctness.formalComplete, performance, passed: performance.ok };
+  return { build, correctness: correctness.command, correctness_cases: correctness.cases, correctness_coverage: correctness.coverage, formal_correctness_complete: correctness.formalComplete, invalid_correctness_output: correctness.invalidOutput, performance, passed: performance.ok };
 }
 
 /** 将候选 commit 以完整源码 tar 上传到远端隔离目录，不上传 patch。 */
@@ -448,6 +486,7 @@ export function validationCycleFromCommandExecutions(input: {
   let correctnessCoverage: CorrectnessCoverage;
   let formalComplete: boolean;
   let correctnessPassed: boolean;
+  let invalidCorrectnessOutput = false;
   const formalCases = input.steps?.filter(item => item.formal_context?.phase === 'CORRECTNESS_CASE');
   if (formalCases?.length || input.testpack.correctness.cases.every((item) => item.args !== undefined)) {
     correctnessCases = correctnessCommands.map((result, index) => {
@@ -456,25 +495,26 @@ export function validationCycleFromCommandExecutions(input: {
       return {
         case_id: context?.subject_id ?? declared?.case_id ?? `undeclared-case-${index}`,
         parameters: context ? { ...context.parameters } : declared ? caseParameters(declared) : {},
-        status: result.ok ? 'PASSED' : (result.cancelled || result.timed_out || result.exit_code === null ? 'INVALID' : 'FAILED'),
-        error: result.ok ? null : (result.stderr.trim() || `command exited with ${result.exit_code ?? 'unknown status'}`),
+        ...perCaseCommandVerdict(result, declared),
         command: result,
       };
     });
     correctnessCoverage = coverage(input.testpack.correctness.cases.length, correctnessCases);
-    formalComplete = correctnessCoverage.complete;
+    formalComplete = correctnessCoverage.complete && !correctnessCases.some(result => result.status === 'INVALID');
     correctnessPassed = formalComplete && correctnessCoverage.passed >= input.testpack.correctness.pass_required && correctnessCoverage.failed === 0;
     correctness = aggregateCaseCommands(correctnessCommands, input.testpack.correctness.command, correctnessCommands[0].cwd) as CommandRunResult;
   } else {
     correctness = correctnessCommands.length === 1
       ? correctnessCommands[0]
       : aggregateCaseCommands(correctnessCommands, input.testpack.correctness.command, correctnessCommands[0].cwd) as CommandRunResult;
-    correctnessCases = correctnessCommands.flatMap(command => parseStructuredCorrectness(command.stdout, input.testpack.correctness.cases).map(item => ({ ...item, command })));
+    correctnessCases = markDuplicateCorrectnessResults(correctnessCommands.flatMap(command => parseStructuredCorrectness(command.stdout, input.testpack.correctness.cases).map(item => ({ ...item, ...(command.stdout_truncated ? { status: 'INVALID' as const, error: '正确性命令输出被截断，无法核对完整记录。' } : {}), command }))));
     correctnessCoverage = coverage(input.testpack.correctness.cases.length, correctnessCases);
-    formalComplete = correctnessCoverage.complete;
-    correctnessPassed = formalComplete
+    invalidCorrectnessOutput = correctnessCommands.some(command => hasMalformedTaggedCorrectness(command.stdout));
+    if (invalidCorrectnessOutput) correctnessCoverage.complete = false;
+    formalComplete = correctnessCoverage.complete && !correctness.stdout_truncated;
+    correctnessPassed = !invalidCorrectnessOutput && !correctness.stdout_truncated && (formalComplete
       ? correctness.ok && correctnessCoverage.passed >= input.testpack.correctness.pass_required && correctnessCoverage.failed === 0
-      : correctness.ok;
+      : correctness.ok && correctnessCoverage.failed === 0);
   }
   const performanceFacts = ordered.filter((item) => item.step === 'PERFORMANCE');
   const performanceCommands = performanceFacts.map(commandExecutionResult);
@@ -489,6 +529,7 @@ export function validationCycleFromCommandExecutions(input: {
     correctness_cases: correctnessCases,
     correctness_coverage: correctnessCoverage,
     formal_correctness_complete: formalComplete,
+    invalid_correctness_output: invalidCorrectnessOutput,
     performance,
     passed: correctnessPassed && (!input.includePerformance || performance?.ok === true),
   };
@@ -510,6 +551,7 @@ export function commandExecutionResult(execution: CommandExecution): CommandRunR
     timed_out: execution.timed_out,
     cancelled: execution.cancelled,
     stdout: execution.stdout,
+    ...(execution.stdout_truncated !== undefined ? { stdout_truncated: execution.stdout_truncated } : {}),
     stderr: execution.stderr,
     duration_ms: execution.duration_ms,
   };
@@ -682,13 +724,15 @@ export async function runRevalidationCycle(input: {
 }
 
 /** 从性能命令的 JSON 数组或逐行 JSON 中读取逐测例证据。 */
-export function parsePerformanceMeasurements(stdout: string): PerformanceCaseMeasurement[] {
+export function parsePerformanceMeasurements(stdout: string, options: { stdoutTruncated?: boolean } = {}): PerformanceCaseMeasurement[] {
   const candidates: unknown[] = [];
+  let invalidObservations = 0;
   try { candidates.push(JSON.parse(stdout)); } catch { /* try line-delimited JSON */ }
   if (candidates.length === 0) {
     for (const line of stdout.split(/\r?\n/).map((item) => item.trim()).filter(Boolean)) {
-      const payload = measurementPayload(line) ?? line;
-      try { candidates.push(JSON.parse(payload)); } catch { /* raw output remains on the command fact */ }
+      const structured = measurementPayload(line);
+      try { candidates.push(JSON.parse(structured ?? line)); }
+      catch { if (structured !== null) invalidObservations++; /* raw output remains on the command fact */ }
     }
   }
   const values = candidates.flatMap((value) => Array.isArray(value) ? value : [value]);
@@ -696,9 +740,11 @@ export function parsePerformanceMeasurements(stdout: string): PerformanceCaseMea
   for (const value of values) {
     if (!value || typeof value !== 'object') continue;
     const item = value as Record<string, unknown>;
-    if (item.kind !== 'PERFORMANCE_SAMPLE' || typeof item.subject_id !== 'string' ||
-        (item.role !== 'BASELINE' && item.role !== 'CANDIDATE') || !Number.isInteger(item.sample_index) ||
-        typeof item.value !== 'number' || !Number.isFinite(item.value) || item.value <= 0) continue;
+    if (item.kind !== 'PERFORMANCE_SAMPLE') continue;
+    if (typeof item.subject_id !== 'string' || !item.subject_id ||
+        (item.role !== 'BASELINE' && item.role !== 'CANDIDATE') || !Number.isInteger(item.sample_index) || (item.sample_index as number) < 0 ||
+        typeof item.value !== 'number' || !Number.isFinite(item.value) || item.value <= 0 ||
+        (item.validity !== undefined && item.validity !== 'VALID')) { invalidObservations++; continue; }
     const entry = grouped.get(item.subject_id) ?? { baseline: [], candidate: [] };
     entry[item.role === 'BASELINE' ? 'baseline' : 'candidate'].push({ index: item.sample_index as number, value: item.value });
     grouped.set(item.subject_id, entry);
@@ -706,6 +752,8 @@ export function parsePerformanceMeasurements(stdout: string): PerformanceCaseMea
   if (grouped.size > 0) {
     return [...grouped].map(([case_id, samples]) => ({
       case_id,
+      ...(invalidObservations ? { invalid_observation_count: invalidObservations } : {}),
+      ...(options.stdoutTruncated ? { truncated_output: true } : {}),
       baseline_samples: samples.baseline.sort((left, right) => left.index - right.index).map((item) => item.value),
       candidate_samples: samples.candidate.sort((left, right) => left.index - right.index).map((item) => item.value),
       sample_indices: { baseline: samples.baseline.map(item => item.index), candidate: samples.candidate.map(item => item.index) },
@@ -720,6 +768,8 @@ export function parsePerformanceMeasurements(stdout: string): PerformanceCaseMea
     return typeof item.case_id === 'string' && (legacy || raw);
   }).map((value) => ({
     case_id: value.case_id,
+    ...(invalidObservations ? { invalid_observation_count: invalidObservations } : {}),
+    ...(options.stdoutTruncated ? { truncated_output: true } : {}),
     ...(typeof value.candidate_time === 'number' ? { candidate_time: value.candidate_time } : {}),
     ...(typeof value.comparison_time === 'number' ? { comparison_time: value.comparison_time } : {}),
     ...(Array.isArray(value.candidate_samples) ? { candidate_samples: [...value.candidate_samples] } : {}),
@@ -746,6 +796,8 @@ export function evaluatePerformanceGate(testpack: ValidationTestpack, measuremen
   const seen = new Set<string>();
   const problems: string[] = [];
   for (const measurement of measurements) {
+    if (measurement.invalid_observation_count) problems.push('性能命令包含无效的结构化测量记录');
+    if (measurement.truncated_output) problems.push('性能命令输出被截断，无法核对完整记录');
     const declared = declaredCases.get(measurement.case_id);
     if (!declared || seen.has(measurement.case_id)) { problems.push(`undeclared or duplicate workload: ${measurement.case_id}`); continue; }
     seen.add(measurement.case_id);
@@ -822,7 +874,7 @@ export function structuredAgentFeedback(result: ValidationCycleResult, performan
     candidate_evaluation: evaluation,
     build: { passed: result.build.ok, exit_code: result.build.exit_code, summary: failureSummary(result.build) },
     correctness: {
-      passed: result.correctness?.ok === true && result.correctness_coverage.failed === 0,
+      passed: result.correctness?.ok === true && result.correctness_coverage.failed === 0 && !result.invalid_correctness_output,
       formal_complete: result.formal_correctness_complete,
       coverage: result.correctness_coverage,
       failed_cases: evaluation.failed_cases,

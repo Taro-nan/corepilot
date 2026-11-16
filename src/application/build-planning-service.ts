@@ -10,6 +10,11 @@ import type { TaskStore } from '../storage/task-store.js';
 import { RunnerClient, RunnerClientError } from '../client/runner-client.js';
 import { ExecutionMachineService } from './execution-machine-service.js';
 import { ProjectSetupService } from './project-setup-service.js';
+import { Type } from 'typebox';
+import { createPiModels, createPiToolSubmissionStream, COREPILOT_PI_PROVIDER_ID } from '../model/pi-provider.js';
+import { createModelTransport } from '../model/model-transport.js';
+import { resolveOptimizationApiKey, resolveOptimizationProxy } from '../config/optimization-config.js';
+import { runPiAgentRuntime, type AgentTool } from '../agent/pi-agent-runtime.js';
 
 function safeCommand(value: string): string {
   return value.replace(/Bearer\s+[^\s"'<>]+/gi, 'Bearer [redacted]')
@@ -133,5 +138,32 @@ export class BuildPlanningService {
         : (error as Error).message;
       return { recent, recommended: null, message };
     }
+  }
+
+  /** Generate a reviewable build command with the project's configured model. */
+  async modelOptions(project: ProjectRecord, machineId: string | undefined, instructions = ''): Promise<ProjectBuildOptions & { ai?: { model: string; rationale: string } }> {
+    const base = await this.options(project, machineId);
+    const config = loadOptimizationConfig(project.config_path).config;
+    if (!config.model.model_id || config.model.model_id === 'configure-model') throw new Error('当前项目尚未配置可调用模型。');
+    if (!base.recommended) throw new Error(base.message ?? '当前项目没有可生成的构建方案。');
+    const key = resolveOptimizationApiKey(config).apiKey;
+    const models = createPiModels({ endpoint: config.model.endpoint, modelId: config.model.model_id, apiKey: key,
+      reasoningEffort: config.model.reasoning_effort, maxOutputTokens: config.model.max_output_tokens });
+    const selected = models.getModel(COREPILOT_PI_PROVIDER_ID, config.model.model_id);
+    if (!selected) throw new Error('配置的模型当前不可用。');
+    let submitted: { command: string; cwd: string; artifact?: string; rationale: string } | null = null;
+    const tool: AgentTool = { name: 'submit_build_plan', label: '提交构建方案', description: '提交可审阅的构建命令，不执行构建，不声称构建成功。', parameters: Type.Object({
+      command: Type.String({ minLength: 1, maxLength: 12000 }), cwd: Type.String({ minLength: 1, maxLength: 500 }), artifact: Type.Optional(Type.String({ maxLength: 500 })), rationale: Type.String({ minLength: 1, maxLength: 4000 })
+    }), execute: async (_id, value) => { submitted = value as typeof submitted; return { content: [{ type: 'text', text: '构建方案已收集，等待用户审阅。' }], details: {} }; } };
+    const transport = createModelTransport(resolveOptimizationProxy(config)?.proxy);
+    try {
+      const reply = await runPiAgentRuntime(JSON.stringify({ project: project.name, repository_root: project.repository_root, machine_id: machineId ?? null,
+        baseline: base.recommended, user_instructions: instructions || null }), { systemPrompt: '你是构建方案规划助手。只能根据提供的项目和机器事实生成可审阅的构建命令，不执行命令，不伪造产物。必须调用 submit_build_plan 工具。',
+        model: selected, tools: [tool], streamFn: createPiToolSubmissionStream(models, transport.fetch), maxTurns: 4, maxToolCalls: 4,
+        stopAfterSuccessfulTools: ['submit_build_plan'], requireSuccessfulStopTool: true });
+      const submittedPlan = submitted as { command: string; cwd: string; artifact?: string; rationale: string } | null;
+      if (!reply.ok || !submittedPlan) throw new Error(reply.error ?? '??????????');
+      return { ...base, recommended: { ...base.recommended, command: submittedPlan.command, build: { ...base.recommended.build, cwd: submittedPlan.cwd }, reasons: [...base.recommended.reasons, submittedPlan.rationale] }, ai: { model: config.model.model_id, rationale: submittedPlan.rationale } };
+    } finally { await transport.close(); }
   }
 }

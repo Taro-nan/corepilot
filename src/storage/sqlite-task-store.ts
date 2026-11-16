@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { isDeepStrictEqual } from 'node:util';
+import { randomUUID } from 'node:crypto';
 import type { CommandRecord } from '../contracts/command.js';
 import type { Event, EventType, MockScenario, RunnerJob, Target, Task, TaskStatus } from '../contracts/index.js';
 import type {
@@ -11,10 +13,14 @@ import type {
   OptimizationTask,
 } from '../contracts/optimization-domain.js';
 import type { LeaseRecord, TaskStore } from './task-store.js';
+import { ExperimentStateChangedError, type LocalExperimentFacts } from './optimization-store.js';
 import type { HypothesisOutcome, OptimizationHypothesis } from '../contracts/optimization-hypothesis.js';
 import type { OptimizationApprovalRecord } from '../contracts/optimization-approval.js';
 import type { ProjectRecord } from '../contracts/project.js';
 import type { ExecutionMachineRecord } from '../contracts/execution-machine.js';
+import { taskStatusForExecutionOutcome, type OptimizationWorkflowRecord, type WorkflowExecutionOutcomePatch, type WorkflowExperimentIntent } from '../contracts/workflow.js';
+import { OptimizationIntakeAmbiguousError, OptimizationIntakeClosedError, OptimizationIntakeConflictError, type OptimizationIntakeStatus } from '../contracts/optimization-intake.js';
+import { isControlIdentityId } from '../contracts/control-identity.js';
 
 interface TaskRow {
   task_id: string; request_id: string; status: string; target_json: string; schema_version: number; is_mock: number;
@@ -34,6 +40,18 @@ interface EventRow {
 
 interface JsonRecordRow {
   record_json: string;
+}
+
+function sameCandidateSource(left: Candidate['source'], right: Candidate['source']): boolean {
+  if (!left || !right || left.repository !== right.repository || left.commit !== right.commit || left.tree !== right.tree ||
+      left.archive_sha256 !== right.archive_sha256 || !Array.isArray(left.changed_files) || !Array.isArray(right.changed_files) ||
+      left.changed_files.length !== right.changed_files.length) return false;
+  const byPath = new Map(left.changed_files.map(file => [file.path, file]));
+  if (byPath.size !== left.changed_files.length || new Set(right.changed_files.map(file => file.path)).size !== right.changed_files.length) return false;
+  return right.changed_files.every(file => {
+    const old = byPath.get(file.path);
+    return !!old && old.before_sha256 === file.before_sha256 && old.after_sha256 === file.after_sha256;
+  });
 }
 
 /** SQLite 只保存通用任务、服务租约和 public workflow。 */
@@ -88,6 +106,9 @@ export class SqliteTaskStore implements TaskStore {
       );
       CREATE INDEX IF NOT EXISTS optimization_workflows_request
         ON optimization_workflows(json_extract(workflow_json, '$.request_id'));
+      CREATE TABLE IF NOT EXISTS optimization_intake_closures (
+        request_id TEXT PRIMARY KEY, closed_at TEXT NOT NULL
+      );
       CREATE INDEX IF NOT EXISTS optimization_workflows_delivery_state
         ON optimization_workflows(json_extract(workflow_json, '$.delivery_operation.status'));
       CREATE TABLE IF NOT EXISTS optimization_tasks (
@@ -168,6 +189,35 @@ export class SqliteTaskStore implements TaskStore {
     this.db.exec('BEGIN IMMEDIATE');
     try { const result = fn(); this.db.exec('COMMIT'); return result; }
     catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
+
+  /** Null means a legacy database has never had an identity table. */
+  readControlDatabaseIdentity(): string | null {
+    const tables = this.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('control_database_identity', 'control_identity_guard')").all() as Array<{ name: string }>;
+    if (!tables.length) return null;
+    if (tables.length !== 2) throw new Error('控制端数据库身份缺失或损坏，请由维护者核对原数据库。');
+    const guard = this.db.prepare('SELECT singleton FROM control_identity_guard WHERE singleton = 1').get();
+    const row = this.db.prepare('SELECT database_id FROM control_database_identity WHERE singleton = 1').get() as { database_id: unknown } | undefined;
+    if (!guard || !row || !isControlIdentityId(row.database_id)) throw new Error('控制端数据库身份缺失或损坏，请由维护者核对原数据库。');
+    return row.database_id;
+  }
+
+  /** A transaction makes table creation and its first identity one durable step. */
+  initializeControlDatabaseIdentity(): string {
+    const timeout = (this.db.prepare('PRAGMA busy_timeout').get() as { timeout: number }).timeout;
+    this.db.exec('PRAGMA busy_timeout = 5000');
+    try {
+      return this.transaction(() => {
+        const existing = this.readControlDatabaseIdentity();
+        if (existing) return existing;
+        const id = randomUUID();
+        this.db.exec('CREATE TABLE control_database_identity (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), database_id TEXT NOT NULL)');
+        this.db.exec('CREATE TABLE control_identity_guard (singleton INTEGER PRIMARY KEY CHECK (singleton = 1))');
+        this.db.prepare('INSERT INTO control_database_identity (singleton, database_id) VALUES (1, ?)').run(id);
+        this.db.prepare('INSERT INTO control_identity_guard (singleton) VALUES (1)').run();
+        return id;
+      });
+    } finally { this.db.exec(`PRAGMA busy_timeout = ${Number(timeout)}`); }
   }
 
   createTaskWithJob(task: Task, taskEvent: Event, job: RunnerJob, jobEvent: Event): void {
@@ -263,7 +313,9 @@ export class SqliteTaskStore implements TaskStore {
   }
 
   renewLease(ownerId: string, ttlMs: number): boolean {
-    const result = this.db.prepare('UPDATE host_lease SET expires_at = ? WHERE lease_key = 1 AND owner_id = ?').run(new Date(Date.now() + ttlMs).toISOString(), ownerId);
+    const now = Date.now();
+    const result = this.db.prepare('UPDATE host_lease SET expires_at = ? WHERE lease_key = 1 AND owner_id = ? AND expires_at > ?')
+      .run(new Date(now + ttlMs).toISOString(), ownerId, new Date(now).toISOString());
     return Number(result.changes) === 1;
   }
 
@@ -275,6 +327,251 @@ export class SqliteTaskStore implements TaskStore {
 
   saveOptimizationWorkflowJson(workflowId: string, workflowJson: string): void {
     this.db.prepare('INSERT INTO optimization_workflows (workflow_id, workflow_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(workflow_id) DO UPDATE SET workflow_json=excluded.workflow_json, updated_at=excluded.updated_at').run(workflowId, workflowJson, new Date().toISOString());
+  }
+
+  createOptimizationIntake(task: OptimizationTask, workflow: OptimizationWorkflowRecord): { workflowId: string; created: boolean } {
+    if (task.workflow_id !== workflow.workflow_id || task.task_id !== workflow.optimization_task_id || task.status !== 'CREATED' ||
+        !['CREATED', 'GENERATING'].includes(workflow.status) || (!!workflow.request_id !== !!workflow.request_digest)) {
+      throw new Error('optimization intake identity or status mismatch');
+    }
+    return this.transaction(() => {
+      if (workflow.request_id) {
+        if (this.getOptimizationIntakeStatus(workflow.request_id).status === 'CLOSED') throw new OptimizationIntakeClosedError();
+        const previous = this.getOptimizationWorkflowByRequestId(workflow.request_id);
+        if (previous) {
+          const existing = JSON.parse(previous) as OptimizationWorkflowRecord;
+          const matches = existing.request_input_digest && workflow.request_input_digest
+            ? existing.request_input_digest === workflow.request_input_digest : existing.request_digest === workflow.request_digest;
+          if (!matches) throw new OptimizationIntakeConflictError();
+          return { workflowId: existing.workflow_id, created: false };
+        }
+      }
+      // save* are upserts elsewhere; intake must never overwrite an existing fact.
+      if (this.getOptimizationTask(task.task_id) || this.getOptimizationWorkflowJson(workflow.workflow_id)) {
+        throw new Error('optimization intake identity already exists');
+      }
+      this.saveOptimizationTask(task);
+      this.saveOptimizationWorkflowJson(workflow.workflow_id, JSON.stringify(workflow));
+      return { workflowId: workflow.workflow_id, created: true };
+    });
+  }
+
+  attachOptimizationCandidate(workflowId: string, candidate: Candidate): Candidate {
+    return this.transaction(() => {
+      const json = this.getOptimizationWorkflowJson(workflowId);
+      const workflow = json ? JSON.parse(json) as OptimizationWorkflowRecord : null;
+      const task = this.getOptimizationTask(candidate.task_id);
+      if (!workflow || workflow.optimization_task_id !== candidate.task_id || workflow.status !== 'GENERATING' ||
+          !task || task.workflow_id !== workflowId || task.status !== 'RUNNING' || candidate.status !== 'FROZEN') {
+        throw new Error('候选与当前活动工作流或任务不匹配，请保留现场并核对。');
+      }
+      const candidates = this.listCandidates(candidate.task_id);
+      const sameCommit = candidates.filter(item => item.source.commit === candidate.source.commit);
+      if (sameCommit.length > 1) throw new Error('同一源码提交存在多个历史候选，无法自动确定恢复身份，请保留现场并核对。');
+      const previous = sameCommit[0];
+      let resolved = candidate;
+      if (previous) {
+        if (candidates.at(-1)?.candidate_id !== previous.candidate_id || previous.hypothesis_id !== candidate.hypothesis_id ||
+            previous.status !== 'FROZEN' || !sameCandidateSource(previous.source, candidate.source) ||
+            this.listExperiments(candidate.task_id).some(item => item.candidate_id === previous.candidate_id)) {
+          throw new Error('已保存候选与恢复检查点不一致或已有实验，请保留现场并核对原候选与实验。');
+        }
+        resolved = previous;
+      } else {
+        const parent = candidates.at(-1) ?? null;
+        if (candidate.parent_candidate_id !== (parent?.candidate_id ?? null) || candidate.sequence !== (parent?.sequence ?? 0) + 1) {
+          throw new Error('候选谱系在保存前已变化，请保留现场并重新核对。');
+        }
+      }
+      const currentId = workflow.candidate_id ?? null;
+      if (currentId !== resolved.candidate_id && currentId !== resolved.parent_candidate_id) {
+        throw new Error('工作流候选引用与检查点不一致，请保留现场并核对。');
+      }
+      if (!previous) this.createCandidate(candidate);
+      if (currentId !== resolved.candidate_id) {
+        this.saveOptimizationWorkflowJson(workflowId, JSON.stringify({ ...workflow, candidate_id: resolved.candidate_id, updated_at: new Date().toISOString() }));
+      }
+      return resolved;
+    });
+  }
+
+  attachOptimizationExperiment(workflowId: string, experiment: Experiment, intent: WorkflowExperimentIntent): Experiment {
+    return this.transaction(() => {
+      const json = this.getOptimizationWorkflowJson(workflowId);
+      const workflow = json ? JSON.parse(json) as OptimizationWorkflowRecord : null;
+      const task = this.getOptimizationTask(experiment.task_id);
+      const candidate = this.getCandidate(experiment.candidate_id);
+      if (!workflow || workflow.optimization_task_id !== experiment.task_id || workflow.status !== 'GENERATING' ||
+          workflow.candidate_id !== experiment.candidate_id || !task || task.workflow_id !== workflowId || task.status !== 'RUNNING' ||
+          !candidate || candidate.task_id !== experiment.task_id || intent.schema_version !== 1 ||
+          !/^experiment:[A-Za-z0-9_-]{1,128}$/.test(intent.experiment_id) || !Number.isSafeInteger(intent.round) || intent.round < 1 ||
+          !['FORMAL_EVALUATION', 'REVALIDATION'].includes(intent.type) || experiment.experiment_id !== intent.experiment_id ||
+          experiment.candidate_id !== intent.candidate_id || experiment.type !== intent.type ||
+          (intent.type === 'REVALIDATION' && !workflow.experiment_id) ||
+          !isDeepStrictEqual(experiment.declared_context, { ...task.declared_context, workflow_experiment_intent: intent,
+            ...(intent.type === 'REVALIDATION' ? { revalidation_of: workflow.experiment_id } : {}) }) ||
+          !task.evaluator || !isDeepStrictEqual(experiment.evaluator, task.evaluator) ||
+          !isDeepStrictEqual(experiment.baseline, task.performance_baseline ?? task.source_baseline) ||
+          !['PENDING', 'RUNNING'].includes(experiment.status) || experiment.validity !== 'UNKNOWN' || experiment.failure_category !== null ||
+          experiment.observed_context !== null || experiment.ended_at !== null || experiment.evaluation !== null) {
+        throw new Error('实验创建意图与当前工作流、候选或阶段不匹配，请保留现场并核对。');
+      }
+      const unresolved = this.listExperiments(experiment.task_id).filter(item =>
+        ['PENDING', 'RUNNING', 'UNKNOWN'].includes(item.status) && item.experiment_id !== intent.experiment_id);
+      if (unresolved.length) throw new Error(`任务仍有未确认终态的原实验 ${unresolved[0].experiment_id}；请先核对原实验，系统不会自动新建或重发。`);
+      const existing = this.getExperiment(intent.experiment_id);
+      const reference = intent.type === 'FORMAL_EVALUATION' ? 'experiment_id' : 'revalidation_experiment_id';
+      if (existing) {
+        if (!isDeepStrictEqual(workflow.experiment_creation_intent, intent) || workflow[reference] !== intent.experiment_id ||
+            existing.task_id !== experiment.task_id || existing.candidate_id !== intent.candidate_id || existing.type !== intent.type ||
+            existing.status !== experiment.status || existing.validity !== 'UNKNOWN' || existing.failure_category !== null ||
+            existing.ended_at !== null || existing.evaluation !== null || existing.observed_context !== null ||
+            !isDeepStrictEqual(existing.evaluator, experiment.evaluator) || !isDeepStrictEqual(existing.baseline, experiment.baseline) ||
+            !isDeepStrictEqual(existing.declared_context, experiment.declared_context) ||
+            this.listCommandExecutions(existing.experiment_id).length || this.listMeasurements(existing.experiment_id).length) {
+          throw new Error(`原实验 ${intent.experiment_id} 的身份或执行状态无法安全确认；请保留现场并核对。`);
+        }
+        return existing;
+      }
+      if (workflow.experiment_creation_intent?.experiment_id === intent.experiment_id) {
+        throw new Error(`工作流引用的原实验 ${intent.experiment_id} 缺失，请保留现场并核对。`);
+      }
+      this.createExperiment(experiment);
+      this.saveOptimizationWorkflowJson(workflowId, JSON.stringify({ ...workflow, [reference]: intent.experiment_id,
+        experiment_creation_intent: structuredClone(intent), updated_at: new Date().toISOString() }));
+      return experiment;
+    });
+  }
+
+  authorizeLegacySourceContinuation(expectedWorkflowJson: string, workflow: OptimizationWorkflowRecord): void {
+    const previous = JSON.parse(expectedWorkflowJson) as OptimizationWorkflowRecord;
+    const authorization = workflow.source_scope_authorization;
+    if (!authorization || authorization.kind !== 'CONTINUATION' || workflow.status !== 'GENERATING' ||
+        previous.workflow_id !== workflow.workflow_id || previous.optimization_task_id !== workflow.optimization_task_id ||
+        previous.source_scope_authorization ||
+        authorization.previous_candidate_id !== (previous.candidate_id ?? null)) throw new Error('历史源码任务授权状态不匹配。');
+    this.transaction(() => {
+      if (this.getOptimizationWorkflowJson(previous.workflow_id) !== expectedWorkflowJson) throw new Error('任务状态已改变，请刷新后重新授权。');
+      const task = previous.optimization_task_id ? this.getOptimizationTask(previous.optimization_task_id) : null;
+      if (!task || task.workflow_id !== previous.workflow_id || task.library_package ||
+          (previous.verification_mode === 'source_only') !== (task.target.scope.verification_mode === 'source_only') ||
+          task.target.scope.candidate_scope || task.declared_context.source_scope_authorization) throw new Error('历史源码任务的领域授权状态不匹配。');
+      this.saveOptimizationTask({ ...task, declared_context: { ...task.declared_context, source_scope_authorization: structuredClone(authorization) }, updated_at: workflow.updated_at });
+      this.saveOptimizationWorkflowJson(workflow.workflow_id, JSON.stringify(workflow));
+    });
+  }
+
+  finishOptimizationWorkflow(workflowId: string, taskId: string, patch: WorkflowExecutionOutcomePatch): void {
+    this.transaction(() => {
+      const json = this.getOptimizationWorkflowJson(workflowId);
+      const workflow = json ? JSON.parse(json) as OptimizationWorkflowRecord : null;
+      const task = this.getOptimizationTask(taskId);
+      if (!workflow || workflow.workflow_id !== workflowId || workflow.optimization_task_id !== taskId ||
+          !task || (task.workflow_id !== null && task.workflow_id !== workflowId)) {
+        throw new Error('optimization execution task or workflow identity mismatch');
+      }
+      if (!['CREATED', 'GENERATING'].includes(workflow.status)) throw new Error('optimization workflow is no longer running');
+      if (workflow.candidate_id) {
+        const candidate = this.getCandidate(workflow.candidate_id);
+        if (!candidate || candidate.task_id !== taskId ||
+            (patch.candidate_commit !== undefined && patch.candidate_commit !== candidate.source.commit) ||
+            (patch.candidate_tree !== undefined && patch.candidate_tree !== candidate.source.tree)) {
+          throw new Error('optimization execution candidate identity mismatch');
+        }
+      }
+      const timestamp = new Date().toISOString();
+      this.saveOptimizationTask({ ...task, status: taskStatusForExecutionOutcome(patch.status), updated_at: timestamp });
+      this.saveOptimizationWorkflowJson(workflowId, JSON.stringify({ ...workflow, ...patch, updated_at: timestamp }));
+    });
+  }
+
+  recordWorkflowPersistenceFailure(workflowId: string, taskId: string, message: string): boolean {
+    return this.transaction(() => {
+      const json = this.getOptimizationWorkflowJson(workflowId);
+      const workflow = json ? JSON.parse(json) as OptimizationWorkflowRecord : null;
+      if (!workflow || workflow.workflow_id !== workflowId || workflow.optimization_task_id !== taskId ||
+          !['CREATED', 'GENERATING'].includes(workflow.status)) return false;
+      this.saveOptimizationWorkflowJson(workflowId, JSON.stringify({ ...workflow, error: message,
+        progress: { phase: 'PERSISTENCE_ERROR', last_event: message }, updated_at: new Date().toISOString() }));
+      return true;
+    });
+  }
+
+  saveRecoveredWorkflow(workflowId: string, workflowJson: string, task: OptimizationTask | null): void {
+    this.transaction(() => {
+      if (task) {
+        if ((task.workflow_id !== null && task.workflow_id !== workflowId) || task.status !== 'INTERRUPTED') {
+          throw new Error('recovered task identity or status mismatch');
+        }
+        this.saveOptimizationTask(task);
+      }
+      this.saveOptimizationWorkflowJson(workflowId, workflowJson);
+    });
+  }
+
+  createReproductionExperiment(experiment: Experiment, expectedWorkflowJson: string, workflowJson: string): void {
+    const before = JSON.parse(expectedWorkflowJson) as OptimizationWorkflowRecord;
+    const after = JSON.parse(workflowJson) as OptimizationWorkflowRecord;
+    if (before.workflow_id !== after.workflow_id || before.optimization_task_id !== experiment.task_id ||
+        before.candidate_id !== experiment.candidate_id || after.optimization_task_id !== experiment.task_id ||
+        (before.reproduction && ['PREPARING', 'RUNNING', 'UNKNOWN'].includes(before.reproduction.status)) ||
+        after.candidate_id !== experiment.candidate_id || after.reproduction?.experiment_id !== experiment.experiment_id ||
+        after.reproduction.status !== 'PREPARING' || experiment.type !== 'REVALIDATION' || experiment.status !== 'PENDING' ||
+        experiment.declared_context.purpose !== 'DELIVERY_REPRODUCTION' ||
+        experiment.declared_context.reproduction_of !== after.reproduction.original_experiment_id) {
+      throw new Error('reproduction experiment identity or status mismatch');
+    }
+    this.transaction(() => {
+      if (this.getOptimizationWorkflowJson(before.workflow_id) !== expectedWorkflowJson) {
+        throw new Error('任务状态已变化，请刷新后重新复现；原实验记录已保留。');
+      }
+      const pending = this.db.prepare(`SELECT experiment_id FROM optimization_experiments
+        WHERE task_id = ? AND candidate_id = ? AND status IN ('PENDING', 'RUNNING', 'UNKNOWN') LIMIT 1`)
+        .get(experiment.task_id, experiment.candidate_id) as { experiment_id: string } | undefined;
+      if (pending) throw new Error(`当前候选仍有未确认终态的实验 ${pending.experiment_id}，请先核对原作业。`);
+      this.createExperiment(experiment);
+      this.saveOptimizationWorkflowJson(before.workflow_id, workflowJson);
+    });
+  }
+
+  claimReproductionSubmission(workflowId: string, expected: Experiment, plan: Record<string, unknown>, remoteRoot: string, timestamp: string, runnerStoreInstanceId?: string): void {
+    this.transaction(() => {
+      const workflowJson = this.getOptimizationWorkflowJson(workflowId);
+      const workflow = workflowJson ? JSON.parse(workflowJson) as OptimizationWorkflowRecord : null;
+      const current = this.getExperiment(expected.experiment_id);
+      if (!current || !isDeepStrictEqual(current, expected) || current.status !== 'PENDING' || current.started_at !== null ||
+          current.ended_at !== null || current.declared_context.purpose !== 'DELIVERY_REPRODUCTION' ||
+          current.declared_context.runner_execution_plan || current.declared_context.reproduction_submission_intent ||
+          workflow?.optimization_task_id !== current.task_id || workflow.candidate_id !== current.candidate_id ||
+          workflow.reproduction?.experiment_id !== current.experiment_id ||
+          workflow.reproduction.cancel_requested === true ||
+          !['PREPARING', 'RUNNING', 'UNKNOWN'].includes(workflow.reproduction.status) ||
+          this.listCommandExecutions(current.experiment_id).length || this.listMeasurements(current.experiment_id).length) {
+        throw new Error('复现实验状态已变化或无法证明尚未提交，请核对原实验。');
+      }
+      this.saveExperiment({ ...current, updated_at: timestamp, declared_context: { ...current.declared_context,
+        runner_execution_plan: structuredClone(plan), ...(runnerStoreInstanceId ? { runner_store_instance_id: runnerStoreInstanceId } : {}),
+        reproduction_submission_intent: { schema_version: 1, experiment_id: current.experiment_id, recorded_at: timestamp } } });
+      workflow.reproduction.remote_root = remoteRoot;
+      workflow.reproduction.updated_at = timestamp;
+      workflow.updated_at = timestamp;
+      this.saveOptimizationWorkflowJson(workflowId, JSON.stringify(workflow));
+    });
+  }
+
+  updateReproduction(workflowId: string, experimentId: string, patch: Partial<Omit<NonNullable<OptimizationWorkflowRecord['reproduction']>, 'experiment_id'>>): boolean {
+    return this.transaction(() => {
+      const json = this.getOptimizationWorkflowJson(workflowId);
+      const workflow = json ? JSON.parse(json) as OptimizationWorkflowRecord : null;
+      const reproduction = workflow?.reproduction;
+      if (!workflow || !reproduction || reproduction.experiment_id !== experimentId ||
+          !['PREPARING', 'RUNNING', 'UNKNOWN'].includes(reproduction.status)) return false;
+      const timestamp = new Date().toISOString();
+      workflow.reproduction = { ...reproduction, ...patch, updated_at: timestamp };
+      workflow.updated_at = timestamp;
+      this.saveOptimizationWorkflowJson(workflowId, JSON.stringify(workflow));
+      return true;
+    });
   }
 
   saveCompletedDelivery(workflowId: string, workflowJson: string, task: OptimizationTask | null): void {
@@ -297,6 +594,19 @@ export class SqliteTaskStore implements TaskStore {
     return rows.map(row => row.workflow_json);
   }
 
+  listRecoverableWorkflowJson(): string[] {
+    const rows = this.db.prepare(`SELECT workflow.workflow_json FROM optimization_workflows AS workflow
+      LEFT JOIN optimization_tasks AS task ON task.task_id = json_extract(workflow.workflow_json, '$.optimization_task_id')
+        AND (task.workflow_id IS NULL OR task.workflow_id = workflow.workflow_id)
+      WHERE json_extract(workflow.workflow_json, '$.status') = 'GENERATING'
+         OR (json_extract(workflow.workflow_json, '$.status') = 'CREATED'
+             AND (json_type(workflow.workflow_json, '$.agent_session') = 'object' OR task.status = 'RUNNING'))
+         OR (json_extract(workflow.workflow_json, '$.status') = 'INTERRUPTED' AND task.status IN ('CREATED', 'RUNNING'))
+         OR json_extract(workflow.workflow_json, '$.reproduction.status') IN ('PREPARING', 'RUNNING')
+      ORDER BY workflow.updated_at, workflow.workflow_id`).all() as Array<{ workflow_json: string }>;
+    return rows.map(row => row.workflow_json);
+  }
+
   listPendingDeliveryWorkflowIds(): string[] {
     const rows = this.db.prepare(`SELECT workflow_id FROM optimization_workflows
       WHERE json_extract(workflow_json, '$.delivery_operation.status') IN ('PREPARING', 'PREPARED', 'APPLYING', 'WAITING', 'NEEDS_ATTENTION')
@@ -307,8 +617,26 @@ export class SqliteTaskStore implements TaskStore {
   }
 
   getOptimizationWorkflowByRequestId(requestId: string): string | null {
-    const row = this.db.prepare("SELECT workflow_json FROM optimization_workflows WHERE json_extract(workflow_json, '$.request_id') = ? LIMIT 1").get(requestId) as { workflow_json: string } | undefined;
-    return row?.workflow_json ?? null;
+    const rows = this.db.prepare("SELECT workflow_json FROM optimization_workflows WHERE json_extract(workflow_json, '$.request_id') = ? LIMIT 2").all(requestId) as Array<{ workflow_json: string }>;
+    if (rows.length > 1) throw new OptimizationIntakeAmbiguousError();
+    return rows[0]?.workflow_json ?? null;
+  }
+
+  getOptimizationIntakeStatus(requestId: string): OptimizationIntakeStatus {
+    const json = this.getOptimizationWorkflowByRequestId(requestId);
+    const closed = this.db.prepare('SELECT 1 FROM optimization_intake_closures WHERE request_id = ?').get(requestId);
+    if (json && closed) throw new OptimizationIntakeAmbiguousError();
+    if (json) return { status: 'CREATED', workflow_id: (JSON.parse(json) as OptimizationWorkflowRecord).workflow_id };
+    return closed ? { status: 'CLOSED' } : { status: 'NOT_FOUND' };
+  }
+
+  closeOptimizationIntake(requestId: string): Exclude<OptimizationIntakeStatus, { status: 'NOT_FOUND' }> {
+    return this.transaction(() => {
+      const current = this.getOptimizationIntakeStatus(requestId);
+      if (current.status !== 'NOT_FOUND') return current;
+      this.db.prepare('INSERT INTO optimization_intake_closures (request_id, closed_at) VALUES (?, ?)').run(requestId, new Date().toISOString());
+      return { status: 'CLOSED' };
+    });
   }
 
   listProjects(): ProjectRecord[] {
@@ -446,23 +774,16 @@ export class SqliteTaskStore implements TaskStore {
       .run(JSON.stringify({ ...hypothesis, status: 'ABANDONED', abandonment: { reason, recorded_at: recordedAt }, updated_at: recordedAt }), recordedAt, hypothesisId);
   }
 
-  appendHypothesisOutcome(outcome: HypothesisOutcome): void {
-    this.transaction(() => {
-      const hypothesis = this.getHypothesis(outcome.hypothesis_id);
-      const candidate = this.getCandidate(outcome.candidate_id);
-      const experiment = this.getExperiment(outcome.experiment_id);
-      if (!hypothesis || hypothesis.task_id !== outcome.task_id || candidate?.task_id !== outcome.task_id || candidate.hypothesis_id !== hypothesis.hypothesis_id || experiment?.candidate_id !== candidate.candidate_id || experiment.task_id !== outcome.task_id) throw new Error('Hypothesis outcome identity mismatch');
-      if (!['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(experiment.status)) throw new Error('Hypothesis outcome requires a completed Experiment');
-      const existing = this.readJsonRecord<HypothesisOutcome>('SELECT record_json FROM optimization_hypothesis_outcomes WHERE experiment_id = ?', outcome.experiment_id);
-      if (existing) {
-        if (JSON.stringify({ ...existing, recorded_at: outcome.recorded_at }) !== JSON.stringify(outcome)) throw new Error('Hypothesis outcome cannot change after recording');
-        return;
-      }
-      this.db.prepare('INSERT INTO optimization_hypothesis_outcomes (outcome_id, hypothesis_id, task_id, candidate_id, experiment_id, record_json, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-        .run(outcome.outcome_id, outcome.hypothesis_id, outcome.task_id, outcome.candidate_id, outcome.experiment_id, JSON.stringify(outcome), outcome.recorded_at);
-      this.db.prepare('UPDATE optimization_hypotheses SET record_json = ?, updated_at = ? WHERE hypothesis_id = ?')
-        .run(JSON.stringify({ ...hypothesis, status: hypothesis.status === 'ABANDONED' ? 'ABANDONED' : outcome.status, updated_at: outcome.recorded_at }), outcome.recorded_at, hypothesis.hypothesis_id);
-    });
+  private appendHypothesisOutcome(outcome: HypothesisOutcome): void {
+    const hypothesis = this.getHypothesis(outcome.hypothesis_id);
+    const candidate = this.getCandidate(outcome.candidate_id);
+    const experiment = this.getExperiment(outcome.experiment_id);
+    if (!hypothesis || hypothesis.task_id !== outcome.task_id || candidate?.task_id !== outcome.task_id || candidate.hypothesis_id !== hypothesis.hypothesis_id || experiment?.candidate_id !== candidate.candidate_id || experiment.task_id !== outcome.task_id) throw new Error('Hypothesis outcome identity mismatch');
+    if (!['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(experiment.status)) throw new Error('Hypothesis outcome requires a completed Experiment');
+    this.db.prepare('INSERT INTO optimization_hypothesis_outcomes (outcome_id, hypothesis_id, task_id, candidate_id, experiment_id, record_json, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(outcome.outcome_id, outcome.hypothesis_id, outcome.task_id, outcome.candidate_id, outcome.experiment_id, JSON.stringify(outcome), outcome.recorded_at);
+    this.db.prepare('UPDATE optimization_hypotheses SET record_json = ?, updated_at = ? WHERE hypothesis_id = ?')
+      .run(JSON.stringify({ ...hypothesis, status: hypothesis.status === 'ABANDONED' ? 'ABANDONED' : outcome.status, updated_at: outcome.recorded_at }), outcome.recorded_at, hypothesis.hypothesis_id);
   }
 
   listHypothesisOutcomes(taskId: string): HypothesisOutcome[] {
@@ -486,8 +807,101 @@ export class SqliteTaskStore implements TaskStore {
     if (Number(result.changes) !== 1) throw new Error(`optimization experiment '${experiment.experiment_id}' not found`);
   }
 
+  saveExperimentIfCurrent(expected: Experiment, next: Experiment): void {
+    this.transaction(() => {
+      const current = this.getExperiment(expected.experiment_id);
+      if (!current || !isDeepStrictEqual(current, expected)) throw new ExperimentStateChangedError(expected.experiment_id);
+      if (next.experiment_id !== expected.experiment_id || next.task_id !== expected.task_id ||
+          next.candidate_id !== expected.candidate_id || next.type !== expected.type) throw new Error('实验身份不一致。');
+      this.saveExperiment(next);
+    });
+  }
+
+  commitExperimentResult(expected: Experiment, next: Experiment, outcome: HypothesisOutcome | null, localFacts?: LocalExperimentFacts): Experiment {
+    return this.transaction(() => {
+      const current = this.getExperiment(expected.experiment_id);
+      if (!current || !isDeepStrictEqual(current, expected)) throw new Error('实验状态已改变，请重新核对原实验后恢复。');
+      if (next.experiment_id !== current.experiment_id || next.task_id !== current.task_id ||
+          next.candidate_id !== current.candidate_id || next.type !== current.type) {
+        throw new Error('实验评价与原实验身份不一致。');
+      }
+      if (['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(current.status) && next.status !== current.status) {
+        throw new Error('不能更改已确认的实验终态。');
+      }
+      if (!isDeepStrictEqual(next.runner_terminal_facts, current.runner_terminal_facts) ||
+          (current.observed_context && !isDeepStrictEqual(next.observed_context, current.observed_context))) {
+        throw new Error('实验评价不能覆盖 Runner 的原始终态事实。');
+      }
+      if (['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(current.status) && current.evaluation &&
+          (!isDeepStrictEqual(current.evaluation, next.evaluation) || current.validity !== next.validity || current.failure_category !== next.failure_category)) {
+        throw new Error('已记录的实验评价或假设结果不一致，请保留原记录并核对。');
+      }
+      if (localFacts) {
+        if (this.listCommandExecutions(current.experiment_id).length || this.listMeasurements(current.experiment_id).length) {
+          throw new Error('原本地实验已有命令或测量记录，无法确认是否完整；请保留原记录并人工核对。');
+        }
+        if (localFacts.commands.some((command, index) => command.experiment_id !== current.experiment_id || command.sequence !== index) ||
+            localFacts.measurements.some(measurement => measurement.experiment_id !== current.experiment_id)) {
+          throw new Error('本地实验事实与原实验身份不一致。');
+        }
+      }
+      const unchanged = isDeepStrictEqual({ ...current, updated_at: next.updated_at }, next);
+      if (outcome) {
+        if (outcome.experiment_id !== next.experiment_id || outcome.task_id !== next.task_id || outcome.candidate_id !== next.candidate_id) {
+          throw new Error('假设结果与原实验身份不一致。');
+        }
+        const existing = this.readJsonRecord<HypothesisOutcome>('SELECT record_json FROM optimization_hypothesis_outcomes WHERE experiment_id = ?', next.experiment_id);
+        if (existing) {
+          if (!isDeepStrictEqual({ ...existing, recorded_at: outcome.recorded_at }, outcome) || !unchanged) {
+            throw new Error('已记录的实验评价或假设结果不一致，请保留原记录并核对。');
+          }
+          return current;
+        }
+        if (unchanged) {
+          this.appendHypothesisOutcome(outcome);
+          return current;
+        }
+      } else if (unchanged) {
+        return current;
+      }
+      if (localFacts) {
+        for (const command of localFacts.commands) this.appendCommandExecution(command);
+        for (const measurement of localFacts.measurements) this.appendMeasurement(measurement);
+      }
+      this.saveExperiment(next);
+      if (outcome) this.appendHypothesisOutcome(outcome);
+      return next;
+    });
+  }
+
   getExperiment(experimentId: string): Experiment | null {
     return this.readJsonRecord<Experiment>('SELECT record_json FROM optimization_experiments WHERE experiment_id = ?', experimentId);
+  }
+
+  readExperimentReviewSnapshot(workflowId: string, experimentId: string): {
+    workflow: OptimizationWorkflowRecord; task: OptimizationTask; candidate: Candidate | null; experiment: Experiment; measurements: Measurement[];
+  } | null {
+    // One SQLite read transaction prevents mixing an Experiment state with rows
+    // committed after it. Runner synchronization and the testpack file have
+    // separate lifetimes and are deliberately not claimed as atomic here.
+    this.db.exec('BEGIN');
+    try {
+      const raw = this.getOptimizationWorkflowJson(workflowId);
+      const workflow = raw ? JSON.parse(raw) as OptimizationWorkflowRecord : null;
+      const task = workflow?.optimization_task_id ? this.getOptimizationTask(workflow.optimization_task_id) : null;
+      const experiment = this.getExperiment(experimentId);
+      if (!workflow || workflow.workflow_id !== workflowId || !task || task.workflow_id !== workflowId ||
+          !experiment || experiment.task_id !== task.task_id) {
+        this.db.exec('COMMIT'); return null;
+      }
+      const size = this.db.prepare(`SELECT COUNT(*) AS count, COALESCE(SUM(length(CAST(record_json AS BLOB))), 0) AS bytes
+        FROM optimization_measurements WHERE experiment_id = ?`).get(experimentId) as { count: number; bytes: number };
+      if (size.count > 20_000 || size.bytes > 32 * 1024 * 1024) throw new Error('实验测量超过单次诊断导出的数量或大小上限；原记录未修改。');
+      const measurements = this.readJsonRecords<Measurement>('SELECT record_json FROM optimization_measurements WHERE experiment_id = ? ORDER BY rowid', experimentId);
+      const candidate = this.getCandidate(experiment.candidate_id);
+      this.db.exec('COMMIT');
+      return { workflow, task, candidate, experiment, measurements };
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
 
   listExperiments(taskId: string): Experiment[] {

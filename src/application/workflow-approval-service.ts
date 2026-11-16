@@ -6,20 +6,31 @@ import type { CandidateVerificationSummary } from '../contracts/candidate-verifi
 import type { WorkflowEvidenceSnapshot } from '../contracts/optimization-approval.js';
 import type { Candidate, OptimizationTask, Experiment, Measurement } from '../contracts/optimization-domain.js';
 import type { LoadedFormalEvaluatorBundle } from '../contracts/formal-evaluator.js';
-import type { FrozenValidationTestpack } from '../contracts/validation-testpack.js';
+import type { FrozenValidationTestpack, ValidationTestpack } from '../contracts/validation-testpack.js';
 import type { TaskStore } from '../storage/task-store.js';
 import type { OptimizationWorkflowStore } from '../workflow/optimization-workflow.js';
 import { assessCandidateVerification } from '../core/candidate-verification.js';
+import { hasCurrentApprovalStatistics } from '../core/approval-statistics.js';
 import { OptimizationRuntime } from '../core/optimization-runtime.js';
 import { listFormalEvaluatorFiles, loadFormalEvaluatorBundle } from '../evaluator/formal-evaluator.js';
+import { validateFormalTestpackCompatibility } from '../evaluator/testpack-compatibility.js';
+import { assertGeneratedHarnessResolution } from '../evaluator/generated-harness-compatibility.js';
 import { readFrozenValidationTestpack } from '../testpack/validation-freeze.js';
 import { freezeEvidenceFiles } from '../workspace/freeze-evidence.js';
 import { verifyFrozenEvidenceArtifact } from '../workspace/frozen-evidence.js';
+import { assertPerformanceEvidenceConsistent } from './workflow-evidence-performance.js';
+import { assertMeasurementTrace } from './workflow-evidence-measurements.js';
 
 const jsonBytes = (value: unknown) => Buffer.from(JSON.stringify(value, null, 2) + '\n');
 
+function requireCurrentApprovalStatistics(testpack: ValidationTestpack, first: Experiment, repeated: Experiment): void {
+  if (!testpack.performance.statistics || !hasCurrentApprovalStatistics(first) || !hasCurrentApprovalStatistics(repeated)) {
+    throw new Error('当前记录采用旧版点估计或缺少有效统计区间，不能作为新的正式批准依据。请确认新版测试方案，创建绑定该方案的新任务，并重新执行正式实验与独立复验；原结果和历史批准会保留。');
+  }
+}
+
 /** Check persisted facts again: a completed Runner result may have been only partly synchronized. */
-function assertRawEvidenceComplete(experiment: Experiment, rows: readonly Measurement[], bundle: LoadedFormalEvaluatorBundle): void {
+function assertRawEvidenceComplete(experiment: Experiment, rows: readonly Measurement[], bundle: LoadedFormalEvaluatorBundle, testpack: ValidationTestpack): void {
   const fail = (detail: string): never => {
     throw new Error(`正式实验或复验缺少完整的原始正确性记录、基线或候选性能样本：${detail}。请核对实验记录并重新同步。`);
   };
@@ -28,6 +39,8 @@ function assertRawEvidenceComplete(experiment: Experiment, rows: readonly Measur
     && row.evaluator.digest === experiment.evaluator.digest;
   const coverage = experiment.evaluation?.correctness_coverage;
   const correctness = rows.filter(row => row.kind === 'CORRECTNESS_CASE');
+  try { validateFormalTestpackCompatibility(testpack, bundle); }
+  catch (error) { fail(`${experiment.type} 的冻结测试方案与评价器不一致：${(error as Error).message}`); }
   if (!coverage || correctness.length !== coverage.planned || correctness.some(row => row.role !== 'EVALUATOR'
     || row.sample_index !== null || row.validity !== 'VALID' || (row.value !== true && row.value !== 'PASS') || !sameEvaluator(row))) {
     fail(`${experiment.type} 的正确性记录数量、状态或评价器身份不一致`);
@@ -130,10 +143,15 @@ export class WorkflowApprovalService {
       return workflow.review_evidence;
     }
     const inspected = this.runtime.inspectCandidateApproval(input);
+    assertGeneratedHarnessResolution(inspected.evaluatorBundle);
+    requireCurrentApprovalStatistics(frozen.testpack, inspected.first, inspected.repeated);
     const firstMeasurements = this.store.listMeasurements(inspected.first.experiment_id);
     const repeatedMeasurements = this.store.listMeasurements(inspected.repeated.experiment_id);
-    for (const [experiment, rows] of [[inspected.first, firstMeasurements], [inspected.repeated, repeatedMeasurements]] as const)
-      assertRawEvidenceComplete(experiment, rows, inspected.evaluatorBundle);
+    for (const [experiment, rows] of [[inspected.first, firstMeasurements], [inspected.repeated, repeatedMeasurements]] as const) {
+      assertRawEvidenceComplete(experiment, rows, inspected.evaluatorBundle, frozen.testpack);
+      assertPerformanceEvidenceConsistent(experiment, rows, frozen.testpack);
+      assertMeasurementTrace({ candidate, experiment, rows, commands: this.store.listCommandExecutions(experiment.experiment_id), bundle: inspected.evaluatorBundle });
+    }
     const previous = workflow.review_evidence;
     if (previous && previous.candidate_id === candidate.candidate_id && previous.candidate_commit === candidate.source.commit
       && previous.first_formal_experiment_id === inspected.first.experiment_id && previous.revalidation_experiment_id === inspected.repeated.experiment_id) {
@@ -189,11 +207,22 @@ export class WorkflowApprovalService {
       || snapshot.candidate_commit !== facts.candidate.source.commit || snapshot.first_formal_experiment_id !== facts.verification.formal_experiment_id
       || snapshot.revalidation_experiment_id !== facts.verification.revalidation_experiment_id) throw new Error('冻结证据已变化，请重新准备并审阅。');
     const existingApproval = this.store.getCandidateApproval(facts.candidate.candidate_id);
+    const first = this.runtime.getExperiment(snapshot.first_formal_experiment_id);
+    const repeated = this.runtime.getExperiment(snapshot.revalidation_experiment_id);
+    if (!existingApproval) requireCurrentApprovalStatistics(facts.frozen.testpack, first, repeated);
     this.assertSnapshotMatches(snapshot, { task: facts.task, candidate: existingApproval?.candidate_before ?? facts.candidate,
-      first: this.runtime.getExperiment(snapshot.first_formal_experiment_id), repeated: this.runtime.getExperiment(snapshot.revalidation_experiment_id), frozen: facts.frozen });
+      first, repeated, frozen: facts.frozen });
     // The current qualification and the archived copy must both remain valid.
-    loadFormalEvaluatorBundle(facts.evaluatorRoot, { requireQualified: true,
+    const bundle = loadFormalEvaluatorBundle(facts.evaluatorRoot, { requireQualified: true,
       expected: { evaluatorId: facts.task.evaluator.id, version: facts.task.evaluator.version!, digest: facts.task.evaluator.digest! } });
+    if (!existingApproval) assertGeneratedHarnessResolution(bundle);
+    for (const experiment of [first, repeated]) {
+      const rows = this.store.listMeasurements(experiment.experiment_id);
+      assertRawEvidenceComplete(experiment, rows, bundle, facts.frozen.testpack);
+      assertPerformanceEvidenceConsistent(experiment, rows, facts.frozen.testpack);
+      if (!existingApproval) assertMeasurementTrace({ candidate: facts.candidate, experiment, rows,
+        commands: this.store.listCommandExecutions(experiment.experiment_id), bundle });
+    }
     const approval = this.runtime.approveCandidate({ taskId: facts.task.task_id, candidateId: facts.candidate.candidate_id,
       firstFormalExperimentId: snapshot.first_formal_experiment_id, revalidationExperimentId: snapshot.revalidation_experiment_id,
       evaluatorRoot: path.join(path.dirname(snapshot.artifact.manifest_path), 'evaluator'), evidence: snapshot.artifact,
@@ -229,8 +258,13 @@ export class WorkflowApprovalService {
       throw new Error('缺少批准记录关联的冻结证据，请核对原记录。');
     }
     this.assertSnapshotMatches(workflow.review_evidence, { task, candidate: approval.candidate_before, first, repeated, frozen: testpack });
-    loadFormalEvaluatorBundle(testpack.testpack.evaluator.root, { requireQualified: true,
+    const bundle = loadFormalEvaluatorBundle(testpack.testpack.evaluator.root, { requireQualified: true,
       expected: { evaluatorId: approval.evaluator_identity.id, version: approval.evaluator_identity.version!, digest: approval.evaluator_digest } });
+    for (const experiment of [first, repeated]) {
+      const rows = this.store.listMeasurements(experiment.experiment_id);
+      assertRawEvidenceComplete(experiment, rows, bundle, testpack.testpack);
+      assertPerformanceEvidenceConsistent(experiment, rows, testpack.testpack);
+    }
     return approval;
   }
 }

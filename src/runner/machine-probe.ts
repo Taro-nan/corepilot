@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { RunnerMachineInfo } from '../contracts/runner-rpc.js';
+import { probeArmRuntimeFeatures } from './arm-runtime-features.js';
 
 export function probeRunnerMachine(): RunnerMachineInfo {
   const cpus = os.cpus();
@@ -44,6 +45,7 @@ export function probeRunnerMachine(): RunnerMachineInfo {
     cpu_model: cpuModel,
     machine_identity_sha256: createHash('sha256').update(stableJson(identitySubject)).digest('hex'),
     node_runtime: process.version,
+    runtime_cpu_features: probeArmRuntimeFeatures(),
     cpu_identity: cpuIdentity,
     cpu_topology: cpuTopology,
     numa_summary: numaSummary,

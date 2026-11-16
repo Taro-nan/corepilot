@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { startRunnerHttpServer } from '../src/runner/http-server.js';
+import { SqliteRunnerStore } from '../src/runner/sqlite-runner-store.js';
 import { RunnerClient } from '../src/client/runner-client.js';
 import { OptimizationRuntime } from '../src/core/optimization-runtime.js';
 import { createCandidateWorkspace, checkpointCandidate } from '../src/workspace/candidate-workspace.js';
@@ -59,6 +60,11 @@ export async function prepareReproductionFixture(f: Awaited<ReturnType<typeof st
       ...createFormalEvaluatorSteps({ bundle, stagedEvaluatorRoot: evaluator.root, runtimeRoot: path.join(runnerRoot, 'original', 'runtime'),
         candidateArtifact: { artifactId: candidate.candidate_id, path: artifact, sha256: null }, baselineArtifact: { artifactId: 'fixture-baseline', path: baseline, sha256: baselineSha },
         correctnessTimeoutMs: 10000, performanceTimeoutMs: 10000, includePerformance: true })] };
+  const originalRunnerStore = new SqliteRunnerStore(path.join(runnerRoot, 'runner.sqlite'));
+  originalRunnerStore.init();
+  originalRunnerStore.createExecution({ ...plan, experiment: { ...experiment, status: 'SUCCEEDED', validity: 'VALID', ended_at: experiment.created_at },
+    current_step: null, cancel_requested: false, failure: null });
+  originalRunnerStore.close();
   f.store.saveExperiment({ ...experiment, status: 'SUCCEEDED', validity: 'VALID', ended_at: experiment.created_at,
     observed_context: { machine: machine.machine }, declared_context: { runner_execution_plan: plan } });
   const config = JSON.parse(fs.readFileSync(f.configPath, 'utf8'));

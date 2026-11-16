@@ -4,7 +4,7 @@ import type { TestingAsset } from '../../../src/contracts/testing';
 import type { CatalogItem } from '../Configuration';
 import { api, request } from '../api';
 
-interface TestingOptions { machines: ExecutionMachineSummary[]; assets: TestingAsset[]; catalog: CatalogItem[] }
+export interface TestingOptions { machines: ExecutionMachineSummary[]; assets: TestingAsset[]; catalog: CatalogItem[] }
 
 /** Reload choices when entering creation, including after editing a test plan. */
 export function useTestingOptions(active: boolean) {

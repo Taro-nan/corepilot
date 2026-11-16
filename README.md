@@ -4,6 +4,8 @@
 
 优化与测试可以分别使用：优化任务可选择“仅生成优化代码”，先得到待验证候选；测试任务独立比较源码分支或上传的库包。已有正式验证流程仍保留。操作及当前支持范围见[优化与独立测试](docs/guides/optimization-and-testing.md)。
 
+也可通过 [VS Code 扩展](extensions/vscode/README.md)连接已启动的服务，查看任务、报告和候选补丁；创建任务仍在网页完成。
+
 从交互配置到优化测试报告，先看 [使用指南](docs/guides/quickstart-report.md)。已有配置可以直接运行 `corepilot optimize --config corepilot.yaml --function <api> --performance --watch --output ./report`；交互工作台支持 `/validation`、`/check`、引导式 `/optimize` 和 `/workflow` 报告导出。
 
 新库从网页“构建与验证”开始：识别当前源码、确认构建命令、生成独立接入草稿，并逐项补齐测试、性能测量和基线。具体步骤见[新库接入配置](docs/guides/library-setup.md)。
@@ -13,6 +15,20 @@
 CorePilot 是面向 CPU 基础算法库的 Agent 性能工程工具。当前产品流程围绕 Library Package、Hypothesis、Candidate 和真实目标机实验展开：Agent 在独立工作树中调查源码，在 Package 允许的 scope 内修改文件，根据 Development/Formal feedback 迭代，并通过独立 Revalidation 和显式 Human Approval 固定结果。
 
 当前版本：`0.4.0`。Node.js 最低要求：`>=22.19.0`。
+
+## 从源码安装和启动
+
+准备 Git、ripgrep（命令 `rg`）、Node.js 22.19.0 或更高版本及 npm，并确保能够访问 npm 仓库。Agent 的源码搜索依赖 `rg`，安装后用 `rg --version` 检查其已加入 PATH；Ubuntu 可使用 `sudo apt-get install ripgrep`，Windows 可通过包管理器安装。从新克隆开始执行：
+
+```sh
+git clone https://github.com/Taro-nan/corepilot.git
+cd corepilot
+npm ci
+npm run build
+node dist/entry.js web --host 127.0.0.1 --port 4317 --data-dir ./corepilot-data
+```
+
+浏览器访问 `http://127.0.0.1:4317`；停止服务可在启动终端按 Ctrl+C。创建任务之前仍需按界面配置项目、模型与执行机器。完整开发测试需另外安装 Python 3 和 Playwright Chromium，命令及 Linux 依赖说明见[贡献指南](CONTRIBUTING.md)。这些离线测试不能替代目标机实验。
 
 产品与 npm 包统一使用 `corepilot`，命令为 `corepilot` 和 `corepilot-runner`，项目配置为 `corepilot.yaml`，用户设置与运行数据使用 `.corepilot/`，环境变量使用 `COREPILOT_*`。新生成的测试脚本使用 `COREPILOT_MEASUREMENT` 协议。已冻结测试包按各自清单读取，保持原始内容、摘要与资格记录不变。
 
@@ -67,7 +83,7 @@ output_dir: ./.corepilot/runs
 
 ```yaml
 target:
-  host: 10.31.31.65
+  host: 192.0.2.10  # 文档示例；替换为自己的机器地址
   username: root
   port: 22
   # 可选：不填写时使用 SSH Agent 或 OpenSSH 默认密钥
@@ -150,12 +166,14 @@ corepilot package init <repo-path> [--target <symbol>] [--config <corepilot.yaml
 ## 开发验证
 
 ```powershell
-npm install
+npm ci
 npm run --silent dev
 npm run typecheck
 npm run build
 npm run check:repo
 npm test
+npx playwright install chromium
+npm run test:web
 node scripts/package-cli.mjs
 node scripts/verify-cli-install.mjs
 git diff --check

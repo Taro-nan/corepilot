@@ -1,8 +1,9 @@
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { assertCandidateSourceScope } from '../library-package/candidate-scope.js';
 import type { AgentTool, PiAgentRuntimeResult } from '../agent/pi-agent-runtime.js';
 import { WorkspaceToolset, type WorkspaceToolOptions } from '../agent/workspace-tools.js';
-import { checkpointCandidate, createCandidateWorkspace, restoreCandidateWorkspace, type CandidateCheckpoint, type CandidateWorkspaceState } from '../workspace/candidate-workspace.js';
+import { candidateSourceChangesSinceBaseline, checkpointCandidate, createCandidateWorkspace, restoreCandidateWorkspace, type CandidateCheckpoint, type CandidateWorkspaceState } from '../workspace/candidate-workspace.js';
 import {
   evaluatePerformanceGate,
   parsePerformanceMeasurements,
@@ -19,16 +20,20 @@ import {
 } from '../workspace/validation-runner.js';
 import type { ValidationCommand } from '../contracts/validation-testpack.js';
 import type { PublicOptimizationPreflight } from './public-optimization.js';
-import { RemoteExperimentUnknownError, type RpcExperimentTransitionAdapter } from '../core/rpc-experiment-transition-adapter.js';
+import { RemoteExperimentCancelledError, RemoteExperimentUnknownError, RUNNER_UNKNOWN_ABORT, type RpcExperimentTransitionAdapter } from '../core/rpc-experiment-transition-adapter.js';
 import type { DevelopmentFindings, DevelopmentGateResult } from '../contracts/development-investigation.js';
 import type { CandidateEvaluationDecision, CandidateEvaluationFeedback } from '../contracts/candidate-evaluation-feedback.js';
 import { candidateEvaluationFeedback } from '../workspace/candidate-evaluation-feedback.js';
 import { candidateDecisionTool, hypothesisDecisionTool } from '../agent/candidate-feedback-tool.js';
+import { candidateHistoryTool } from '../agent/candidate-history-tool.js';
 import { hypothesisProposalTool, optimizationHistoryTool } from '../agent/hypothesis-tool.js';
 import { isValidationBlocked } from '../workspace/validation-outcome.js';
 import type { HypothesisProposal, OptimizationHypothesis, OptimizationReasoningHistory } from '../contracts/optimization-hypothesis.js';
+import type { WorkflowExperimentIntent } from '../contracts/workflow.js';
 
 export type PublicAgentWorkflowStatus = 'WAITING_APPROVAL' | 'PERFORMANCE_THRESHOLD_NOT_MET' | 'NO_CANDIDATE' | 'BUDGET_EXHAUSTED' | 'INTERRUPTED' | 'VALIDATION_BLOCKED' | 'FAILED' | 'CANCELLED';
+
+class LocalExperimentUnknownError extends Error {}
 
 export interface PublicAgentWorkflowCheckpoint {
   version: 1;
@@ -40,6 +45,8 @@ export interface PublicAgentWorkflowCheckpoint {
   checkpoint: CandidateCheckpoint | null;
   candidateId: string | null;
   activeExperimentId: string | null;
+  /** Saved before the application creates an Experiment, absent in older checkpoints. */
+  experimentIntent?: WorkflowExperimentIntent | null;
   activeHypothesisId: string | null;
   evaluatedHypothesisId: string | null;
   evaluationFeedback: CandidateEvaluationFeedback | null;
@@ -91,7 +98,7 @@ export interface PublicAgentLifecycleRecorder {
     checkpoint: CandidateCheckpoint;
     agent: PiAgentRuntimeResult;
   }): string | Promise<string>;
-  experimentStarted(input: { round: number; candidateId: string }): string | Promise<string>;
+  experimentStarted(input: { round: number; candidateId: string; intent: WorkflowExperimentIntent }): string | Promise<string>;
   experimentCompleted(input: {
     round: number;
     candidateId: string;
@@ -99,7 +106,7 @@ export interface PublicAgentLifecycleRecorder {
     validation: ValidationCycleResult;
     performance: PerformanceGateResult | null;
   }): void | Promise<void>;
-  revalidationStarted(input: { round: number; candidateId: string }): string | Promise<string>;
+  revalidationStarted(input: { round: number; candidateId: string; intent: WorkflowExperimentIntent }): string | Promise<string>;
   revalidationCompleted(input: {
     round: number;
     candidateId: string;
@@ -159,7 +166,7 @@ export function buildDomainAgentPrompt(preflight: PublicOptimizationPreflight): 
     operation: testpack.operation,
     data_type: testpack.data_type,
     entry_file: preflight.request.entry_file,
-    ...(preflight.libraryPackage ? { candidate_scope: preflight.libraryPackage.target.candidate_scope } : {}),
+    ...((preflight.libraryPackage?.target.candidate_scope ?? preflight.request.candidate_scope) ? { candidate_scope: preflight.libraryPackage?.target.candidate_scope ?? preflight.request.candidate_scope } : {}),
   };
   const validation = {
     evaluator: evaluator
@@ -217,6 +224,8 @@ export async function runPublicAgentWorkflow(input: {
   onProgress?: (progress: PublicAgentProgress) => void | Promise<void>;
   signal?: AbortSignal;
   resumeFrom?: PublicAgentWorkflowCheckpoint;
+  /** Reconcile the already-submitted experiment without starting another experiment. */
+  reconcileOnly?: boolean;
   saveCheckpoint?: (checkpoint: PublicAgentWorkflowCheckpoint) => void | Promise<void>;
 }): Promise<PublicAgentWorkflowResult> {
   const saved = input.resumeFrom;
@@ -228,6 +237,8 @@ export async function runPublicAgentWorkflow(input: {
     ...(input.sourceBranch ? { sourceBranch: input.sourceBranch } : {}),
   });
   const build = buildCommand(input.preflight, workspace.repository);
+  const sourceScope = input.preflight.libraryPackage?.target.candidate_scope ?? input.preflight.request.candidate_scope;
+  const checkScope = () => { if (sourceScope) assertCandidateSourceScope(sourceScope, candidateSourceChangesSinceBaseline(workspace)); };
   const formalRpc = input.preflight.runner?.mode === 'rpc';
   const development = input.createDevelopmentInvestigation?.(workspace);
   let evaluationFeedback = saved?.evaluationFeedback ?? null;
@@ -261,7 +272,7 @@ export async function runPublicAgentWorkflow(input: {
       },
     }),
     ...(development?.toolOptions ?? {}),
-    ...(input.preflight.libraryPackage ? { candidateSourceScope: input.preflight.libraryPackage.target.candidate_scope } : {}),
+    ...(sourceScope ? { candidateSourceScope: sourceScope } : {}),
     beforeSourceMutation: () => {
       const decision = decisions.at(-1) ?? (input.reasoning ? pendingDecision : null);
       if (evaluationFeedback && (!decision || decision.action === 'ABANDON')) throw new Error('record_candidate_decision must select REPAIR or NEW_HYPOTHESIS before modifying a failed Candidate');
@@ -278,7 +289,13 @@ export async function runPublicAgentWorkflow(input: {
   let remote: RemoteValidationSession | undefined;
   let agent = saved?.agent ?? null;
   let developmentGate = saved?.developmentGate ?? null;
-  let activeExperimentId = saved?.activeExperimentId ?? null;
+  // Reconciliation must never create an Experiment just because the checkpoint
+  // acknowledgement after the intent was lost. The caller has checked the
+  // intent against the already-persisted workflow and Experiment.
+  let activeExperimentId = saved?.activeExperimentId ?? (input.reconcileOnly ? saved?.experimentIntent?.experiment_id : null) ?? null;
+  let experimentIntent = saved?.experimentIntent ?? null;
+  let executionMayHaveStarted = false;
+  let resultAwaitingPersistence = false;
   let prompt = saved?.prompt ?? buildDomainAgentPrompt(input.preflight);
   let phase = saved?.phase ?? 'AGENT';
   let currentRound = saved?.round ?? 1;
@@ -287,9 +304,29 @@ export async function runPublicAgentWorkflow(input: {
     currentRound = nextRound;
     await input.saveCheckpoint?.({ version: 1, phase, round: currentRound, workspace, checkpoint, candidateId,
       ...(saved?.validationOnly ? { validationOnly: true } : {}),
-      activeExperimentId, activeHypothesisId, evaluatedHypothesisId, evaluationFeedback, pendingDecision,
+      activeExperimentId, experimentIntent, activeHypothesisId, evaluatedHypothesisId, evaluationFeedback, pendingDecision,
       pendingParentHypothesisId, developmentFindings: toolset.developmentFindings(), developmentGate,
       agent: agent ? { ...agent, messages: [] } : null, validation, performance, revalidation, prompt });
+  };
+  const startExperiment = async (type: WorkflowExperimentIntent['type'], round: number): Promise<string | null> => {
+    if (!input.lifecycle || !candidateId) return activeExperimentId;
+    if (experimentIntent && (experimentIntent.schema_version !== 1 || !/^experiment:[A-Za-z0-9_-]{1,128}$/.test(experimentIntent.experiment_id) ||
+        experimentIntent.candidate_id !== candidateId || experimentIntent.type !== type || experimentIntent.round !== round ||
+        (activeExperimentId !== null && activeExperimentId !== experimentIntent.experiment_id))) {
+      throw new Error('保存的实验创建意图与当前候选或阶段不一致，请保留现场并核对。');
+    }
+    if (activeExperimentId) return activeExperimentId;
+    if (!experimentIntent) {
+      experimentIntent = { schema_version: 1, experiment_id: `experiment:${randomUUID()}`, candidate_id: candidateId, type, round };
+      // The intent is durable before the Control database creates the Experiment;
+      // execution cannot start before a second checkpoint records its ID.
+      await capture(type === 'FORMAL_EVALUATION' ? 'VALIDATION' : 'REVALIDATION');
+    }
+    const id = type === 'FORMAL_EVALUATION'
+      ? await input.lifecycle.experimentStarted({ round, candidateId, intent: experimentIntent })
+      : await input.lifecycle.revalidationStarted({ round, candidateId, intent: experimentIntent });
+    if (id !== experimentIntent.experiment_id) throw new Error('实验创建结果与固定意图不一致，请保留现场并核对。');
+    return id;
   };
   if (saved?.developmentFindings) toolset.restoreDevelopmentFindings(saved.developmentFindings);
   let evaluatedThisContinuation = saved && !['AGENT', 'CHECKPOINT'].includes(saved.phase) ? 1 : 0;
@@ -321,6 +358,7 @@ export async function runPublicAgentWorkflow(input: {
       currentRound = round;
       input.signal?.throwIfAborted();
       if (phase === 'AGENT') {
+        checkScope();
         if (evaluationFeedback && validation) {
           const stopped = await stopValidation(validation, evaluationFeedback);
           if (stopped) return stopped;
@@ -342,6 +380,7 @@ export async function runPublicAgentWorkflow(input: {
         let roundPrompt = prompt;
         if (input.reasoning) {
           roundTools.push(optimizationHistoryTool(() => input.reasoning!.history()));
+          roundTools.push(candidateHistoryTool(workspace, () => input.reasoning!.history()));
           roundTools.push(hypothesisProposalTool(activeHypothesisId, async proposal => {
             if (proposedThisRound) throw new Error('one Hypothesis proposal is allowed per investigation round');
             if (activeHypothesisId && (decisions.at(-1) ?? pendingDecision)?.action !== 'NEW_HYPOTHESIS') throw new Error('REPAIR reuses its Hypothesis; choose NEW_HYPOTHESIS before replacing it');
@@ -352,7 +391,7 @@ export async function runPublicAgentWorkflow(input: {
             return hypothesis;
           }));
           const history = await input.reasoning.history();
-          roundPrompt += `\nRecent Optimization Reasoning History:\n${JSON.stringify({ ...history, hypotheses: history.hypotheses.slice(-6) })}\nActive hypothesis_id: ${activeHypothesisId ?? 'NONE'}. Persist a structured Hypothesis before the first source mutation. REPAIR keeps its Hypothesis; NEW_HYPOTHESIS records a child. Experimental support is not Human Approval.\n${pendingDecision ? JSON.stringify({ pending_decision: pendingDecision }) : ''}`;
+          roundPrompt += `\nRecent Optimization Reasoning History:\n${JSON.stringify({ ...history, hypotheses: history.hypotheses.slice(-6) })}\nActive hypothesis_id: ${activeHypothesisId ?? 'NONE'}. Persist a structured Hypothesis before the first source mutation. REPAIR keeps its Hypothesis; NEW_HYPOTHESIS records a child. Experimental support is not Human Approval. After editing and before submitting, use inspect_candidate_history to check for a previously recorded source tree and consider the referenced evidence. This is a clue only: source, binaries and conditions must still be verified; retesting and independent revalidation remain available.\n${pendingDecision ? JSON.stringify({ pending_decision: pendingDecision }) : ''}`;
         }
         await capture('AGENT');
         agent = await input.runAgent(roundTools.map(tool => ({ ...tool, execute: async (...args) => {
@@ -395,7 +434,7 @@ export async function runPublicAgentWorkflow(input: {
             await input.onProgress?.({ phase: 'PERFORMANCE_THRESHOLD_NOT_MET', round: round - 1, workspace, checkpoint, validation, performance, revalidation, last_event: 'agent stopped without proposing another source mutation' });
           return { status: checkpoint ? 'PERFORMANCE_THRESHOLD_NOT_MET' : 'NO_CANDIDATE', rounds: round - 1, workspace, checkpoint, validation, performance, revalidation, agent, development_gate: developmentGate, error: null };
           }
-          return { status: input.signal?.aborted ? input.signal.reason === 'backend shutting down' ? 'INTERRUPTED' : 'CANCELLED' : 'FAILED', rounds: round, workspace, checkpoint, validation, performance, revalidation, agent, error: agent.error };
+          return { status: input.signal?.aborted ? input.signal.reason === 'backend shutting down' || input.signal.reason === RUNNER_UNKNOWN_ABORT ? 'INTERRUPTED' : 'CANCELLED' : 'FAILED', rounds: round, workspace, checkpoint, validation, performance, revalidation, agent, error: agent.error };
         }
         validation = null;
         performance = null;
@@ -408,8 +447,9 @@ export async function runPublicAgentWorkflow(input: {
       if (!agent) throw new Error('saved candidate evaluation is missing its Agent result');
 
       if (phase === 'CHECKPOINT') {
+        checkScope();
         checkpoint = checkpointCandidate(workspace, `corepilot candidate checkpoint round ${round}`);
-        if (input.preflight.libraryPackage) assertCandidateSourceScope(input.preflight.libraryPackage.target.candidate_scope, checkpoint.files.map((item) => item.path));
+        checkScope();
         candidateId = input.lifecycle
           ? await input.lifecycle.candidateCheckpointed({ round, workspace, checkpoint, agent })
           : null;
@@ -440,11 +480,14 @@ export async function runPublicAgentWorkflow(input: {
         await capture('VALIDATION');
       }
       if (phase === 'VALIDATION') {
-        activeExperimentId ??= candidateId && input.lifecycle
-          ? await input.lifecycle.experimentStarted({ round, candidateId })
-          : null;
+        activeExperimentId = await startExperiment('FORMAL_EVALUATION', round);
         await capture('VALIDATION');
         const experimentId = activeExperimentId;
+        const resumingOriginal = saved?.phase === 'VALIDATION' &&
+          (saved.activeExperimentId ?? (input.reconcileOnly ? saved.experimentIntent?.experiment_id : null)) === activeExperimentId;
+        if (activeExperimentId && resumingOriginal && !input.experimentExecution) {
+          throw new LocalExperimentUnknownError(`原实验 ${activeExperimentId} 的本地进程状态未确认，不能自动重新执行；请核对原实验。`);
+        }
         if (!input.experimentExecution && input.remote) {
           remote = await stageRemoteCandidate({
             workspace,
@@ -454,6 +497,7 @@ export async function runPublicAgentWorkflow(input: {
           });
         }
         await input.onProgress?.({ phase: 'CHECKPOINT_READY', round, workspace, checkpoint, last_event: 'candidate source checkpoint created' });
+        executionMayHaveStarted = true;
         validation = input.experimentExecution && activeExperimentId
           ? await input.experimentExecution.executeValidation({
               experimentId: activeExperimentId,
@@ -463,7 +507,7 @@ export async function runPublicAgentWorkflow(input: {
               sourceRoot: workspace.repository,
               includePerformance: input.enablePerformance === true,
               signal: input.signal,
-              resume: saved?.phase === 'VALIDATION' && saved.activeExperimentId === activeExperimentId,
+              resume: resumingOriginal,
             })
           : await runValidationCycle({
               workspace: workspace.validation,
@@ -475,6 +519,7 @@ export async function runPublicAgentWorkflow(input: {
               remote,
               signal: input.signal,
             });
+        resultAwaitingPersistence = true;
         const completeExperiment = async (performanceResult: PerformanceGateResult | null) => {
           if (!input.lifecycle || !candidateId || !activeExperimentId) return;
           await input.lifecycle.experimentCompleted({
@@ -485,6 +530,9 @@ export async function runPublicAgentWorkflow(input: {
             performance: performanceResult,
           });
           activeExperimentId = null;
+          experimentIntent = null;
+          executionMayHaveStarted = false;
+          resultAwaitingPersistence = false;
         };
         const feedback = (performanceResult: PerformanceGateResult | null = null) => candidateEvaluationFeedback({ validation: validation as ValidationCycleResult, candidateId, experimentId, performance: performanceResult, developmentGate });
         evaluatedHypothesisId = activeHypothesisId;
@@ -510,8 +558,9 @@ export async function runPublicAgentWorkflow(input: {
             await capture('AGENT', round + 1);
             continue;
           }
-          const measurements = await input.readPerformanceMeasurements?.(validation) ?? parsePerformanceMeasurements(validation.performance?.stdout ?? '');
-          performance = evaluatePerformanceGate(input.preflight.testpack.testpack, measurements);
+          const measurements = await input.readPerformanceMeasurements?.(validation) ?? parsePerformanceMeasurements(validation.performance?.stdout ?? '', { stdoutTruncated: validation.performance?.stdout_truncated });
+          performance = evaluatePerformanceGate(input.preflight.testpack.testpack, validation.performance?.stdout_truncated
+            ? measurements.map(row => ({ ...row, truncated_output: true })) : measurements);
           evaluationFeedback = feedback(performance);
           await completeExperiment(performance);
           await input.onProgress?.({ phase: performance.passed ? 'PERFORMANCE_PASSED' : 'PERFORMANCE_THRESHOLD_NOT_MET', round, workspace, checkpoint, validation, performance, candidate_evaluation_feedback: evaluationFeedback, last_event: performance.reason });
@@ -531,13 +580,22 @@ export async function runPublicAgentWorkflow(input: {
 
         await completeExperiment(null);
         await capture('REVALIDATION');
+        if (input.reconcileOnly) {
+          const message = '原正式实验已核对；独立复验尚未启动。候选与实验均已保留，请确认后继续。';
+          await input.onProgress?.({ phase: 'INTERRUPTED', round, last_event: message });
+          return { status: 'INTERRUPTED', rounds: round, workspace, checkpoint, validation, performance, revalidation, agent, development_gate: developmentGate, error: message };
+        }
       }
 
-      activeExperimentId ??= candidateId && input.lifecycle
-        ? await input.lifecycle.revalidationStarted({ round, candidateId })
-        : null;
+      activeExperimentId = await startExperiment('REVALIDATION', round);
       await capture('REVALIDATION');
       const revalidationExperimentId = activeExperimentId;
+      const resumingOriginal = saved?.phase === 'REVALIDATION' &&
+        (saved.activeExperimentId ?? (input.reconcileOnly ? saved.experimentIntent?.experiment_id : null)) === activeExperimentId;
+      if (activeExperimentId && resumingOriginal && !input.experimentExecution) {
+        throw new LocalExperimentUnknownError(`原复验 ${activeExperimentId} 的本地进程状态未确认，不能自动重新执行；请核对原实验。`);
+      }
+      executionMayHaveStarted = true;
       revalidation = input.experimentExecution && activeExperimentId
         ? await input.experimentExecution.executeRevalidation({
             experimentId: activeExperimentId,
@@ -546,11 +604,12 @@ export async function runPublicAgentWorkflow(input: {
             build,
             sourceRoot: workspace.repository,
             signal: input.signal,
-            resume: saved?.phase === 'REVALIDATION' && saved.activeExperimentId === activeExperimentId,
+            resume: resumingOriginal,
           })
         : await runRevalidationCycle({ workspace, testpack: input.preflight.testpack.testpack, build, sourceRoot: workspace.repository, testpackDir: input.preflight.testpack.testpackDir, remote, signal: input.signal });
+      resultAwaitingPersistence = true;
       if (input.experimentExecution && revalidation.formal?.performance?.ok) {
-        const revalidationMeasurements = parsePerformanceMeasurements(revalidation.formal.performance.stdout);
+        const revalidationMeasurements = parsePerformanceMeasurements(revalidation.formal.performance.stdout, { stdoutTruncated: revalidation.formal.performance.stdout_truncated });
         const revalidationGate = evaluatePerformanceGate(input.preflight.testpack.testpack, revalidationMeasurements);
         revalidation = {
           ...revalidation,
@@ -561,6 +620,9 @@ export async function runPublicAgentWorkflow(input: {
       if (input.lifecycle && candidateId && activeExperimentId) {
         await input.lifecycle.revalidationCompleted({ round, candidateId, experimentId: activeExperimentId, revalidation });
         activeExperimentId = null;
+        experimentIntent = null;
+        executionMayHaveStarted = false;
+        resultAwaitingPersistence = false;
       }
       await input.onProgress?.({ phase: revalidation.passed ? 'REVALIDATION_PASSED' : 'REVALIDATION_FAILED', round, workspace, checkpoint, validation, performance, revalidation, last_event: revalidation.passed ? 'formal and independent revalidation passed' : 'revalidation failed' });
       if (revalidation.passed) return { status: 'WAITING_APPROVAL', rounds: round, workspace, checkpoint, validation, performance, revalidation, agent, development_gate: developmentGate, error: null };
@@ -591,12 +653,13 @@ export async function runPublicAgentWorkflow(input: {
       error: null,
     };
   } catch (error) {
-    if (activeExperimentId && input.lifecycle) {
+    const resultInterrupted = !!activeExperimentId && !!input.lifecycle && resultAwaitingPersistence;
+    if (activeExperimentId && input.lifecycle && executionMayHaveStarted && !resultInterrupted) {
       try {
         await input.lifecycle.experimentFailed({
           experimentId: activeExperimentId,
           error: (error as Error).message,
-          cancelled: input.signal?.aborted === true,
+          cancelled: error instanceof RemoteExperimentCancelledError || input.signal?.aborted === true,
           remoteStateUnknown: error instanceof RemoteExperimentUnknownError,
         });
       } catch {
@@ -605,6 +668,7 @@ export async function runPublicAgentWorkflow(input: {
       }
       activeExperimentId = null;
     }
-    return { status: error instanceof RemoteExperimentUnknownError || input.signal?.reason === 'backend shutting down' ? 'INTERRUPTED' : input.signal?.aborted ? 'CANCELLED' : 'FAILED', rounds: currentRound, workspace, checkpoint, validation, performance, revalidation, agent, development_gate: developmentGate, error: (error as Error).message };
+    const message = resultInterrupted ? `实验结果处理或保存失败，原实验和检查点已保留，请核对后继续：${(error as Error).message}` : (error as Error).message;
+    return { status: resultInterrupted || error instanceof RemoteExperimentUnknownError || error instanceof LocalExperimentUnknownError || input.signal?.reason === 'backend shutting down' || input.signal?.reason === RUNNER_UNKNOWN_ABORT ? 'INTERRUPTED' : error instanceof RemoteExperimentCancelledError || input.signal?.aborted ? 'CANCELLED' : 'FAILED', rounds: currentRound, workspace, checkpoint, validation, performance, revalidation, agent, development_gate: developmentGate, error: message };
   }
 }

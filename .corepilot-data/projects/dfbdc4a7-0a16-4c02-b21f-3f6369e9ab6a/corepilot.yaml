@@ -1,0 +1,22 @@
+model:
+  model_id: configure-model
+  endpoint: https://api.example.com/v1
+  timeout_ms: 1200000
+target:
+  ssh_alias: localhost
+  workspace_root: /tmp/corepilot
+build:
+  executable: ""
+  args: []
+  cwd: .
+  environment: {}
+  timeout_ms: 600000
+validation:
+  testpack: ""
+runner:
+  mode: rpc
+  endpoint: ""
+  token: ""
+  request_timeout_ms: 10000
+  poll_interval_ms: 250
+output_dir: D:\Projects\corepilot\.corepilot-data\reports\dfbdc4a7-0a16-4c02-b21f-3f6369e9ab6a

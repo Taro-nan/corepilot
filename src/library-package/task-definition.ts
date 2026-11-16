@@ -6,7 +6,7 @@ import type { DomainIdentity } from '../contracts/optimization-domain.js';
 import type { LoadedValidationTestpack, ValidationCommand } from '../contracts/validation-testpack.js';
 import type { CreateOptimizationTaskInput } from '../core/optimization-runtime.js';
 import { LibraryPackageLoader } from './loader.js';
-import { readValidationTestPlan } from '../evaluator/validation-test-plan.js';
+import { readValidationTestPlan, samplingInterleaveSeed } from '../evaluator/validation-test-plan.js';
 import { readValidationQuality } from '../evaluator/validation-quality.js';
 
 export type ResolvedPackageTask = ReturnType<LibraryPackageLoader['resolveSelection']>;
@@ -119,6 +119,7 @@ export function packageValidationTestpack(resolved: ResolvedPackageTask, baselin
   const { bundle, loaded, target } = resolved;
   const baselineBinding = packageBaselineBinding(resolved, baselineArtifactPath);
   const evaluator = bundle.manifest;
+  const testPlan = readValidationTestPlan(bundle.root, bundle.manifest);
   const command = (executable: string, timeout: number): ValidationCommand => ({
     executable, args: [], cwd: bundle.root, environment: {}, timeout_ms: timeout,
   });
@@ -153,7 +154,8 @@ export function packageValidationTestpack(resolved: ResolvedPackageTask, baselin
         cases: bundle.workloads.workloads.map((item) => ({
           case_id: item.workload_id, parameters: structuredClone(item.parameters), threads: item.threads, critical: item.critical, weight: item.weight,
         })),
-        sampling: { warmup: evaluator.performance.sampling.warmup_count, samples: evaluator.performance.sampling.sample_count, ...target.analysis_sampling },
+        sampling: { warmup: evaluator.performance.sampling.warmup_count, samples: evaluator.performance.sampling.sample_count, ...target.analysis_sampling,
+          ...(testPlan.sampling.order === 'balanced-random-v1' ? { interleave_seed: samplingInterleaveSeed(testPlan) } : {}) },
         baselines: {
           current: {
             id: target.artifacts.candidate.artifact_id,
@@ -167,7 +169,7 @@ export function packageValidationTestpack(resolved: ResolvedPackageTask, baselin
         },
         thresholds: structuredClone(target.performance_acceptance),
         key_cases: bundle.workloads.workloads.filter((item) => item.critical).map((item) => item.workload_id),
-        ...(readValidationTestPlan(bundle.root, bundle.manifest).statistics ? { statistics: readValidationTestPlan(bundle.root, bundle.manifest).statistics } : {}),
+        ...(testPlan.statistics ? { statistics: testPlan.statistics } : {}),
       },
       revalidation: {
         formal: { required: true, timeout_ms: correctnessCommand.timeout_ms, command: correctnessCommand },

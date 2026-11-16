@@ -4,6 +4,7 @@ import type { ValidationTestPlan } from '../contracts/validation-assets.js';
 import type { FormalEvaluatorManifest } from '../contracts/formal-evaluator.js';
 import { expandCpuSet, formatCpuSet } from '../config/cpu-set.js';
 import { parseStatisticsPolicy } from './performance-statistics.js';
+export { performanceRoles, samplingInterleaveSeed } from '../contracts/sampling-order.js';
 export { expandCpuSet } from '../config/cpu-set.js';
 
 export const TEST_PLAN_FILE = 'test-plan.json';
@@ -29,7 +30,8 @@ export function parseValidationTestPlan(value: unknown): ValidationTestPlan {
     return n as number;
   };
   const order = item.sampling.order;
-  if (order !== 'paired' && order !== 'alternating') throw new Error('测量顺序不正确');
+  if (order !== 'paired' && order !== 'alternating' && order !== 'balanced-random-v1') throw new Error('测量顺序不正确');
+  const orderSeed = order === 'balanced-random-v1' ? integer(item.sampling.order_seed, 0, 2 ** 32 - 1, '测量顺序种子') : undefined;
   if (item.timing_scope !== 'kernel' && item.timing_scope !== 'end-to-end') throw new Error('请选择计时范围');
   if (typeof item.candidate_api !== 'string' || typeof item.baseline_api !== 'string' || item.candidate_api.length > 500 || item.baseline_api.length > 500) throw new Error('请填写两端 API 名称');
   let matrix: ValidationTestPlan['execution_matrix'];
@@ -53,7 +55,8 @@ export function parseValidationTestPlan(value: unknown): ValidationTestPlan {
   }
   return { schema_version: 1, resources: { cpu_set, numa_node: integer(numa_node, 0, 4095, 'NUMA 节点') },
     sampling: { warmup_count: integer(item.sampling.warmup_count, 0, 100, '预热次数'),
-      sample_count: integer(item.sampling.sample_count, 1, 100, '采样次数'), order },
+      sample_count: integer(item.sampling.sample_count, 1, 100, '采样次数'), order,
+      ...(orderSeed !== undefined ? { order_seed: orderSeed } : {}) },
     seed: integer(item.seed, 0, 2 ** 32 - 1, '随机种子'), inner_iterations: integer(item.inner_iterations, 1, 1_000_000_000, '每样本调用次数'),
     timing_scope: item.timing_scope, candidate_api: item.candidate_api.trim(), baseline_api: item.baseline_api.trim(),
     ...(matrix ? { execution_matrix: matrix } : {}), ...(item.statistics ? { statistics: parseStatisticsPolicy(item.statistics) } : {}) };
@@ -62,8 +65,4 @@ export function parseValidationTestPlan(value: unknown): ValidationTestPlan {
 export function testPlanEnvironment(plan: ValidationTestPlan): Record<string, string> {
   return { COREPILOT_TEST_SEED: String(plan.seed), COREPILOT_INNER_ITERATIONS: String(plan.inner_iterations),
     COREPILOT_TIMING_SCOPE: plan.timing_scope };
-}
-
-export function performanceRoles(order: ValidationTestPlan['sampling']['order'], index: number): readonly ['BASELINE', 'CANDIDATE'] | readonly ['CANDIDATE', 'BASELINE'] {
-  return order === 'alternating' && index % 2 === 1 ? ['CANDIDATE', 'BASELINE'] : ['BASELINE', 'CANDIDATE'];
 }
