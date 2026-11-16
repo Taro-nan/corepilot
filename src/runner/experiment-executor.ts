@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { observeMeasurementEnvironment } from './measurement-environment.js';
+import { MachineCoordinator } from './machine-coordinator.js';
 import path from 'node:path';
 import {
   OPTIMIZATION_DOMAIN_SCHEMA_VERSION,
@@ -68,6 +69,13 @@ export class RunnerPlanError extends Error {
   }
 }
 
+export class RunnerResourceEnforcementError extends Error {
+  constructor() {
+    super('formal evaluation and revalidation require Runner resource enforcement REQUIRED');
+    this.name = 'RunnerResourceEnforcementError';
+  }
+}
+
 export class DuplicateExperimentError extends Error {
   constructor(experimentId: string) {
     super(`experiment '${experimentId}' already exists`);
@@ -84,6 +92,7 @@ export interface ExperimentExecutorOptions {
   now?: () => Date;
   idFactory?: () => string;
   cancelConfirmationMs?: number;
+  machineCoordinatorPath?: string;
 }
 
 interface ActiveExecution {
@@ -107,6 +116,9 @@ export class ExperimentExecutor {
   private initialized = false;
   private shuttingDown = false;
   private runnerIdentity = '';
+  private machineCoordinator: MachineCoordinator | null = null;
+  private machineStoreId = '';
+  private machineRetry?: ReturnType<typeof setTimeout>;
 
   constructor(private readonly store: RunnerStore, private readonly options: ExperimentExecutorOptions) {
     this.workspaceRoot = path.resolve(options.workspaceRoot);
@@ -120,8 +132,28 @@ export class ExperimentExecutor {
   initialize(): { runnerId: string; recoveredUnknown: number } {
     if (this.initialized) throw new Error('experiment executor is already initialized');
     this.store.init();
+    this.store.acquireExecutorOwnership();
     this.runnerIdentity = this.store.resolveRunnerIdentity(this.options.runnerId);
-    const recoveredUnknown = this.store.recoverInterruptedExecutions(this.timestamp());
+    if (this.options.machineCoordinatorPath) {
+      this.machineStoreId = this.store.resolveStoreInstanceId();
+      this.machineCoordinator = new MachineCoordinator(this.options.machineCoordinatorPath);
+    }
+    this.store.bindMachineCoordinatorIdentity(this.machineCoordinator?.identity());
+    let recoveredUnknown = this.store.recoverInterruptedExecutions(this.timestamp());
+    if (this.machineCoordinator) {
+      const claim = this.machineCoordinator.owner();
+      if (claim?.store_id === this.machineStoreId) {
+        const prior = this.store.getExecution(claim.experiment_id);
+        if (prior?.experiment.status === 'PENDING' && !prior.queue?.acquired_at) {
+          prior.queue ??= { policy: 'runner-exclusive-fifo-v1', sequence: 0, enqueued_at: prior.experiment.created_at, acquired_at: null, released_at: null, wait_ms: null };
+          prior.queue.acquired_at = claim.acquired_at;
+          prior.experiment = { ...prior.experiment, status: 'UNKNOWN', validity: 'UNKNOWN', failure_category: 'UNKNOWN', updated_at: this.timestamp() };
+          prior.failure = { code: 'STATE_UNKNOWN', message: 'Runner stopped after acquiring the shared machine lane; confirm its processes stopped', step: null, command_execution_id: null };
+          this.saveExecution(prior);
+          recoveredUnknown++;
+        }
+      }
+    }
     this.initialized = true;
     const pending = this.store.listExecutions(['PENDING']);
     for (const record of pending) {
@@ -144,10 +176,18 @@ export class ExperimentExecutor {
     return this.resourceEnforcement;
   }
 
+  get machineCoordination(): { mode: 'cooperative-whole-machine-v1'; coordinator_id: string } | undefined {
+    return this.machineCoordinator ? { mode: 'cooperative-whole-machine-v1', coordinator_id: this.machineCoordinator.identity() } : undefined;
+  }
+
   submit(value: unknown): SubmitExperimentResponse {
     this.requireReady();
     const plan = parseExecutionPlan(value, this.workspaceRoot, this.options.allowTargetValidatedDigest);
     if (this.store.getExecution(plan.experiment.experiment_id)) throw new DuplicateExperimentError(plan.experiment.experiment_id);
+    if (plan.experiment.type !== 'DEVELOPMENT_FEEDBACK' && this.resourceEnforcement !== 'REQUIRED') {
+      throw new RunnerResourceEnforcementError();
+    }
+    if (plan.experiment.type === 'REVALIDATION') this.validateRevalidationOrigin(plan);
     const experiment = structuredClone(plan.experiment);
     this.store.createExecution({
       experiment,
@@ -166,6 +206,33 @@ export class ExperimentExecutor {
     return { experiment_id: experiment.experiment_id, status: experiment.status };
   }
 
+  private validateRevalidationOrigin(plan: ExperimentExecutionPlan): void {
+    const context = plan.experiment.declared_context;
+    if (context.revalidation_of !== undefined && context.reproduction_of !== undefined && context.revalidation_of !== context.reproduction_of) {
+      throw new RunnerPlanError('revalidation and reproduction origin identities differ');
+    }
+    // Existing reproduction records already fixed this same origin at creation.
+    const originId = context.revalidation_of ?? context.reproduction_of;
+    if (typeof originId !== 'string' || !originId || originId === plan.experiment.experiment_id) {
+      throw new RunnerPlanError('revalidation requires the original formal experiment identity');
+    }
+    const origin = this.store.getExecution(originId);
+    const source = origin?.candidate, candidate = plan.candidate;
+    const expectedEvaluator = origin?.evaluator, evaluator = plan.evaluator;
+    if (!origin || origin.experiment.type !== 'FORMAL_EVALUATION' || origin.experiment.status !== 'SUCCEEDED'
+      || origin.experiment.task_id !== plan.experiment.task_id || origin.experiment.candidate_id !== plan.experiment.candidate_id
+      || !source || !candidate || source.candidate_id !== candidate.candidate_id || source.commit !== candidate.commit
+      || source.tree !== candidate.tree || source.source_sha256 !== candidate.source_sha256
+      || !expectedEvaluator || !evaluator || expectedEvaluator.evaluator_id !== evaluator.evaluator_id
+      || expectedEvaluator.version !== evaluator.version || expectedEvaluator.digest !== evaluator.digest
+      || !sameJson(origin.experiment.baseline, plan.experiment.baseline)) {
+      throw new RunnerPlanError('original formal experiment is unavailable or does not match the revalidation identity');
+    }
+    if (origin.steps.some(step => step.step === 'PERFORMANCE') && !plan.steps.some(step => step.step === 'PERFORMANCE')) {
+      throw new RunnerPlanError('revalidation cannot omit the original formal performance inventory');
+    }
+  }
+
   getExperiment(experimentId: string): ExperimentStatusResponse | null {
     this.requireInitialized();
     const record = this.store.getExecution(experimentId);
@@ -179,6 +246,11 @@ export class ExperimentExecutor {
         waiting_for: owner?.experiment.experiment_id === experimentId ? null : owner?.experiment.experiment_id ?? null,
         reason: record.experiment.status !== 'PENDING' ? null : owner?.experiment.status === 'UNKNOWN'
           ? '原执行进程状态未知；维护者确认停止后释放机器资源' : owner ? '等待当前作业释放独占执行机器（包含构建、试跑和性能采样）' : '等待 Runner 调度' };
+      const machineOwner = this.machineCoordinator?.owner();
+      if (record.experiment.status === 'PENDING' && !owner && machineOwner) {
+        response.queue.waiting_for = machineOwner.experiment_id;
+        response.queue.reason = '等待其他 Runner 释放共享机器执行通道';
+      }
     }
     return response;
   }
@@ -187,14 +259,24 @@ export class ExperimentExecutor {
   confirmStopped(experimentId: string, input: { confirmed_stopped?: unknown; reviewer?: unknown; reason?: unknown }): ExperimentStatusResponse {
     this.requireReady();
     const record = this.store.getExecution(experimentId);
-    if (!record || record.experiment.status !== 'UNKNOWN' || this.active.has(experimentId)) throw new RunnerPlanError('Only an UNKNOWN execution without a live local process handle can be reconciled');
+    const machineClaim = this.machineCoordinator?.owner();
+    const terminalClaim = !!record && TERMINAL_STATUSES.has(record.experiment.status) && !!record.queue?.released_at &&
+      machineClaim?.store_id === this.machineStoreId && machineClaim.experiment_id === experimentId;
+    if (!record || record.experiment.status !== 'UNKNOWN' && !terminalClaim || this.active.has(experimentId)) throw new RunnerPlanError('Only an UNKNOWN execution or a terminal execution with an unreleased machine claim can be reconciled');
     if (input.confirmed_stopped !== true || typeof input.reviewer !== 'string' || !input.reviewer.trim() || typeof input.reason !== 'string' || !input.reason.trim()
       || input.reviewer.length > 160 || input.reason.length > 2000) throw new RunnerPlanError('Confirm process termination and provide reviewer and reason');
     if (record.queue && !record.queue.released_at) {
       record.queue.released_at = this.timestamp();
       record.queue.stop_confirmation = { reviewer: input.reviewer.trim(), reason: input.reason.trim(), confirmed_at: this.timestamp() };
-      this.saveExecution(record); this.dispatch();
+      this.saveExecution(record);
     }
+    // A previous confirmation may have committed locally just before a
+    // crash. Retrying it must still release the same shared claim.
+    const machineOwner = this.machineCoordinator?.owner();
+    if (machineOwner?.store_id === this.machineStoreId && machineOwner.experiment_id === experimentId) {
+      this.machineCoordinator!.confirmStopped(this.machineStoreId, experimentId, input.reviewer.trim(), input.reason.trim(), this.timestamp());
+    }
+    this.dispatch();
     return this.getExperiment(experimentId)!;
   }
 
@@ -282,7 +364,8 @@ export class ExperimentExecutor {
     const timestamp = this.timestamp();
     for (const [experimentId, active] of this.active) {
       const record = this.store.getExecution(experimentId);
-      if (record?.experiment.status === 'RUNNING') {
+      if (record && (record.experiment.status === 'RUNNING' ||
+          record.experiment.status === 'PENDING' && record.queue?.acquired_at && !record.queue.released_at)) {
         record.experiment = {
           ...record.experiment,
           status: 'UNKNOWN',
@@ -305,6 +388,11 @@ export class ExperimentExecutor {
   }
 
   closeStore(): void {
+    if (this.active.size > 0) throw new Error('cannot close Runner store while executions are still active');
+    if (this.machineRetry) clearTimeout(this.machineRetry);
+    this.machineCoordinator?.close();
+    this.machineCoordinator = null;
+    this.store.releaseExecutorOwnership();
     this.store.close();
   }
 
@@ -321,6 +409,11 @@ export class ExperimentExecutor {
     if (!next) return;
     const experimentId = next.experiment.experiment_id;
     const acquired = this.timestamp();
+    if (this.machineCoordinator && !this.machineCoordinator.acquire({ store_id: this.machineStoreId, experiment_id: experimentId, acquired_at: acquired })) {
+      this.machineRetry ??= setTimeout(() => { this.machineRetry = undefined; this.dispatch(); }, 250);
+      this.machineRetry.unref();
+      return;
+    }
     next.queue ??= { policy: 'runner-exclusive-fifo-v1', sequence: 0, enqueued_at: next.experiment.created_at, acquired_at: null, released_at: null, wait_ms: null };
     next.queue.acquired_at = acquired;
     next.queue.wait_ms = Math.max(0, Date.parse(acquired) - Date.parse(next.queue.enqueued_at));
@@ -336,6 +429,7 @@ export class ExperimentExecutor {
       if (record?.queue && record.experiment.status !== 'UNKNOWN') {
         record.queue.released_at = this.timestamp();
         this.saveExecution(record);
+        this.machineCoordinator?.release(this.machineStoreId, experimentId);
       }
       this.dispatch();
     });
@@ -347,6 +441,17 @@ export class ExperimentExecutor {
     if (!record || record.experiment.status !== 'PENDING' || this.shuttingDown) return;
     if (record.cancel_requested || signal.aborted) {
       this.confirmCancelled(record);
+      return;
+    }
+    // A queued plan may have been persisted by an older Runner or before a
+    // restart with different settings. Never launch it without enforcement.
+    if (record.experiment.type !== 'DEVELOPMENT_FEEDBACK' && this.resourceEnforcement !== 'REQUIRED') {
+      this.fail(record, 'RESOURCE_UNAVAILABLE', {
+        code: 'RESOURCE_CONSTRAINT_UNSATISFIED',
+        message: 'formal evaluation and revalidation require Runner resource enforcement REQUIRED',
+        step: null,
+        command_execution_id: null,
+      });
       return;
     }
 
@@ -369,9 +474,14 @@ export class ExperimentExecutor {
       if (record.evaluator) formalBundle = verifyPinnedEvaluator(record.evaluator);
       if (record.candidate && record.evaluator) this.verifyDomainSeparation(record.candidate, record.evaluator);
     } catch (error) {
+      // Candidate verification can yield while cancellation or shutdown
+      // changes the persisted task. Never replace that newer fact with a
+      // failure derived from the stale preflight snapshot.
+      const latest = this.store.getExecution(experimentId);
+      if (!latest || latest.experiment.status !== 'PENDING' || latest.cancel_requested || signal.aborted || this.shuttingDown) return;
       const identityError = error as CandidateIdentityError | EvaluatorIdentityError;
       const evaluatorFailure = identityError instanceof EvaluatorIdentityError;
-      this.fail(record, evaluatorFailure ? 'EVALUATOR_FAILURE' : 'INVALID_EXPERIMENT', {
+      this.fail(latest, evaluatorFailure ? 'EVALUATOR_FAILURE' : 'INVALID_EXPERIMENT', {
         code: identityError.code ?? (evaluatorFailure ? 'EVALUATOR_IDENTITY_MISMATCH' : 'CANDIDATE_IDENTITY_MISMATCH'),
         message: boundedMessage(identityError.message),
         step: null,
@@ -379,6 +489,11 @@ export class ExperimentExecutor {
       });
       return;
     }
+
+    // Verification above may have awaited filesystem work. Reload before
+    // writing RUNNING so a confirmed cancellation cannot be resurrected.
+    record = this.store.getExecution(experimentId);
+    if (!record || record.experiment.status !== 'PENDING' || record.cancel_requested || signal.aborted || this.shuttingDown) return;
 
     if (formalBundle) {
       try { assertGeneratedHarnessResolution(formalBundle); }
@@ -399,7 +514,9 @@ export class ExperimentExecutor {
         ...(record.experiment.observed_context ?? {}),
         runner_id: this.runnerIdentity,
         machine: probeRunnerMachine(),
-        measurement_environment: { before: observeMeasurementEnvironment(), after: null },
+        ...(this.machineCoordinator ? { machine_coordination: { ...this.machineCoordination, scope: 'cooperating-runners-only',
+          claim_acquired_at: record.queue?.acquired_at ?? null } } : {}),
+        measurement_environment: { before: observeMeasurementEnvironment(record.steps.flatMap(step => step.formal_context ? [step.formal_context.resources.cpu_set] : [])), after: null },
         ...(record.evaluator ? {
           evaluator: {
             id: record.evaluator.evaluator_id,
@@ -437,6 +554,7 @@ export class ExperimentExecutor {
         if (this.shuttingDown) return;
         record = this.store.getExecution(experimentId);
         if (!record || record.experiment.status !== 'RUNNING') return;
+        this.requireMachineClaim(experimentId);
         if (record.cancel_requested || signal.aborted) {
           this.confirmCancelled(record);
           return;
@@ -480,6 +598,7 @@ export class ExperimentExecutor {
           if (step.formal_context) resourceContext = unenforcedResourceContext(step.formal_context.resources);
         } } finally { output?.close(); }
         const execution = this.persistCommand(experimentId, step.step, result, resourceContext, step.diagnostic_probe);
+        this.requireMachineClaim(experimentId);
         if (result.ok && beforeBuild && record.output_directory && record.candidate) {
           await captureBuildArtifacts(roots, record.output_directory, beforeBuild);
         }
@@ -487,13 +606,18 @@ export class ExperimentExecutor {
         record = this.store.getExecution(experimentId);
         if (!record || record.experiment.status === 'UNKNOWN' || this.shuttingDown) return;
         if (result.cancelled) {
-          this.confirmCancelled(record);
+          this.markCommandTerminationUnknown(record, {
+            code: 'STATE_UNKNOWN',
+            message: 'command cancellation stopped the direct process, but termination of its descendants is unverified; verify the process tree before releasing resources',
+            step: step.step,
+            command_execution_id: execution.command_execution_id,
+          });
           return;
         }
         if (result.timed_out) {
-          this.fail(record, 'INFRASTRUCTURE_FAILURE', {
+          this.markCommandTerminationUnknown(record, {
             code: 'COMMAND_TIMED_OUT',
-            message: commandFailureMessage(result),
+            message: `${commandFailureMessage(result)}; termination of descendants is unverified, so resources remain reserved`,
             step: step.step,
             command_execution_id: execution.command_execution_id,
           });
@@ -538,6 +662,26 @@ export class ExperimentExecutor {
           try { formalArtifactDigest = verifyFormalArtifact(step.formal_context, artifactPins); }
           catch (error) { this.failEvaluatorIdentity(record, error as Error, execution.command_execution_id); return; }
         }
+        if (step.formal_context && result.stdout_truncated) {
+          this.fail(record, 'INVALID_EXPERIMENT', {
+            code: 'FORMAL_CONTRACT_VIOLATION',
+            message: '测量命令输出被截断，无法核对完整记录。请减少命令输出并重新执行。',
+            step: step.step,
+            command_execution_id: execution.command_execution_id,
+          });
+          return;
+        }
+        // An exit code of 1 can mean either a reported FAIL or a crash after
+        // printing it. Accept diagnostic observations only after a clean exit.
+        if (step.diagnostic_probe && !result.ok) {
+          this.fail(record, 'EVALUATOR_FAILURE', {
+            code: 'COMMAND_FAILED',
+            message: commandFailureMessage(result),
+            step: step.step,
+            command_execution_id: execution.command_execution_id,
+          });
+          return;
+        }
         if (!result.ok && step.formal_context && !result.stdout.includes(measurementPrefix + ' ')) {
           this.fail(record, 'EVALUATOR_FAILURE', {
             code: 'COMMAND_FAILED',
@@ -558,7 +702,8 @@ export class ExperimentExecutor {
               this.store.appendMeasurement(this.measurement(experimentId, probe ? { ...observation,
                 kind: 'OBSERVATION', subject_id: `sensitivity:${probe.probe_id}:${observation.subject_id}`,
                 value: observation.value === 'FAIL' ? 'DETECTED' : 'MISSED',
-                domain_payload: { ...observation.domain_payload, ...probe, classification: 'TEST_SENSITIVITY', original_verdict: observation.value } } : observation));
+                domain_payload: { ...observation.domain_payload, ...probe, classification: 'TEST_SENSITIVITY', original_verdict: observation.value,
+                  command_execution_id: execution.command_execution_id } } : observation));
             }
             if (!step.diagnostic_probe && step.formal_context?.phase === 'CORRECTNESS_CASE' && formalObservations.some((item) => item.value === 'FAIL')) {
               this.fail(record, 'CORRECTNESS_FAILURE', {
@@ -581,7 +726,7 @@ export class ExperimentExecutor {
             return;
           }
         }
-        if (!result.ok && !(step.diagnostic_probe && result.exit_code === 1)) {
+        if (!result.ok) {
           this.fail(record, step.formal_context ? 'EVALUATOR_FAILURE' : failureCategory(step.step, result), {
             code: 'COMMAND_FAILED',
             message: commandFailureMessage(result),
@@ -594,6 +739,7 @@ export class ExperimentExecutor {
 
       record = this.store.getExecution(experimentId);
       if (!record || record.experiment.status !== 'RUNNING' || this.shuttingDown) return;
+      this.requireMachineClaim(experimentId);
       if (record.evaluator) {
         try {
           formalBundle = verifyPinnedEvaluator(record.evaluator);
@@ -615,15 +761,26 @@ export class ExperimentExecutor {
       record = this.store.getExecution(experimentId);
       if (!record || record.experiment.status === 'UNKNOWN' || this.shuttingDown) return;
       if (signal.aborted && record.cancel_requested) {
-        this.confirmCancelled(record);
+        this.markCommandTerminationUnknown(record, {
+          code: 'STATE_UNKNOWN', message: 'command execution was interrupted without proof that all descendants stopped',
+          step: record.current_step, command_execution_id: null,
+        });
         return;
       }
-      this.fail(record, 'INFRASTRUCTURE_FAILURE', {
+      this.markCommandTerminationUnknown(record, {
         code: 'EXECUTION_ERROR',
-        message: boundedMessage((error as Error).message),
+        message: boundedMessage(`${(error as Error).message}; command termination cannot be verified`),
         step: record.current_step,
         command_execution_id: null,
       });
+    }
+  }
+
+  private requireMachineClaim(experimentId: string): void {
+    if (!this.machineCoordinator) return;
+    const owner = this.machineCoordinator.owner();
+    if (!owner || owner.store_id !== this.machineStoreId || owner.experiment_id !== experimentId) {
+      throw new Error('shared machine lane ownership is unavailable or changed');
     }
   }
 
@@ -655,6 +812,7 @@ export class ExperimentExecutor {
       duration_ms: result.duration_ms,
       exit_code: result.exit_code,
       stdout: result.stdout,
+      ...(result.stdout_truncated !== undefined ? { stdout_truncated: result.stdout_truncated } : {}),
       stderr: result.stderr,
       timeout_ms: result.timeout_ms,
       timed_out: result.timed_out,
@@ -838,6 +996,14 @@ export class ExperimentExecutor {
     this.saveExecution(record);
   }
 
+  private markCommandTerminationUnknown(record: ExecutionStateRecord, failure: RunnerFailure): void {
+    if (record.experiment.status === 'UNKNOWN') return;
+    record.experiment = { ...record.experiment, status: 'UNKNOWN', validity: 'UNKNOWN', failure_category: 'UNKNOWN',
+      ended_at: null, updated_at: this.timestamp() };
+    record.failure = failure;
+    this.saveExecution(record);
+  }
+
   private fail(record: ExecutionStateRecord, category: FailureCategory, failure: RunnerFailure): void {
     record.experiment = terminalExperiment(record.experiment, 'FAILED', category, this.timestamp());
     record.current_step = null;
@@ -858,7 +1024,7 @@ export class ExperimentExecutor {
     if (record.queue) record.experiment.observed_context = { ...(record.experiment.observed_context ?? {}), runner_queue: record.queue };
     if (TERMINAL_STATUSES.has(record.experiment.status) && record.experiment.observed_context?.measurement_environment) {
       const environment = record.experiment.observed_context.measurement_environment as { before: unknown; after: unknown };
-      if (!environment.after) environment.after = observeMeasurementEnvironment();
+      if (!environment.after) environment.after = observeMeasurementEnvironment(record.steps.flatMap(step => step.formal_context ? [step.formal_context.resources.cpu_set] : []));
     }
     this.store.saveExecution(record);
     if (!record.output_directory) return;
@@ -916,7 +1082,8 @@ function parseExecutionPlan(
     throw new RunnerPlanError('steps must be an array containing 1..2048 commands');
   }
   const steps = input.steps.map((item, index) => parseStep(item, index, workspaceRoot, experiment, candidate, evaluator));
-  if (experiment.type === 'FORMAL_EVALUATION' && formalBundle) validateFormalPlan(steps, formalBundle, evaluator as StagedEvaluatorIdentity, experiment);
+  if (experiment.type !== 'DEVELOPMENT_FEEDBACK' && formalBundle) validateFormalPlan(steps, formalBundle, evaluator as StagedEvaluatorIdentity, experiment);
+  if (experiment.type === 'REVALIDATION') validateRevalidationSteps(steps, evaluator as StagedEvaluatorIdentity, formalBundle as LoadedFormalEvaluatorBundle);
   let outputDirectory: string | undefined;
   if (input.output_directory !== undefined) {
     if (typeof input.output_directory !== 'string') throw new RunnerPlanError('output_directory must be a path');
@@ -1117,6 +1284,31 @@ function parseFormalContext(value: unknown, index: number, workspaceRoot: string
   };
 }
 
+function validateRevalidationSteps(steps: readonly ExperimentExecutionStep[], evaluator: StagedEvaluatorIdentity, bundle: LoadedFormalEvaluatorBundle): void {
+  if (steps.length < 3 || steps[0].step !== 'BUILD' || steps[1].step !== 'EVALUATOR_SETUP'
+    || steps.slice(2).some(step => step.step !== 'CORRECTNESS' && step.step !== 'PERFORMANCE')
+    || steps[0].formal_context || steps[1].formal_context || steps[0].measurements_from_stdout || steps[1].measurements_from_stdout) {
+    throw new RunnerPlanError('revalidation requires one build, one evaluator setup, and only frozen correctness/performance steps');
+  }
+  let performanceStarted = false;
+  for (const step of steps.slice(2)) {
+    if (step.step === 'PERFORMANCE') performanceStarted = true;
+    else if (performanceStarted) throw new RunnerPlanError('revalidation correctness must precede performance');
+  }
+  const setup = steps[1].command;
+  const executable = path.basename(setup.executable).replace(/\.exe$/i, '');
+  const expectedExecutable = path.basename(bundle.manifest.correctness.command.executable).replace(/\.exe$/i, '');
+  const expectedScript = path.resolve(evaluator.workspace_path, 'scripts', 'build-evaluator.sh');
+  if (executable !== expectedExecutable || setup.args.length !== 2 || path.resolve(setup.cwd, setup.args[0] || '') !== expectedScript || !setup.args[1]) {
+    throw new RunnerPlanError('revalidation evaluator setup must use the frozen evaluator build script');
+  }
+  for (const step of steps.slice(2)) {
+    const contract = step.step === 'CORRECTNESS' ? bundle.manifest.correctness.command : bundle.manifest.performance.command;
+    const index = evaluatorCommandArgumentIndex(contract.arguments, 'runtime_root');
+    if (step.command.args[index] !== setup.args[1]) throw new RunnerPlanError('revalidation evaluator runtime must match its setup');
+  }
+}
+
 function validateFormalPlan(
   steps: readonly ExperimentExecutionStep[],
   bundle: LoadedFormalEvaluatorBundle,
@@ -1135,7 +1327,7 @@ function validateFormalPlan(
     const declared = bundle.correctness.cases[index];
     validateFormalCommand(step, bundle.manifest.correctness.command, evaluator.workspace_path, 'correctness');
     const artifactIndex = evaluatorCommandArgumentIndex(bundle.manifest.correctness.command.arguments, 'artifact_path');
-    if (step.command.args[artifactIndex] !== context.artifact.path) throw new RunnerPlanError(`formal correctness case '${context.subject_id}' artifact argument differs from context`);
+    if (!path.isAbsolute(step.command.args[artifactIndex] ?? '') || path.resolve(step.command.args[artifactIndex]) !== context.artifact.path) throw new RunnerPlanError(`formal correctness case '${context.subject_id}' artifact argument differs from context`);
     if (context.role !== 'EVALUATOR' || context.iteration_index !== null) throw new RunnerPlanError(`formal correctness case '${context.subject_id}' has invalid role/index`);
     if (!sameJson(context.parameters, formalCaseParameters(declared))) throw new RunnerPlanError(`formal correctness case '${context.subject_id}' parameters differ from inventory`);
     validateFormalArguments(step, bundle.manifest.correctness.command, {
@@ -1145,6 +1337,9 @@ function validateFormalPlan(
     }, `correctness case '${context.subject_id}'`);
     validateResources(context, declared.threads, bundle, testPlan);
     if (step.measurements_from_stdout !== true) throw new RunnerPlanError(`formal correctness case '${context.subject_id}' must parse structured measurements`);
+    if (experiment.type === 'REVALIDATION' && index > 0 && !sameJson(context.artifact, correctnessSteps[0].formal_context?.artifact)) {
+      throw new RunnerPlanError('revalidation correctness cases must use the same candidate artifact identity');
+    }
   }
 
   const performanceSteps = steps.filter((item) => item.step === 'PERFORMANCE');
@@ -1154,10 +1349,12 @@ function validateFormalPlan(
   const expectedKeys: string[] = [];
   for (const workload of bundle.workloads.workloads) {
     for (let iteration = 0; iteration < bundle.manifest.performance.sampling.warmup_count; iteration += 1) {
-      for (const role of performanceRoles(testPlan.sampling.order, iteration)) expectedKeys.push(formalKey('PERFORMANCE_WARMUP', workload.workload_id, role, iteration));
+      for (const role of performanceRoles(testPlan.sampling.order, iteration,
+        { seed: testPlan.sampling.order_seed ?? -1, workloadId: workload.workload_id, phase: 'warmup' })) expectedKeys.push(formalKey('PERFORMANCE_WARMUP', workload.workload_id, role, iteration));
     }
     for (let iteration = 0; iteration < bundle.manifest.performance.sampling.sample_count; iteration += 1) {
-      for (const role of performanceRoles(testPlan.sampling.order, iteration)) expectedKeys.push(formalKey('PERFORMANCE_SAMPLE', workload.workload_id, role, iteration));
+      for (const role of performanceRoles(testPlan.sampling.order, iteration,
+        { seed: testPlan.sampling.order_seed ?? -1, workloadId: workload.workload_id, phase: 'sample' })) expectedKeys.push(formalKey('PERFORMANCE_SAMPLE', workload.workload_id, role, iteration));
     }
   }
   const observedKeys: string[] = [];
@@ -1174,7 +1371,7 @@ function validateFormalPlan(
     validateResources(context, workload.threads, bundle, testPlan);
     validateFormalCommand(step, bundle.manifest.performance.command, evaluator.workspace_path, 'performance');
     const artifactIndex = evaluatorCommandArgumentIndex(bundle.manifest.performance.command.arguments, 'artifact_path');
-    if (step.command.args[artifactIndex] !== context.artifact.path) throw new RunnerPlanError(`formal performance workload '${context.subject_id}' artifact argument differs from context`);
+    if (!path.isAbsolute(step.command.args[artifactIndex] ?? '') || path.resolve(step.command.args[artifactIndex]) !== context.artifact.path) throw new RunnerPlanError(`formal performance workload '${context.subject_id}' artifact argument differs from context`);
     validateFormalArguments(step, bundle.manifest.performance.command, {
       ...context.parameters,
       phase: context.phase === 'PERFORMANCE_WARMUP' ? 'warmup' : 'sample',
@@ -1251,6 +1448,11 @@ function validateFormalArguments(
   }
   const expected = expandEvaluatorArguments(contract.arguments, normalized, label);
   const observed = step.command.args.slice(1);
+  const artifactIndex = contract.arguments.indexOf('artifact_path');
+  if (artifactIndex >= 0 && observed[artifactIndex] && expected[artifactIndex]) {
+    observed[artifactIndex] = path.resolve(observed[artifactIndex]);
+    expected[artifactIndex] = path.resolve(expected[artifactIndex]);
+  }
   if (JSON.stringify(observed) !== JSON.stringify(expected)) {
     throw new RunnerPlanError(`formal ${label} command arguments differ from manifest inventory and execution context`);
   }
@@ -1538,6 +1740,7 @@ function missingResourceContextFields(context: FormalResourceContext | null): st
   if (!context) return ['command.resource_context'];
   const fields = {
     'command.resource_context.observed.cpu_set': context.observed?.cpu_set,
+    'command.resource_context.observed.child_cpu_set': context.observed?.child_cpu_set,
     'command.resource_context.observed.max_runtime_threads': context.observed?.max_runtime_threads,
     'command.resource_context.observed.thread_configuration.OMP_NUM_THREADS': context.observed?.thread_configuration?.OMP_NUM_THREADS,
     'command.resource_context.observed.numa_policy.policy': context.observed?.numa_policy?.policy,

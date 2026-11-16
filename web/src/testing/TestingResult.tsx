@@ -1,23 +1,45 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import type { TestingTaskDetails } from '../../../src/contracts/testing';
-import { api } from '../api';
+import { api, request } from '../api';
 import { Badge, CopyValue, Disclosure, Field, Icon, Panel, download, label, time } from '../components';
 import { TestingConditions } from './TestingConditions';
 import { testingActive, testingPhaseLabel } from './testing-draft';
 
 const ratio = (value: number | null) => value === null ? '—' : value.toFixed(3) + '×';
 const seconds = (value: number | null) => value === null ? '—' : value.toPrecision(5);
-export function TestingResult({ details, back, refresh, notify, optimize }: {
-  details: TestingTaskDetails; back: () => void; refresh: () => void; notify: (text: string, bad?: boolean) => void;
+export function TestingResult({ details, precisionBatchId = '', back, refresh, notify, optimize }: {
+  details: TestingTaskDetails; precisionBatchId?: string; back: () => void; refresh: () => void; notify: (text: string, bad?: boolean) => void;
   optimize: (projectId: string, branch: string, functionName: string) => void;
 }) {
   const [busy, setBusy] = useState(false);
+  const [analysisBusy, setAnalysisBusy] = useState(false);
+  const [analysisError, setAnalysisError] = useState('');
   const [commandIndex, setCommandIndex] = useState(0);
+  const [precisionReport, setPrecisionReport] = useState<{ markdown: string; status: string; facts: { completed: number; failed: number; unknown: number; total: number }; tasks: Array<{ library_name: string; status: string; analysis?: { interpretation: string } | null }> } | null>(null);
   const { task, summary } = details;
   const localOnly = !!details.observation;
   const active = testingActive(task.execution.status);
   const source = task.input.candidate.kind === 'source' ? task.input.candidate : null;
   const command = details.commands[commandIndex];
+  const analysisProjectId = typeof task.input.analysis_project_id === 'string' ? task.input.analysis_project_id : '';
+  useEffect(() => {
+    const reportProjectId = task.input.candidate.kind === 'source' ? task.input.candidate.project_id : '';
+    if (!precisionBatchId || !reportProjectId) return;
+    let active = true;
+    void request<{ report: typeof precisionReport }>(`/v1/precision-agent/projects/${encodeURIComponent(reportProjectId)}/batches/${encodeURIComponent(precisionBatchId)}`)
+      .then(value => { if (active) setPrecisionReport(value.report); }).catch(() => { /* The task result remains available when the aggregate report is unavailable. */ });
+    return () => { active = false; };
+  }, [precisionBatchId, task.input.candidate]);
+  useEffect(() => {
+    if (!analysisProjectId || details.observation || details.analysis || analysisBusy || analysisError || !['SUCCEEDED', 'FAILED'].includes(task.execution.status)) return;
+    let active = true;
+    setAnalysisBusy(true); setAnalysisError('');
+    void api.getControlIdentity().then(identity => api.testing.analyze(task.task_id, analysisProjectId, identity))
+      .then(() => { if (active) refresh(); })
+      .catch(error => { if (active) setAnalysisError((error as Error).message); })
+      .finally(() => { if (active) setAnalysisBusy(false); });
+    return () => { active = false; };
+  }, [analysisProjectId, details.analysis, details.observation, task.execution.status, task.task_id, analysisBusy, analysisError, refresh]);
   async function cancel() {
     setBusy(true);
     try { await api.testing.cancel(task.task_id); refresh(); notify('取消请求已提交，后台确认停止后会更新状态。'); }
@@ -41,6 +63,14 @@ export function TestingResult({ details, back, refresh, notify, optimize }: {
         ? `${summary.performance.measured} / ${summary.performance.planned} 条原始样本，库身份待核对`
         : summary.performance.speedup === null ? `${summary.performance.measured} / ${summary.performance.planned} 个有效样本` : `${ratio(summary.performance.speedup)} · 相对比较对象 A`}</small></dd></div>
     </dl>
+    {precisionReport && <Panel title="Batch precision report"><div className="testing-analysis"><p><strong>Batch status:</strong> {precisionReport.status} / completed {precisionReport.facts.completed}/{precisionReport.facts.total} / failed {precisionReport.facts.failed} / unknown {precisionReport.facts.unknown}</p><div className="table-scroll"><table><thead><tr><th>Library</th><th>Status</th><th>Model summary</th></tr></thead><tbody>{precisionReport.tasks.map(item => <tr key={item.library_name}><td>{item.library_name}</td><td>{item.status}</td><td>{item.analysis?.interpretation ?? 'Pending'}</td></tr>)}</tbody></table></div><details><summary>View report text</summary><pre className="detail-code">{precisionReport.markdown}</pre></details></div></Panel>}
+    <Panel title="模型分析"><div className="testing-analysis" aria-live="polite">
+      {analysisBusy && <p role="status">测试已完成，正在调用项目设置中的模型生成分析报告…</p>}
+      {!analysisBusy && details.analysis && <><p><strong>模型：</strong>{details.analysis.model}</p><p>{details.analysis.interpretation}</p><p><strong>可能原因（推测）</strong></p><p>{details.analysis.possible_causes}</p><p><strong>建议检查</strong></p><p>{details.analysis.next_checks}</p><small>以上内容是模型解释和假设，需要人工审阅，不改变测试事实或审批状态。</small></>}
+      {!analysisBusy && !details.analysis && analysisError && <p className="error-text">模型分析生成失败：{analysisError}</p>}
+      {!analysisBusy && !details.analysis && !analysisError && !analysisProjectId && <p className="hint">本次测试未指定模型配置，仅展示真实测试结果。</p>}
+      {!analysisBusy && !details.analysis && !analysisError && analysisProjectId && task.execution.status !== 'SUCCEEDED' && task.execution.status !== 'FAILED' && <p className="hint">测试完成后将自动调用已配置模型生成分析。</p>}
+    </div></Panel>
     {active && <section className="run-progress" aria-label="测试执行进展"><div><h2>{!localOnly && task.execution.status !== 'UNKNOWN' && <span className="pulse" />}{localOnly ? '上次保存的执行状态' : task.execution.status === 'UNKNOWN' ? '核对原作业状态' : testingPhaseLabel(task.execution.phase)}</h2>
       {task.execution.message && <p>{task.execution.message}</p>}
       <p>{localOnly ? '仅显示上次保存的状态，未向 Runner 查询或发送取消请求。' : task.execution.status === 'UNKNOWN' ? '正在查询原作业；不会重复提交。' : '关闭页面后后台继续运行，刷新可查看真实进展。'}</p></div><small>最近更新 {time(task.updated_at)}</small></section>}

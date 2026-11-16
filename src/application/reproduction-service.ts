@@ -11,7 +11,8 @@ import type { SqliteOptimizationWorkflowStore } from '../workflow/optimization-w
 import type { ExperimentExecutionPlan, ExperimentStatusResponse } from '../contracts/runner-rpc.js';
 import { OptimizationRuntime } from '../core/optimization-runtime.js';
 import { isRunnerSubmissionRejected } from '../core/experiment-execution-backend.js';
-import { requireRunnerArtifactPathCheck, requireRunnerStoreIdentity, RunnerClient, RunnerClientError } from '../client/runner-client.js';
+import { requireRunnerArtifactPathCheck, requireRunnerSamplingOrder, requireRunnerStoreIdentity, RunnerClient, RunnerClientError } from '../client/runner-client.js';
+import { readValidationTestPlan } from '../evaluator/validation-test-plan.js';
 import { loadOptimizationConfig, resolveRunnerConfig } from '../config/optimization-config.js';
 import { isRegisteredRunner } from '../config/runner-config.js';
 import { ExecutionMachineService } from './execution-machine-service.js';
@@ -77,7 +78,7 @@ export class ReproductionService {
     if (!unfinished(record.reproduction)) {
       const { runner_execution_plan: _plan, runner_store_instance_id: _storeId, ...context } = original.declared_context;
       const experiment = this.runtime.prepareExperiment({ taskId: record.optimization_task_id, candidateId: candidate.candidate_id, type: 'REVALIDATION', initialStatus: 'PENDING',
-        declaredContext: { ...context, purpose: 'DELIVERY_REPRODUCTION', reproduction_of: original.experiment_id } });
+        declaredContext: { ...context, purpose: 'DELIVERY_REPRODUCTION', reproduction_of: original.experiment_id, revalidation_of: original.experiment_id } });
       const now = new Date().toISOString();
       record.reproduction = { experiment_id: experiment.experiment_id, original_experiment_id: original.experiment_id, status: 'PREPARING', phase: '准备干净源码和测试资产',
         source_commit: candidate.source.commit, evaluator_digest: original.evaluator.digest!, machine_identity: identity,
@@ -173,8 +174,13 @@ export class ReproductionService {
       if (facts.health.capabilities?.exclusive_queue !== 1) throw new Error('请更新 Runner：复现要求统一排队，避免构建和采样相互干扰');
       if (facts.health.resource_enforcement !== 'REQUIRED') throw new Error('复现要求 Runner 启用资源约束与观测；请使用 resource enforcement REQUIRED');
       if (!plan) {
+        if (facts.health.capabilities?.revalidation_origin_check !== 1) throw new Error('请升级 Runner：新的复现需要核对原正式实验和冻结清单。');
         const previous = original.declared_context.runner_execution_plan as Omit<ExperimentExecutionPlan, 'experiment'>;
         if (!previous.candidate || !previous.evaluator) throw new Error('原计划缺少源码或测试资产身份');
+        if (record.enable_performance) {
+          const bundle = loadFormalEvaluatorBundle(frozen.evaluator!.root, { requireQualified: true, expected: { evaluatorId: previous.evaluator.evaluator_id, version: previous.evaluator.version, digest: previous.evaluator.digest } });
+          requireRunnerSamplingOrder(facts.health, readValidationTestPlan(bundle.root, bundle.manifest).sampling.order);
+        }
         const root = path.posix.join(target.workspace_root.replaceAll('\\', '/'), 'reproductions', id.replace(/[^A-Za-z0-9_-]/g, '_'),
           job.experiment_id.replace(/[^A-Za-z0-9_-]/g, '_'), randomUUID().replaceAll('-', ''));
         this.update(id, job.experiment_id, { status: 'PREPARING', phase: '导出冻结源码，准备全新构建目录', error: null });
@@ -240,7 +246,7 @@ export class ReproductionService {
         this.update(id, job.experiment_id, { status: status.status === 'CANCELLED' ? 'CANCELLED' : 'FAILED', error: status.failure?.message ?? '复现未执行构建', passed: false }); return;
       }
       const validation = withRunnerValidationStatus(validationCycleFromCommandExecutions({ testpack: frozen, commands: commands.command_executions, includePerformance: record.enable_performance, steps: plan.steps }), status);
-      const gate = record.enable_performance && validation.performance?.ok ? evaluatePerformanceGate(frozen, parsePerformanceMeasurements(validation.performance.stdout)) : null;
+      const gate = record.enable_performance && validation.performance?.ok ? evaluatePerformanceGate(frozen, parsePerformanceMeasurements(validation.performance.stdout, { stdoutTruncated: validation.performance.stdout_truncated })) : null;
       this.runtime.completeRevalidationExperiment({ experimentId: job.experiment_id, revalidation: { formal: validation, independent: null, performance_gate: gate, passed: validation.passed && (!record.enable_performance || gate?.passed === true) }, factsAlreadyPersisted: true });
       const passed = validation.passed && (!record.enable_performance || gate?.passed === true);
       this.update(id, job.experiment_id, { status: passed ? 'SUCCEEDED' : gate?.statistics?.verdict === 'INCONCLUSIVE' ? 'INCONCLUSIVE' : status.status === 'CANCELLED' ? 'CANCELLED' : 'FAILED', passed,

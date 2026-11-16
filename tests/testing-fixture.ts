@@ -19,7 +19,7 @@ import { createFormalEvaluatorFixture } from './formal-evaluator-fixture.js';
 
 export const testingPlanRef = { package_id: 'testing-fixture', package_version: '1.0.0', target_id: 'test-function' };
 const writeJson = (filename: string, value: unknown) => { fs.mkdirSync(path.dirname(filename), { recursive: true }); fs.writeFileSync(filename, JSON.stringify(value, null, 2)); };
-export function createTestingFixture(options: { testPlan?: boolean } = {}) {
+export function createTestingFixture(options: { testPlan?: boolean; balancedOrder?: boolean } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-testing-'));
   const catalogRoot = path.join(root, 'catalog');
   const evaluatorRoot = path.join(catalogRoot, 'evaluators', 'test-evaluator', '1.0.0');
@@ -27,7 +27,8 @@ export function createTestingFixture(options: { testPlan?: boolean } = {}) {
   evaluator.manifest.evaluator_id = 'test-evaluator';
   writeJson(path.join(evaluatorRoot, 'manifest.json'), evaluator.manifest);
   if (options.testPlan !== false) writeJson(path.join(evaluatorRoot, 'test-plan.json'), { schema_version: 1, resources: { cpu_set: '0', numa_node: 0 },
-    sampling: { warmup_count: 1, sample_count: 9, order: 'alternating' }, seed: 17, inner_iterations: 10,
+    sampling: options.balancedOrder ? { warmup_count: 1, sample_count: 9, order: 'balanced-random-v1', order_seed: 73 }
+      : { warmup_count: 1, sample_count: 9, order: 'alternating' }, seed: 17, inner_iterations: 10,
     timing_scope: 'kernel', candidate_api: 'cblas_saxpy', baseline_api: 'cblas_saxpy', statistics: { ...DEFAULT_STATISTICS, iterations: 1000 } });
   evaluator.manifest.digest = evaluatorContentSha256(evaluatorRoot);
   writeJson(path.join(evaluatorRoot, 'manifest.json'), evaluator.manifest);

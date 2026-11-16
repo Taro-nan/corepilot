@@ -407,7 +407,9 @@ export class SqliteTaskStore implements TaskStore {
           !/^experiment:[A-Za-z0-9_-]{1,128}$/.test(intent.experiment_id) || !Number.isSafeInteger(intent.round) || intent.round < 1 ||
           !['FORMAL_EVALUATION', 'REVALIDATION'].includes(intent.type) || experiment.experiment_id !== intent.experiment_id ||
           experiment.candidate_id !== intent.candidate_id || experiment.type !== intent.type ||
-          !isDeepStrictEqual(experiment.declared_context, { ...task.declared_context, workflow_experiment_intent: intent }) ||
+          (intent.type === 'REVALIDATION' && !workflow.experiment_id) ||
+          !isDeepStrictEqual(experiment.declared_context, { ...task.declared_context, workflow_experiment_intent: intent,
+            ...(intent.type === 'REVALIDATION' ? { revalidation_of: workflow.experiment_id } : {}) }) ||
           !task.evaluator || !isDeepStrictEqual(experiment.evaluator, task.evaluator) ||
           !isDeepStrictEqual(experiment.baseline, task.performance_baseline ?? task.source_baseline) ||
           !['PENDING', 'RUNNING'].includes(experiment.status) || experiment.validity !== 'UNKNOWN' || experiment.failure_category !== null ||

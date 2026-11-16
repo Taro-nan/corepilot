@@ -1,6 +1,7 @@
 import type { Measurement } from '../contracts/optimization-domain.js';
 import type { TestingTaskRecord, TestingSummary, TestingComparison } from '../contracts/testing.js';
 import { evaluateStatisticalPerformance } from '../evaluator/performance-statistics.js';
+import { samplingInterleaveSeed } from '../contracts/sampling-order.js';
 import { runnerArtifactPathCheckMatches } from '../evaluator/runner-artifact-path-check.js';
 
 const median = (input: number[]) => { const values = [...input].sort((a, b) => a - b), index = values.length >> 1;
@@ -90,7 +91,7 @@ export function summarizeTestingTask(task: TestingTaskRecord, measurements: Meas
       else {
         const result = evaluateStatisticalPerformance({ performance: { statistics: policy,
           cases: specs.map(spec => ({ case_id: spec.workload_id, parameters: spec.parameters, threads: spec.threads, critical: spec.critical, weight: spec.weight })),
-          sampling: { warmup: task.plan.test_plan.sampling.warmup_count, samples: count, interleave_seed: task.plan.test_plan.seed, bootstrap_iterations: policy.iterations },
+          sampling: { warmup: task.plan.test_plan.sampling.warmup_count, samples: count, interleave_seed: samplingInterleaveSeed(task.plan.test_plan), bootstrap_iterations: policy.iterations },
           thresholds: { weighted_geomean_min: 1, overall_ci_lower_min: 1, key_case_ci_lower_min: 1, confidence_level: policy.confidence_level }, key_cases: specs.filter(spec => spec.critical).map(spec => spec.workload_id) } },
           comparisons.map(row => ({ case_id: row.workload_id, baseline_samples: row.baseline_samples, candidate_samples: row.candidate_samples,
             sample_indices: { baseline: Array.from({ length: count }, (_, i) => i), candidate: Array.from({ length: count }, (_, i) => i) } })));

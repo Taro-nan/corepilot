@@ -17,10 +17,11 @@ import { startRunnerHttpServer } from '../src/runner/http-server.js';
 import { SqliteTaskStore } from '../src/storage/sqlite-task-store.js';
 import type { CandidateWorkspaceState } from '../src/workspace/candidate-workspace.js';
 import { createFormalEvaluatorFixture } from './formal-evaluator-fixture.js';
+import { fakeEnforcedResourceRunner } from './formal-resource-fixture.js';
 import { candidateEvaluationFeedback } from '../src/workspace/candidate-evaluation-feedback.js';
 import { proposeFixtureHypothesis } from './hypothesis-fixture.js';
 
-async function verifyRpcTransition(omitThreads?: 'CORRECTNESS', submissionFailure?: 'aborted' | 'aborted-400' | '500' | '409' | 'rejected' | 'http-lost' | 'progress-error' | 'sync-and-unknown-error' | 'preexisting-plan' | 'old-runner' | 'old-artifact-check') {
+async function verifyRpcTransition(omitThreads?: 'CORRECTNESS', submissionFailure?: 'aborted' | 'aborted-400' | '500' | '409' | 'rejected' | 'resource-rejected' | 'http-lost' | 'progress-error' | 'sync-and-unknown-error' | 'preexisting-plan' | 'old-runner' | 'old-artifact-check' | 'old-revalidation-check' | 'old-balanced-order') {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-rpc-transition-'));
   const runnerRoot = path.join(root, 'runner');
   const localRepository = path.join(root, 'local-source');
@@ -30,7 +31,8 @@ async function verifyRpcTransition(omitThreads?: 'CORRECTNESS', submissionFailur
   for (const directory of [runnerRoot, localRepository, stagedCandidate, evaluatorRoot, path.dirname(stagedBaseline)]) fs.mkdirSync(directory, { recursive: true });
   fs.writeFileSync(path.join(stagedCandidate, 'candidate.txt'), 'candidate source\n');
   fs.copyFileSync(path.join(stagedCandidate, 'candidate.txt'), stagedBaseline);
-  createFormalEvaluatorFixture(evaluatorRoot, { domain: 'saxpy', omitThreads, ...(omitThreads ? { correctnessValue: 'FAIL' } : {}) });
+  createFormalEvaluatorFixture(evaluatorRoot, { domain: 'saxpy', omitThreads, ...(omitThreads ? { correctnessValue: 'FAIL' } : {}),
+    ...(submissionFailure === 'old-balanced-order' ? { balancedOrderSeed: 73 } : {}) });
   const candidateDigest = sourceTreeSha256(stagedCandidate);
   const candidateArtifactDigest = createHash('sha256').update(fs.readFileSync(path.join(stagedCandidate, 'candidate.txt'))).digest('hex');
   const evaluatorDigest = evaluatorBundleSha256(evaluatorRoot);
@@ -41,6 +43,8 @@ async function verifyRpcTransition(omitThreads?: 'CORRECTNESS', submissionFailur
     token,
     dbPath: path.join(root, 'runner.sqlite'),
     workspaceRoot: runnerRoot,
+    resourceEnforcement: 'REQUIRED',
+    formalResourceCommandRunner: fakeEnforcedResourceRunner,
   });
   const store = new SqliteTaskStore(path.join(root, 'control.sqlite'));
   store.init();
@@ -155,6 +159,8 @@ async function verifyRpcTransition(omitThreads?: 'CORRECTNESS', submissionFailur
       const result = await realBackend.preflight(signal);
       if (submissionFailure === 'old-runner') { delete result.health.store_instance_id; if (result.health.capabilities) delete result.health.capabilities.store_identity_guard; }
       if (submissionFailure === 'old-artifact-check' && result.health.capabilities) delete result.health.capabilities.artifact_path_check;
+      if (submissionFailure === 'old-revalidation-check' && result.health.capabilities) delete result.health.capabilities.revalidation_origin_check;
+      if (submissionFailure === 'old-balanced-order' && result.health.capabilities) delete result.health.capabilities.balanced_order_v1;
       return result;
     }, bindStoreIdentity: id => realBackend.bindStoreIdentity(id),
     submitExperiment: async () => {
@@ -164,6 +170,7 @@ async function verifyRpcTransition(omitThreads?: 'CORRECTNESS', submissionFailur
       if (submissionFailure === '500') throw new RunnerClientError(500, 'INTERNAL', 'response after submission failed');
       if (submissionFailure === '409') throw new RunnerClientError(409, 'EXPERIMENT_ALREADY_EXISTS', 'same id exists');
       if (submissionFailure === 'rejected' || submissionFailure === 'aborted-400') throw new RunnerClientError(400, 'INVALID_EXPERIMENT_PLAN', 'rejected plan');
+      if (submissionFailure === 'resource-rejected') throw new RunnerClientError(400, 'RESOURCE_ENFORCEMENT_REQUIRED', 'resource enforcement disabled');
       throw new RunnerClientError(null, 'REQUEST_ABORTED', 'response lost');
     },
     cancelExperiment: async id => { cancellations++; return { experiment_id: id, status: 'RUNNING', cancel_requested: true }; },
@@ -197,6 +204,17 @@ async function verifyRpcTransition(omitThreads?: 'CORRECTNESS', submissionFailur
   });
 
   try {
+    if (submissionFailure === 'old-revalidation-check') {
+      await assert.rejects(adapter.executeRevalidation({ experimentId: experiment.experiment_id, workspace, build, testpack,
+        sourceRoot: localRepository }), /升级 Runner/);
+      assert.equal(submissions, 0); assert.deepEqual([candidateStageCalls, evaluatorStageCalls, baselineStageCalls], [0, 0, 0]);
+      return;
+    }
+    if (submissionFailure === 'old-balanced-order') {
+      await assert.rejects(adapter.executeRevalidation({ experimentId: experiment.experiment_id, workspace, build, testpack,
+        sourceRoot: localRepository }), /升级 Runner/);
+      assert.equal(submissions, 0); assert.deepEqual([candidateStageCalls, evaluatorStageCalls, baselineStageCalls], [0, 0, 0]);
+    }
     if (submissionFailure === 'preexisting-plan') {
       runtime.recordRemoteExecutionPlan(experiment.experiment_id, { previously_saved: true });
       await assert.rejects(adapter.executeValidation({ experimentId: experiment.experiment_id, workspace, build, testpack,
@@ -209,7 +227,7 @@ async function verifyRpcTransition(omitThreads?: 'CORRECTNESS', submissionFailur
       assert.equal(runtime.getExperiment(experiment.experiment_id).declared_context.runner_store_instance_id, undefined);
       return;
     }
-    if (submissionFailure === 'old-runner' || submissionFailure === 'old-artifact-check') {
+    if (submissionFailure === 'old-runner' || submissionFailure === 'old-artifact-check' || submissionFailure === 'old-balanced-order') {
       await assert.rejects(adapter.executeValidation({ experimentId: experiment.experiment_id, workspace, build, testpack,
         sourceRoot: localRepository, includePerformance: true }), /升级 Runner/);
       assert.equal(submissions, 0); assert.deepEqual([candidateStageCalls, evaluatorStageCalls, baselineStageCalls], [0, 0, 0]);
@@ -218,9 +236,9 @@ async function verifyRpcTransition(omitThreads?: 'CORRECTNESS', submissionFailur
     }
     if (submissionFailure) {
       const input = { experimentId: experiment.experiment_id, workspace, build, testpack, sourceRoot: localRepository, includePerformance: true };
-      await assert.rejects(adapter.executeValidation({ ...input, signal: cancellation.signal }), submissionFailure === 'rejected' ? RunnerClientError : RemoteExperimentUnknownError);
+      await assert.rejects(adapter.executeValidation({ ...input, signal: cancellation.signal }), ['rejected', 'resource-rejected'].includes(submissionFailure) ? RunnerClientError : RemoteExperimentUnknownError);
       assert.equal(submissions, 1);
-      if (submissionFailure === 'rejected') return;
+      if (submissionFailure === 'rejected' || submissionFailure === 'resource-rejected') return;
       assert.equal(cancellations, cancellation.signal.aborted ? 1 : 0, 'cancellation is sent only when requested');
       if (submissionFailure === 'http-lost') {
         const original = await new RunnerClient({ baseUrl: server.url, token }).getExperiment(experiment.experiment_id);
@@ -295,7 +313,7 @@ async function verifyRpcTransition(omitThreads?: 'CORRECTNESS', submissionFailur
       assert.equal(feedback.failed_cases[0].evidence.observation?.value, 'FAIL');
       assert.equal(feedback.failed_cases[0].evidence.command_execution_id, store.listCommandExecutions(experiment.experiment_id).find(command => command.step === 'CORRECTNESS')?.command_execution_id);
       assert.equal(feedback.failure_classification?.evaluation_status, 'FAIL');
-      assert.equal(feedback.resource_context.validity, 'NOT_ENFORCED');
+      assert.equal(feedback.resource_context.validity, 'VALID');
       assert.equal(feedback.performance_summary.status, 'NOT_EXECUTED');
       assert.equal(store.listMeasurements(experiment.experiment_id).length, 1);
       runtime.completeValidationExperiment({ experimentId: experiment.experiment_id, validation: result, performance: null, factsAlreadyPersisted: true });
@@ -379,7 +397,10 @@ test('a duplicate experiment response checks the original experiment', () => ver
 test('an existing Runner plan is never restaged or submitted', () => verifyRpcTransition(undefined, 'preexisting-plan'));
 test('new formal execution reports an upgrade requirement before staging on an old Runner', () => verifyRpcTransition(undefined, 'old-runner'));
 test('new formal execution requires artifact path verification before staging', () => verifyRpcTransition(undefined, 'old-artifact-check'));
+test('balanced formal execution requires Runner support before staging', () => verifyRpcTransition(undefined, 'old-balanced-order'));
+test('new revalidation requires origin verification before staging on an older Runner', () => verifyRpcTransition(undefined, 'old-revalidation-check'));
 test('an explicitly rejected plan retains its diagnostic', () => verifyRpcTransition(undefined, 'rejected'));
+test('a Runner resource enforcement rejection stays a confirmed rejection, not an unknown job', () => verifyRpcTransition(undefined, 'resource-rejected'));
 test('a real Runner keeps the original job when an accepted POST response is lost during cancellation', () => verifyRpcTransition(undefined, 'http-lost'));
 test('progress persistence failure during cancellation stays unknown', () => verifyRpcTransition(undefined, 'progress-error'));
 test('failed status and UNKNOWN writes still surface an unknown outcome to the workflow', () => verifyRpcTransition(undefined, 'sync-and-unknown-error'));

@@ -43,4 +43,14 @@ test('the executed and approved plan must retain the qualified workload weights,
     mutate(changed);
     assert.throws(() => validateFormalTestpackCompatibility(changed, bundle), reason);
   }
+  const randomized = JSON.parse(fs.readFileSync(path.join(root, 'test-plan.json'), 'utf8'));
+  randomized.sampling.order = 'balanced-random-v1'; randomized.sampling.order_seed = 73;
+  fs.writeFileSync(path.join(root, 'test-plan.json'), JSON.stringify(randomized));
+  manifest.digest = evaluatorContentSha256(root); fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+  qualification.subject_digest = manifest.digest; fs.writeFileSync(qualificationPath, JSON.stringify(qualification));
+  const randomizedBundle = loadFormalEvaluatorBundle(root, { requireQualified: true });
+  const randomizedPack = structuredClone(valid); randomizedPack.performance.sampling.interleave_seed = 73;
+  assert.doesNotThrow(() => validateFormalTestpackCompatibility(randomizedPack, randomizedBundle));
+  randomizedPack.performance.sampling.interleave_seed = 42;
+  assert.throws(() => validateFormalTestpackCompatibility(randomizedPack, randomizedBundle), /interleave seed/);
 });

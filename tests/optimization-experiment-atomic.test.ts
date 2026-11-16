@@ -32,8 +32,10 @@ function experimentFixture() {
   store.attachOptimizationCandidate(workflowId, candidate);
   const prepare = (id: string, type: WorkflowExperimentIntent['type'] = 'FORMAL_EVALUATION', round = 1) => {
     const intent: WorkflowExperimentIntent = { schema_version: 1, experiment_id: `experiment:${id}`, candidate_id: candidate.candidate_id, type, round };
+    const original = type === 'REVALIDATION' ? JSON.parse(store.getOptimizationWorkflowJson(workflowId)!).experiment_id : undefined;
     const experiment = runtime.prepareExperiment({ taskId: task.task_id, candidateId: candidate.candidate_id, type,
-      experimentId: intent.experiment_id, declaredContext: { ...task.declared_context, workflow_experiment_intent: intent }, initialStatus: 'PENDING' });
+      experimentId: intent.experiment_id, declaredContext: { ...task.declared_context, workflow_experiment_intent: intent,
+        ...(type === 'REVALIDATION' ? { revalidation_of: original } : {}) }, initialStatus: 'PENDING' });
     return { intent, experiment };
   };
   return { root, filename, store, runtime, workflowId, task, candidate, prepare,
@@ -72,6 +74,8 @@ test('two stale creation intents cannot start parallel work; replay keeps one or
     assert.deepEqual(f.store.listExperiments(f.task.task_id).map(item => item.experiment_id), [first.intent.experiment_id]);
     f.store.saveExperiment({ ...first.experiment, status: 'SUCCEEDED', ended_at: new Date().toISOString() });
     const independent = f.prepare('independent', 'REVALIDATION');
+    assert.throws(() => f.store.attachOptimizationExperiment(f.workflowId,
+      { ...independent.experiment, declared_context: { ...independent.experiment.declared_context, revalidation_of: 'experiment:other' } }, independent.intent), /不匹配/);
     f.store.attachOptimizationExperiment(f.workflowId, independent.experiment, independent.intent);
     assert.notEqual(independent.intent.experiment_id, first.intent.experiment_id);
     assert.equal(JSON.parse(f.store.getOptimizationWorkflowJson(f.workflowId)!).revalidation_experiment_id, independent.intent.experiment_id);

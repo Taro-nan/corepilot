@@ -1,7 +1,8 @@
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import type { CreateTestingTask, TestingPlanRef, TestingPlanPreview, TestingRequestStatus, TestingTaskDetails, TestingTaskRecord } from '../contracts/testing.js';
+import { Type } from 'typebox';
+import type { CreateTestingTask, TestingAnalysis, TestingPlanRef, TestingPlanPreview, TestingRequestStatus, TestingTaskDetails, TestingTaskRecord } from '../contracts/testing.js';
 import type { ResolvedExecutionMachine } from '../contracts/execution-machine.js';
 import type { ControlIdentity } from '../contracts/control-identity.js';
 import type { ProjectRecord } from '../contracts/project.js';
@@ -10,7 +11,7 @@ import type { RemoteValidationTransport } from '../workspace/validation-runner.j
 import { ApiError } from '../core/api-error.js';
 import { isRunnerSubmissionRejected } from '../core/experiment-execution-backend.js';
 import { RunnerClient, RunnerClientError } from '../client/runner-client.js';
-import { resolveRunnerConfig } from '../config/optimization-config.js';
+import { resolveOptimizationApiKey, resolveOptimizationProxy, resolveRunnerConfig, type OptimizationConfig } from '../config/optimization-config.js';
 import { AsyncSshTransport } from '../testpack/remote-transport.js';
 import { LibraryPackageLoader } from '../library-package/loader.js';
 import { stageAndInspectBaselineBundle } from '../workspace/baseline-bundle-staging.js';
@@ -23,6 +24,9 @@ import { assertGeneratedHarnessApis, assertGeneratedHarnessResolution } from '..
 import { summarizeTestingTask } from './testing-results.js';
 import { prepareTestingExecution, testingConnectionKey } from './testing-execution.js';
 import type { TestingBinaryStager, TestingRunner } from './testing-subjects.js';
+import { COREPILOT_PI_PROVIDER_ID, createPiModels, createPiToolSubmissionStream } from '../model/pi-provider.js';
+import { createModelTransport } from '../model/model-transport.js';
+import { runPiAgentRuntime, type AgentTool } from '../agent/pi-agent-runtime.js';
 
 export interface TestingServiceOptions {
   dataDir: string;
@@ -158,6 +162,49 @@ export class TestingService {
       }).finally(() => this.preparing.delete(taskId));
     return task;
   }
+  async analyze(taskId: string, config: OptimizationConfig, controlIdentity?: ControlIdentity): Promise<TestingAnalysis> {
+    const task = this.store.task(taskId);
+    requireTestingRequestControl(task, controlIdentity);
+    const existing = this.store.analysis(taskId);
+    if (existing) return existing;
+    if (!['SUCCEEDED', 'FAILED'].includes(task.execution.status)) throw new ApiError(409, 'TESTING_ANALYSIS_NOT_READY', '测试尚未完成，完成后才能生成模型分析。');
+    const details = await this.get(taskId), summary = details.summary;
+    const apiKey = resolveOptimizationApiKey(config).apiKey;
+    const model = { endpoint: config.model.endpoint, modelId: config.model.model_id, apiKey,
+      reasoningEffort: config.model.reasoning_effort, maxOutputTokens: Math.min(config.model.max_output_tokens ?? 2048, 2048) };
+    const models = createPiModels(model), selected = models.getModel(COREPILOT_PI_PROVIDER_ID, model.modelId);
+    if (!selected) throw new Error('请先配置可用的项目模型');
+    const transport = createModelTransport(resolveOptimizationProxy(config)?.proxy);
+    try {
+      let submitted: { interpretation: string; possible_causes: string; next_checks: string } | null = null;
+      const tool: AgentTool = { name: 'submit_testing_analysis', label: '提交测试分析',
+        description: 'Submit a bounded interpretation of the saved independent testing facts.',
+        parameters: Type.Object({ interpretation: Type.String({ minLength: 1, maxLength: 2500 }),
+          possible_causes: Type.String({ minLength: 1, maxLength: 2500 }), next_checks: Type.String({ minLength: 1, maxLength: 2500 }) }),
+        execute: async (_id, value) => {
+          const item = value as { interpretation: string; possible_causes: string; next_checks: string };
+          if (![item.interpretation, item.possible_causes, item.next_checks].every(part => typeof part === 'string' && part.trim().length > 0 && part.length <= 2500)) throw new Error('分析内容不完整');
+          submitted = { interpretation: item.interpretation.trim(), possible_causes: item.possible_causes.trim(), next_checks: item.next_checks.trim() };
+          return { content: [{ type: 'text', text: 'Analysis recorded as model interpretation, not experimental evidence.' }], details: {} };
+        } };
+      const comparisons = summary.comparisons.slice(0, 64).map(item => ({ workload_id: item.workload_id, threads: item.threads,
+        critical: item.critical, speedup: item.speedup, interval: item.interval, conclusion: item.conclusion,
+        baseline_median: item.baseline_median, candidate_median: item.candidate_median }));
+      const prompt = JSON.stringify({ function: task.plan.function_name, mode: task.input.mode, execution: task.execution,
+        subjects: { candidate: task.subjects.candidate ? { name: task.subjects.candidate.name, version: task.subjects.candidate.version, kind: task.subjects.candidate.kind, artifact_sha256: task.subjects.candidate.artifact_sha256 } : null,
+          baseline: task.subjects.baseline ? { name: task.subjects.baseline.name, version: task.subjects.baseline.version, kind: task.subjects.baseline.kind, artifact_sha256: task.subjects.baseline.artifact_sha256 } : null },
+        correctness: summary.correctness, performance: summary.performance, comparisons });
+      const reply = await runPiAgentRuntime(prompt, { systemPrompt: 'You are an independent testing analysis agent. Treat supplied execution, correctness, performance and identity fields as facts. Do not invent measurements, hardware, causes, tolerances or approvals. Separate interpretation, explicitly hypothetical possible causes, and next checks. Submit in Chinese using the tool. State the scope and limitations of this test. Never turn an independent test into an optimization approval or delivery decision.',
+        model: selected, tools: [tool], streamFn: createPiToolSubmissionStream(models, transport.fetch),
+        thinkingLevel: config.model.reasoning_effort ?? 'off', signal: AbortSignal.timeout(Math.min(config.model.timeout_ms || 120_000, 120_000)),
+        maxTurns: 4, maxToolCalls: 4, stopAfterSuccessfulTools: [tool.name], requireSuccessfulStopTool: true,
+        textOnlyFollowUp: { maxAttempts: 1, message: 'Submit the bounded analysis using submit_testing_analysis; keep hypotheses distinct from facts.' } });
+      if (!reply.ok || !submitted) throw new Error('模型未提交有效的测试分析，请检查模型服务和工具调用能力');
+      const analysis: TestingAnalysis = { ...(submitted as { interpretation: string; possible_causes: string; next_checks: string }), model: model.modelId, created_at: new Date().toISOString() };
+      if (!this.store.saveAnalysis(taskId, analysis)) return this.store.analysis(taskId) ?? analysis;
+      return analysis;
+    } finally { await transport.close(); }
+  }
   private localRecord(task: TestingTaskRecord): TestingTaskRecord {
     if (task.execution.status === 'PREPARING' && !this.preparing.has(task.task_id)) {
       return { ...task, execution: { ...task.execution, status: 'UNKNOWN', message: task.execution.submission_attempted
@@ -190,7 +237,7 @@ export class TestingService {
     const cached = this.store.cache(task.task_id);
     const currentCache = cached && isDeepStrictEqual(cached.task.execution, task.execution);
     return { task, status: currentCache ? cached.status : null, commands: cached?.commands ?? [], measurements: cached?.measurements ?? [], output: cached?.output ?? null,
-      summary: summarizeTestingTask(task, cached?.measurements ?? []), formal_evidence: false };
+      analysis: this.store.analysis(task.task_id), summary: summarizeTestingTask(task, cached?.measurements ?? []), formal_evidence: false };
   }
   get(taskId: string): Promise<TestingTaskDetails> {
     const current = this.reading.get(taskId);

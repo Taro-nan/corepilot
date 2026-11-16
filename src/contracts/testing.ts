@@ -14,6 +14,8 @@ export type TestingSubject =
 export interface TestingPlanRef { package_id: string; package_version: string; target_id: string }
 export interface CreateTestingTask {
   name?: string;
+  /** Project whose saved model configuration should analyze this test. */
+  analysis_project_id?: string | null;
   machine_id: string;
   plan: TestingPlanRef;
   candidate: TestingSubject;
@@ -116,7 +118,16 @@ export interface TestingTaskDetails {
   commands: CommandExecution[];
   measurements: Measurement[];
   output: RunnerExecutionOutput | null;
+  analysis?: TestingAnalysis | null;
   formal_evidence: false;
   /** The saved facts are readable, but this Control cannot reconcile Runner. */
   observation?: { status: 'LOCAL_ONLY'; code: 'CONTROL_LEASE_LOST' | 'CONTROL_LEASE_UNKNOWN'; message: string };
+}
+
+export interface TestingAnalysis {
+  interpretation: string;
+  possible_causes: string;
+  next_checks: string;
+  model: string;
+  created_at: string;
 }

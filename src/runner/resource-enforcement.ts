@@ -80,7 +80,6 @@ memory_nodes="$(numa_field membind | tr -d '[:space:]')"
 tmp="$report.tmp.$$"
 {
   printf 'cpu_set=%s\n' "$cpu_set"
-  printf 'child_cpu_set=%s\n' "$cpu_set"
   printf 'mems_allowed_list=%s\n' "$mems_allowed"
   printf 'numa_show_status=%s\n' "$numa_status"
   printf 'numa_policy=%s\n' "$policy"

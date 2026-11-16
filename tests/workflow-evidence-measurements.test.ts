@@ -10,6 +10,32 @@ import { seedApprovalFacts, seedLegacyApprovedEvidence } from './workflow-approv
 import { seedBlockedValidation } from './validation-recovery-fixture.js';
 import { runFixtureCli, startWebFixture } from './web-fixture.js';
 
+test('new evidence rejects missing, reversed or overlapping command times', async () => {
+  const f = await startWebFixture();
+  let db: DatabaseSync | undefined;
+  try {
+    const seeded = await seedBlockedValidation(f, true);
+    const facts = seedApprovalFacts(f, seeded.workflowId, { distinctRevalidation: true });
+    const api = new ApiClient(f.url, { token: f.token });
+    const commands = f.store.listCommandExecutions(facts.first.experiment_id).sort((a, b) => a.sequence - b.sequence);
+    const command = commands.find(item => item.step === 'PERFORMANCE' && item.sequence > 0)!;
+    assert.ok(command);
+    const previous = commands[command.sequence - 1];
+    db = new DatabaseSync(path.join(f.root, 'db.sqlite'));
+    const write = db.prepare('UPDATE optimization_experiment_commands SET record_json = ? WHERE command_id = ?');
+    for (const times of [
+      { start_time: 'not-a-time', end_time: command.end_time },
+      { start_time: command.end_time, end_time: new Date(Date.parse(command.end_time) - 1000).toISOString() },
+      { start_time: new Date(Date.parse(previous.end_time) - 1000).toISOString(), end_time: command.end_time },
+    ]) {
+      write.run(JSON.stringify({ ...command, ...times }), command.command_execution_id);
+      await assert.rejects(api.prepareWorkflowEvidence(seeded.workflowId), /测量身份或执行记录无法核验.*时间/);
+      write.run(JSON.stringify(command), command.command_execution_id);
+    }
+    assert.ok((await api.prepareWorkflowEvidence(seeded.workflowId)).snapshot);
+  } finally { db?.close(); await f.close(); }
+});
+
 test('new evidence rejects wrong units, parameters, binary identities, missing plans, and divergent command output', async () => {
   const f = await startWebFixture();
   let db: DatabaseSync | undefined;
@@ -67,6 +93,9 @@ test('new evidence rejects wrong units, parameters, binary identities, missing p
     const wrongCommand = find(facts.first.experiment_id, 'PERFORMANCE_SAMPLE', 'CANDIDATE').command;
     writeCommand.run(JSON.stringify({ ...wrongCommand, args: [...wrongCommand.args, '--unexpected'] }), wrongCommand.command_execution_id);
     await assert.rejects(api.prepareWorkflowEvidence(seeded.workflowId), /执行命令与计划不一致/);
+    writeCommand.run(JSON.stringify(wrongCommand), wrongCommand.command_execution_id);
+    writeCommand.run(JSON.stringify({ ...wrongCommand, stdout_truncated: true }), wrongCommand.command_execution_id);
+    await assert.rejects(api.prepareWorkflowEvidence(seeded.workflowId), /可能已截断/);
     writeCommand.run(JSON.stringify(wrongCommand), wrongCommand.command_execution_id);
     const wrongSource = structuredClone(first);
     (wrongSource.declared_context.runner_execution_plan as { candidate: { source_sha256: string } }).candidate.source_sha256 = '9'.repeat(64);

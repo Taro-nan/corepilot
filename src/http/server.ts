@@ -15,7 +15,13 @@ import { serveWeb } from './static.js';
 import { projectRoutes } from './project-routes.js';
 import { machineRoutes } from './machine-routes.js';
 import { testingRoutes } from './testing-routes.js';
+import { precisionAgentRoutes } from './precision-agent-routes.js';
 import type { TestingService } from '../application/testing-service.js';
+import type { PrecisionLocalService } from '../application/precision-local-service.js';
+import type { PrecisionAgentService } from '../application/precision-agent-service.js';
+import { loadOptimizationConfig } from '../config/optimization-config.js';
+import { PRECISION_APIS } from '../contracts/precision-api.js';
+import { parsePrecisionArmAssets } from '../application/precision-arm-assets.js';
 import type { ProjectService } from '../application/project-service.js';
 import { redactRecord, redactReportText } from '../report/optimization-report.js';
 import { OptimizationIntakeAmbiguousError, OptimizationIntakeClosedError, OptimizationIntakeConflictError } from '../contracts/optimization-intake.js';
@@ -29,6 +35,8 @@ export interface HttpServerOptions {
   workflowService: OptimizationWorkflowService;
   projectService?: ProjectService;
   testingService?: TestingService;
+  precisionAgent?: PrecisionAgentService;
+  precisionLocal?: () => PrecisionLocalService;
   controlIdentity?: ControlIdentityGuard;
   webRoot?: string;
   accessToken?: string;
@@ -123,7 +131,10 @@ async function handle(host: TaskHost, req: http.IncomingMessage, res: http.Serve
       || method === 'GET' && /^\/workflow-requests\/[^/]+$/.test(suffix)
       || method === 'POST' && /^\/workflow-requests\/[^/]+\/close$/.test(suffix)
       || method === 'POST' && ['/testing-tasks', '/testing-requests/close'].includes(suffix)
-      || method === 'GET' && (suffix === '/testing-requests' || /^\/testing-tasks\/[^/]+$/.test(suffix));
+      || method === 'GET' && (suffix === '/testing-requests' || /^\/testing-tasks\/[^/]+$/.test(suffix))
+      || method === 'POST' && (suffix === '/precision/local' || /^\/precision\/local\/[^/]+\/analyze$/.test(suffix) || /^\/testing-tasks\/[^/]+\/analyze$/.test(suffix))
+      || method === 'POST' && /^\/precision\/local\/[^/]+\/arm$/.test(suffix)
+      || method === 'GET' && (/^\/precision\/local\/[^/]+$/.test(suffix) || /^\/precision\/local\/[^/]+\/arm$/.test(suffix) || /^\/precision\/local\/[^/]+\/raw$/.test(suffix));
     if (!allowed) throw new ApiError(404, 'NOT_FOUND', '此身份保护路径不可用。');
     expectedControl = { databaseId, dataRootId };
     requireControlIdentity(options, databaseId, dataRootId);
@@ -132,12 +143,83 @@ async function handle(host: TaskHost, req: http.IncomingMessage, res: http.Serve
   }
 
   if (method === 'GET' && pathname === '/v1/health') {
-    const health = buildHealth({ capabilities: ['workflows', 'workflow-reports', 'optimization-sessions', 'tasks', 'events', ...(options.controlIdentity ? ['control-identity-v1'] : []), ...(options.projectService ? ['projects'] : []), ...(options.testingService ? ['testing-tasks'] : []), ...(options.webRoot ? ['web'] : [])] });
+    const health = buildHealth({ capabilities: ['workflows', 'workflow-reports', 'optimization-sessions', 'tasks', 'events', ...(options.controlIdentity ? ['control-identity-v1'] : []), ...(options.projectService ? ['projects'] : []), ...(options.testingService ? ['testing-tasks'] : []), ...(options.precisionAgent ? ['precision-agent'] : []), ...(options.webRoot ? ['web'] : [])] });
     try { host.assertExecutionOwnership(); sendJson(res, 200, health); }
     catch (error) {
       const failure = error as ApiError;
       sendJson(res, 503, { ...health, status: 'unavailable', error: { code: failure.code, message: failure.message } });
     }
+    return;
+  }
+  if (options.precisionLocal && method === 'GET' && pathname === '/v1/precision/apis') {
+    sendJson(res, 200, { apis: PRECISION_APIS });
+    return;
+  }
+  if (options.precisionLocal && method === 'POST' && pathname === '/v1/precision/arm-assets/validate') {
+    const body = await readJson(req);
+    try {
+      const assets = parsePrecisionArmAssets(body.manifest);
+      sendJson(res, 200, { valid: true, dependencies: assets.dependencies.length, preloads: assets.preloads.length,
+        note: '仅校验声明格式和摘要清单，尚未检查目标机文件或执行测试。' });
+    } catch (error) { throw new ApiError(400, 'PRECISION_ARM_ASSETS_INVALID', (error as Error).message); }
+    return;
+  }
+  if (options.precisionLocal && method === 'POST' && pathname === '/v1/precision/local') {
+    if (!expectedControl) throw new ApiError(409, 'CONTROL_GUARD_REQUIRED', '精度任务需要原控制端身份保护，请更新页面后重试。');
+    host.assertExecutionOwnership();
+    const body = await readJson(req);
+    requireControlIdentity(options, expectedControl.databaseId, expectedControl.dataRootId);
+    host.assertExecutionOwnership();
+    if (typeof body.run_id !== 'string' || typeof body.driver_path !== 'string' || typeof body.dll_directory !== 'string') throw new ApiError(400, 'INVALID_ARGUMENT', '请提供任务 ID、已审核驱动及 Intel DLL 目录');
+    try { sendJson(res, 202, await options.precisionLocal().start({ run_id: body.run_id, driver_path: body.driver_path, dll_directory: body.dll_directory }, { database_id: expectedControl.databaseId, data_root_id: expectedControl.dataRootId })); }
+    catch (error) { throw new ApiError(400, 'PRECISION_START_FAILED', (error as Error).message); }
+    return;
+  }
+  const precisionArm = pathname.match(/^\/v1\/precision\/local\/([^/]+)\/arm$/);
+  if (options.precisionLocal && precisionArm && method === 'POST') {
+    if (!expectedControl) throw new ApiError(409, 'CONTROL_GUARD_REQUIRED', 'ARM 精度任务需要原控制端身份保护。');
+    host.assertExecutionOwnership();
+    const body = await readJson(req);
+    if (typeof body.machine_id !== 'string' || !body.manifest || typeof body.manifest !== 'object') throw new ApiError(400, 'INVALID_ARGUMENT', '请提供 ARM 执行机器和资产清单');
+    requireControlIdentity(options, expectedControl.databaseId, expectedControl.dataRootId);
+    try { sendJson(res, 202, await options.precisionLocal().startArm({ run_id: decodeURIComponent(precisionArm[1]), machine_id: body.machine_id, manifest: body.manifest }, { database_id: expectedControl.databaseId, data_root_id: expectedControl.dataRootId })); }
+    catch (error) { throw new ApiError(400, 'PRECISION_ARM_START_FAILED', (error as Error).message); }
+    return;
+  }
+  if (options.precisionLocal && precisionArm && method === 'GET') {
+    if (!expectedControl) throw new ApiError(409, 'CONTROL_GUARD_REQUIRED', '查询 ARM 精度任务需要原控制端身份。');
+    try { sendJson(res, 200, await options.precisionLocal().armResult(decodeURIComponent(precisionArm[1]), { database_id: expectedControl.databaseId, data_root_id: expectedControl.dataRootId })); }
+    catch (error) { throw new ApiError(400, 'PRECISION_ARM_RESULT_UNAVAILABLE', (error as Error).message); }
+    return;
+  }
+  const precisionLocal = pathname.match(/^\/v1\/precision\/local\/([^/]+)$/);
+  if (options.precisionLocal && method === 'GET' && precisionLocal) {
+    if (!expectedControl) throw new ApiError(409, 'CONTROL_GUARD_REQUIRED', '查询精度任务需要原控制端身份，请使用原页面核对。');
+    try { sendJson(res, 200, await options.precisionLocal().result(decodeURIComponent(precisionLocal[1]), { database_id: expectedControl.databaseId, data_root_id: expectedControl.dataRootId })); }
+    catch (error) { throw new ApiError(400, 'PRECISION_RESULT_UNAVAILABLE', (error as Error).message); }
+    return;
+  }
+  const precisionRaw = pathname.match(/^\/v1\/precision\/local\/([^/]+)\/raw$/);
+  if (options.precisionLocal && method === 'GET' && precisionRaw) {
+    if (!expectedControl) throw new ApiError(409, 'CONTROL_GUARD_REQUIRED', '读取精度原始输出需要原控制端身份');
+    const library = url.searchParams.get('library') ?? '';
+    try { sendJson(res, 200, await options.precisionLocal().rawOutput(decodeURIComponent(precisionRaw[1]), library, { database_id: expectedControl.databaseId, data_root_id: expectedControl.dataRootId })); }
+    catch (error) { throw new ApiError(400, 'PRECISION_RAW_OUTPUT_UNAVAILABLE', (error as Error).message); }
+    return;
+  }
+  const precisionAnalysis = pathname.match(/^\/v1\/precision\/local\/([^/]+)\/analyze$/);
+  if (options.precisionLocal && options.projectService && method === 'POST' && precisionAnalysis) {
+    if (!expectedControl) throw new ApiError(409, 'CONTROL_GUARD_REQUIRED', '精度分析需要原控制端身份保护。');
+    host.assertExecutionOwnership();
+    const body = await readJson(req);
+    requireControlIdentity(options, expectedControl.databaseId, expectedControl.dataRootId);
+    host.assertExecutionOwnership();
+    if (typeof body.project_id !== 'string' || !body.project_id) throw new ApiError(400, 'INVALID_ARGUMENT', '请选择模型配置所属项目');
+    try {
+      const project = options.projectService.get(body.project_id);
+      const config = loadOptimizationConfig(project.config_path).config;
+      sendJson(res, 200, { analysis: await options.precisionLocal().analyze(decodeURIComponent(precisionAnalysis[1]), config, { database_id: expectedControl.databaseId, data_root_id: expectedControl.dataRootId }) });
+    } catch (error) { throw new ApiError(400, 'PRECISION_ANALYSIS_FAILED', (error as Error).message); }
     return;
   }
   if (method === 'POST' && pathname === MANAGED_SHUTDOWN_PATH) {
@@ -183,7 +265,8 @@ async function handle(host: TaskHost, req: http.IncomingMessage, res: http.Serve
   const testingControl = expectedControl ? { database_id: expectedControl.databaseId, data_root_id: expectedControl.dataRootId } : undefined;
   if (options.testingService && await testingRoutes(req, res, url, options.testingService, () => host.assertExecutionOwnership(), testingControl,
     () => { if (expectedControl) requireControlIdentity(options, expectedControl.databaseId, expectedControl.dataRootId); },
-    () => currentControlIdentity(options))) return;
+    () => currentControlIdentity(options), options.projectService)) return;
+  if (options.precisionAgent && await precisionAgentRoutes(req, res, url, options.precisionAgent, () => host.assertExecutionOwnership(), currentControlIdentity(options))) return;
   if (options.projectService) {
     try {
       if (await machineRoutes(req, res, url, options.projectService.machines)) return;

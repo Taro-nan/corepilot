@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,14 +11,18 @@ import type { ExperimentExecutionPlan, ExperimentStatusResponse } from '../src/c
 import { RunnerClient, RunnerClientError } from '../src/client/runner-client.js';
 import { startRunnerHttpServer, type RunningRunnerServer } from '../src/runner/http-server.js';
 import { SqliteRunnerStore } from '../src/runner/sqlite-runner-store.js';
+import { ExperimentExecutor } from '../src/runner/experiment-executor.js';
+import { MachineCoordinator } from '../src/runner/machine-coordinator.js';
 import { sourceTreeSha256 } from '../src/core/source-identity.js';
 import { evaluatorBundleSha256, loadFormalEvaluatorBundle } from '../src/evaluator/formal-evaluator.js';
 import { createFormalEvaluatorSteps } from '../src/evaluator/formal-plan.js';
+import { parseValidationQuality, validationQualityResult } from '../src/evaluator/validation-quality.js';
 import { createFormalEvaluatorFixture } from './formal-evaluator-fixture.js';
+import { fakeEnforcedResourceRunner } from './formal-resource-fixture.js';
 import { buildSshCommandArgs, serializeRemoteArgv } from '../src/testpack/remote-transport.js';
 import { runValidationCommand } from '../src/workspace/validation-runner.js';
 import { exportGitSourceArchive } from '../src/workspace/git-source-archive.js';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { sourceTreeSha256Async } from '../src/core/source-identity.js';
 
 const TOKEN = 'runner-test-token-not-a-secret';
@@ -32,7 +37,7 @@ test('unchanged correctness code executes known-bad implementations; valid FAIL 
     fs.writeFileSync(script, `const fs=require('fs'),crypto=require('crypto');const artifact=process.argv[2];
 const values=Array.from({length:17},(_,i)=>i+1), result=require(artifact)(values);
 const passed=result.length===values.length && result.every((x,i)=>x===values[i]*2);
-console.log('COREPILOT_MEASUREMENT '+JSON.stringify({kind:'CORRECTNESS_CASE',role:'EVALUATOR',subject_id:'tail17',sample_index:null,value:passed?'PASS':'FAIL',unit:null,validity:'VALID',domain_payload:{parameters:{length:17},artifact_identity:{sha256:crypto.createHash('sha256').update(fs.readFileSync(artifact)).digest('hex'),input_path:artifact,resolved_symbol_path:artifact},evaluator_binary_identity:{sha256:'${'c'.repeat(64)}'}}}));process.exit(passed?0:1);`);
+console.log('COREPILOT_MEASUREMENT '+JSON.stringify({kind:'CORRECTNESS_CASE',role:'EVALUATOR',subject_id:'tail17',sample_index:null,value:passed?'PASS':'FAIL',unit:null,validity:'VALID',domain_payload:{parameters:{length:17},artifact_identity:{sha256:crypto.createHash('sha256').update(fs.readFileSync(artifact)).digest('hex'),input_path:artifact,resolved_symbol_path:artifact},evaluator_binary_identity:{sha256:'${'c'.repeat(64)}'}}}));`);
     for (const [id, artifact, expected] of [['correct', good, 'MISSED'], ['fault', bad, 'DETECTED']] as const) {
       const run = plan(item.root, `sensitivity:${id}`, '');
       run.steps[0] = { step: 'CORRECTNESS', command: { executable: process.execPath, args: [script, artifact], cwd: item.root, environment: {}, timeout_ms: 5000 },
@@ -43,6 +48,12 @@ console.log('COREPILOT_MEASUREMENT '+JSON.stringify({kind:'CORRECTNESS_CASE',rol
       assert.equal((await waitForStatus(item.client, run.experiment.experiment_id, ['SUCCEEDED', 'FAILED'])).status, 'SUCCEEDED');
       const measured = (await item.client.getMeasurements(run.experiment.experiment_id)).measurements;
       assert.equal(measured.length, 1); assert.equal(measured[0].kind, 'OBSERVATION'); assert.equal(measured[0].value, expected);
+      const commands = (await item.client.getCommandExecutions(run.experiment.experiment_id)).command_executions;
+      assert.equal(measured[0].domain_payload.command_execution_id, commands[0].command_execution_id);
+      const quality = parseValidationQuality({ schema_version: 1, coverage: [], probes: [{ probe_id: id, defect: 'omits SIMD tail',
+        artifact: 'sensitivity/probe.so', input_ids: ['tail17'] }] }, ['tail17']);
+      assert.equal(validationQualityResult(quality, [{ input_id: 'tail17' }], measured, commands, ['tail17']).status,
+        expected === 'DETECTED' ? 'PASSED' : 'FAILED', 'the original Runner output is independently checked');
     }
     fs.writeFileSync(bad, 'throw new Error("broken ABI")');
     const crash = plan(item.root, 'sensitivity:crash', '');
@@ -53,6 +64,31 @@ console.log('COREPILOT_MEASUREMENT '+JSON.stringify({kind:'CORRECTNESS_CASE',rol
     await item.client.submitExperiment(crash);
     assert.equal((await waitForStatus(item.client, 'sensitivity:crash', ['FAILED'])).failure_category, 'EVALUATOR_FAILURE');
     assert.equal((await item.client.getMeasurements('sensitivity:crash')).measurements.length, 0);
+
+    // A test program can print FAIL and then crash; that is not a completed
+    // diagnostic and must not become evidence that the defect was detected.
+    fs.writeFileSync(bad, 'module.exports = a => a.map((x,i) => i < 16 ? x * 2 : 0);');
+    const source = fs.readFileSync(script, 'utf8');
+    for (const [name, suffix, code] of [['throw', "throw new Error('late failure')", 1], ['exit', 'process.exit(2)', 2]] as const) {
+      fs.writeFileSync(script, `${source}\n${suffix};`);
+      const lateCrash = structuredClone(crash);
+      lateCrash.experiment.experiment_id = `sensitivity:late-${name}`;
+      await item.client.submitExperiment(lateCrash);
+      assert.equal((await waitForStatus(item.client, lateCrash.experiment.experiment_id, ['FAILED'])).failure_category, 'EVALUATOR_FAILURE');
+      assert.equal((await item.client.getMeasurements(lateCrash.experiment.experiment_id)).measurements.length, 0);
+      const commands = (await item.client.getCommandExecutions(lateCrash.experiment.experiment_id)).command_executions;
+      assert.equal(commands[0].exit_code, code);
+      assert.match(commands[0].stdout, /COREPILOT_MEASUREMENT/);
+    }
+    fs.writeFileSync(script, `${source}\nprocess.stdout.write('x'.repeat(2200000));`);
+    const truncated = structuredClone(crash);
+    truncated.experiment.experiment_id = 'sensitivity:truncated';
+    await item.client.submitExperiment(truncated);
+    const truncatedStatus = await waitForStatus(item.client, truncated.experiment.experiment_id, ['FAILED']);
+    assert.equal(truncatedStatus.failure_category, 'INVALID_EXPERIMENT');
+    assert.equal((await item.client.getMeasurements(truncated.experiment.experiment_id)).measurements.length, 0);
+    const truncatedCommands = (await item.client.getCommandExecutions(truncated.experiment.experiment_id)).command_executions;
+    assert.equal(truncatedCommands[0].stdout_truncated, true);
   } finally { await item.server.close(); fs.rmSync(item.root, { recursive: true, force: true }); }
 });
 
@@ -153,6 +189,15 @@ test('unqualified development comparisons enforce declared resources and reject 
       assert.equal(result.status, length === 64 ? 'SUCCEEDED' : 'FAILED');
       if (length === 32) assert.match(result.failure?.message ?? '', /parameters differ/);
       else {
+        const env = (result.observed_context as { measurement_environment: { before: { declared_cpu_observations: { scope: string; cpus: Array<{ cpu: number }> } }; after: { declared_cpu_observations: { cpus: Array<{ cpu: number }> } } } }).measurement_environment;
+        assert.equal(env.before.declared_cpu_observations.scope, 'declared');
+        assert.deepEqual(env.before.declared_cpu_observations.cpus.map(row => row.cpu), [2, 3]);
+        assert.deepEqual(env.after.declared_cpu_observations.cpus.map(row => row.cpu), [2, 3]);
+        for (const snapshot of [env.before, env.after]) {
+          const counters = (snapshot as unknown as { declared_cpu_time_counters: { cpus: Array<{ cpu: number }> } | null }).declared_cpu_time_counters;
+          if (process.platform === 'linux') assert.deepEqual(counters?.cpus.map(row => row.cpu), [2, 3]);
+          else assert.equal(counters, null);
+        }
         const measurements = await client.getMeasurements(id);
         assert.equal(measurements.measurements[0].domain_payload.development_only, true);
         assert.equal(measurements.measurements[0].evaluator, null);
@@ -169,7 +214,7 @@ interface Harness {
   client: RunnerClient;
 }
 
-async function harness(existing?: { root: string; dbPath: string }): Promise<Harness> {
+async function harness(existing?: { root: string; dbPath: string }, requireResources = false): Promise<Harness> {
   const root = existing?.root ?? fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-runner-'));
   const dbPath = existing?.dbPath ?? path.join(root, 'runner.sqlite');
   const server = await startRunnerHttpServer({
@@ -178,6 +223,7 @@ async function harness(existing?: { root: string; dbPath: string }): Promise<Har
     token: TOKEN,
     dbPath,
     workspaceRoot: root,
+    ...(requireResources ? { resourceEnforcement: 'REQUIRED' as const, formalResourceCommandRunner: fakeEnforcedResourceRunner } : {}),
   });
   return { root, dbPath, server, client: new RunnerClient({ baseUrl: server.url, token: TOKEN }) };
 }
@@ -255,6 +301,251 @@ test('Runner owns one durable FIFO lane across builds and measurements, queued c
   } finally { await item.server.close(); fs.rmSync(item.root, { recursive: true, force: true }); }
 });
 
+test('separate Runner databases coordinate a shared machine lane and preserve unknown ownership', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-shared-machine-'));
+  const common = { host: '127.0.0.1', port: 0, token: TOKEN, workspaceRoot: root, machineCoordinatorPath: path.join(root, 'machine.sqlite') };
+  const first = await startRunnerHttpServer({ ...common, dbPath: path.join(root, 'runner-a.sqlite') });
+  const second = await startRunnerHttpServer({ ...common, dbPath: path.join(root, 'runner-b.sqlite') });
+  const a = new RunnerClient({ baseUrl: first.url, token: TOKEN });
+  const b = new RunnerClient({ baseUrl: second.url, token: TOKEN });
+  try {
+    const [aInfo, bInfo] = await Promise.all([a.probe(), b.probe()]);
+    assert.equal(aInfo.health.machine_coordination?.mode, 'cooperative-whole-machine-v1');
+    assert.equal(aInfo.health.machine_coordination?.coordinator_id, bInfo.health.machine_coordination?.coordinator_id);
+    await a.submitExperiment(plan(root, 'machine:a', "setTimeout(()=>console.log('done'),700)"));
+    await waitForStatus(a, 'machine:a', ['RUNNING']);
+    await b.submitExperiment(plan(root, 'machine:b', "console.log('second')"));
+    const waiting = await b.getExperiment('machine:b');
+    assert.equal(waiting.status, 'PENDING'); assert.equal(waiting.queue?.waiting_for, 'machine:a');
+    assert.equal((await b.getCommandExecutions('machine:b')).command_executions.length, 0);
+    const completedA = await waitForStatus(a, 'machine:a', ['SUCCEEDED']); await waitForStatus(b, 'machine:b', ['SUCCEEDED']);
+    const observation = completedA.observed_context?.machine_coordination as { coordinator_id: string; scope: string; claim_acquired_at: string };
+    assert.equal(observation.coordinator_id, aInfo.health.machine_coordination?.coordinator_id);
+    assert.equal(observation.scope, 'cooperating-runners-only'); assert.ok(observation.claim_acquired_at);
+    const ac = (await a.getCommandExecutions('machine:a')).command_executions[0];
+    const bc = (await b.getCommandExecutions('machine:b')).command_executions[0];
+    assert.ok(Date.parse(bc.start_time) >= Date.parse(ac.end_time));
+    await a.submitExperiment(plan(root, 'machine:unknown', 'setInterval(()=>{},1000)', { timeoutMs: 30_000 }));
+    await waitForStatus(a, 'machine:unknown', ['RUNNING']);
+    await b.submitExperiment(plan(root, 'machine:after', "console.log('after')"));
+    await a.cancelExperiment('machine:unknown');
+    await waitForStatus(a, 'machine:unknown', ['UNKNOWN']);
+    assert.equal((await b.getExperiment('machine:after')).status, 'PENDING');
+    assert.equal((await b.getCommandExecutions('machine:after')).command_executions.length, 0);
+    for (let i = 0; i < 50; i++) {
+      try { await a.confirmExperimentStopped('machine:unknown', 'test-maintainer', 'Fixture process termination verified'); break; }
+      catch (error) { if (i === 49) throw error; await new Promise(resolve => setTimeout(resolve, 20)); }
+    }
+    await waitForStatus(b, 'machine:after', ['SUCCEEDED']);
+  } finally { await first.close(); await second.close(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a crash after shared lane acquisition preserves the pending job as unknown until confirmation', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-machine-recovery-'));
+  const dbPath = path.join(root, 'runner.sqlite'), machinePath = path.join(root, 'machine.sqlite');
+  const store = new SqliteRunnerStore(dbPath); store.init();
+  const pending = plan(root, 'machine:interrupted', "console.log('must not run')");
+  store.createExecution({ ...pending, current_step: null, cancel_requested: false, failure: null });
+  const storeId = store.resolveStoreInstanceId(); store.close();
+  const coordinator = new MachineCoordinator(machinePath);
+  assert.equal(coordinator.acquire({ store_id: storeId, experiment_id: pending.experiment.experiment_id, acquired_at: new Date().toISOString() }), true);
+  coordinator.close();
+  const server = await startRunnerHttpServer({ host: '127.0.0.1', port: 0, token: TOKEN, workspaceRoot: root, dbPath, machineCoordinatorPath: machinePath });
+  const client = new RunnerClient({ baseUrl: server.url, token: TOKEN });
+  try {
+    const recovered = await client.getExperiment(pending.experiment.experiment_id);
+    assert.equal(recovered.status, 'UNKNOWN'); assert.ok(recovered.queue?.acquired_at); assert.equal(recovered.queue?.released_at, null);
+    assert.equal((await client.getCommandExecutions(pending.experiment.experiment_id)).command_executions.length, 0);
+    await client.confirmExperimentStopped(pending.experiment.experiment_id, 'test-maintainer', 'Fixture confirms no process started');
+    await client.submitExperiment(plan(root, 'machine:next', "console.log('ok')"));
+    await waitForStatus(client, 'machine:next', ['SUCCEEDED']);
+  } finally { await server.close(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a configured Runner cannot restart without its original coordinator database identity', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-machine-binding-'));
+  const dbPath = path.join(root, 'runner.sqlite'), machinePath = path.join(root, 'machine.sqlite');
+  const common = { host: '127.0.0.1', port: 0, token: TOKEN, workspaceRoot: root, dbPath };
+  let server = await startRunnerHttpServer({ ...common, machineCoordinatorPath: machinePath });
+  try {
+    const client = new RunnerClient({ baseUrl: server.url, token: TOKEN });
+    await client.submitExperiment(plan(root, 'machine:binding', "console.log('ok')"));
+    await waitForStatus(client, 'machine:binding', ['SUCCEEDED']);
+    await server.close();
+    await assert.rejects(startRunnerHttpServer(common), /bound to a different machine coordinator/);
+    await assert.rejects(startRunnerHttpServer({ ...common, machineCoordinatorPath: path.join(root, 'wrong.sqlite') }), /bound to a different machine coordinator/);
+    server = await startRunnerHttpServer({ ...common, machineCoordinatorPath: machinePath });
+    assert.equal((await new RunnerClient({ baseUrl: server.url, token: TOKEN }).getExperiment('machine:binding')).status, 'SUCCEEDED');
+  } finally { await server.close(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a terminal job with a stale machine claim requires an audited human stop confirmation', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-machine-terminal-'));
+  const dbPath = path.join(root, 'runner.sqlite'), machinePath = path.join(root, 'machine.sqlite');
+  const store = new SqliteRunnerStore(dbPath); store.init();
+  const saved = plan(root, 'machine:completed-stale', "console.log('already completed')");
+  saved.experiment.status = 'SUCCEEDED'; saved.experiment.validity = 'VALID';
+  const now = new Date().toISOString();
+  store.createExecution({ ...saved, current_step: null, cancel_requested: false, failure: null,
+    queue: { policy: 'runner-exclusive-fifo-v1', sequence: 1, enqueued_at: now, acquired_at: now, released_at: now, wait_ms: 0 } });
+  const storeId = store.resolveStoreInstanceId(); store.close();
+  const coordinator = new MachineCoordinator(machinePath);
+  assert.equal(coordinator.acquire({ store_id: storeId, experiment_id: saved.experiment.experiment_id, acquired_at: now }), true);
+  coordinator.close();
+  const server = await startRunnerHttpServer({ host: '127.0.0.1', port: 0, token: TOKEN, workspaceRoot: root, dbPath, machineCoordinatorPath: machinePath });
+  const client = new RunnerClient({ baseUrl: server.url, token: TOKEN });
+  try {
+    await client.submitExperiment(plan(root, 'machine:after-stale', "console.log('next')"));
+    assert.equal((await client.getExperiment('machine:after-stale')).status, 'PENDING');
+    await assert.rejects(client.confirmExperimentStopped(saved.experiment.experiment_id, '', 'no reviewer'), /reviewer/);
+    assert.equal((await client.getExperiment('machine:after-stale')).status, 'PENDING');
+    const confirmed = await client.confirmExperimentStopped(saved.experiment.experiment_id, 'maintainer', 'Verified prior process tree stopped');
+    assert.equal(confirmed.status, 'SUCCEEDED');
+    await waitForStatus(client, 'machine:after-stale', ['SUCCEEDED']);
+    const db = new DatabaseSync(machinePath);
+    try {
+      const receipt = db.prepare('SELECT store_id,experiment_id,reviewer,reason FROM machine_release_receipts').get();
+      assert.deepEqual({ ...receipt }, { store_id: storeId, experiment_id: saved.experiment.experiment_id, reviewer: 'maintainer', reason: 'Verified prior process tree stopped' });
+    } finally { db.close(); }
+  } finally { await server.close(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('loss of the shared claim during a command preserves facts and blocks the local queue', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-machine-claim-loss-'));
+  const machinePath = path.join(root, 'machine.sqlite'), marker = path.join(root, 'started');
+  const server = await startRunnerHttpServer({ host: '127.0.0.1', port: 0, token: TOKEN, workspaceRoot: root,
+    dbPath: path.join(root, 'runner.sqlite'), machineCoordinatorPath: machinePath });
+  const client = new RunnerClient({ baseUrl: server.url, token: TOKEN });
+  try {
+    await client.submitExperiment(plan(root, 'machine:lost', `require('fs').writeFileSync(${JSON.stringify(marker)}, 'started');setTimeout(()=>console.log('finished'),600)`));
+    for (let i = 0; i < 100 && !fs.existsSync(marker); i++) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(fs.existsSync(marker), true);
+    const coordinator = new MachineCoordinator(machinePath);
+    try { const owner = coordinator.owner()!; coordinator.release(owner.store_id, owner.experiment_id); }
+    finally { coordinator.close(); }
+    const result = await waitForStatus(client, 'machine:lost', ['UNKNOWN']);
+    assert.match(result.failure?.message ?? '', /machine lane ownership/);
+    assert.equal(result.queue?.released_at, null);
+    assert.equal((await client.getCommandExecutions('machine:lost')).command_executions.length, 1);
+    await client.submitExperiment(plan(root, 'machine:after-loss', "console.log('next')"));
+    assert.equal((await client.getExperiment('machine:after-loss')).status, 'PENDING');
+    await client.confirmExperimentStopped('machine:lost', 'maintainer', 'Fixture process has exited');
+    await waitForStatus(client, 'machine:after-loss', ['SUCCEEDED']);
+  } finally { await server.close(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a second live Runner cannot take over the same database or rewrite its running job as interrupted', async () => {
+  const item = await harness();
+  let competing: RunningRunnerServer | undefined;
+  let replacement: RunningRunnerServer | undefined;
+  try {
+    await item.client.submitExperiment(plan(item.root, 'queue:live-owner', 'setInterval(()=>{},1000)', { timeoutMs: 30_000 }));
+    await waitForStatus(item.client, 'queue:live-owner', ['RUNNING']);
+    await assert.rejects(async () => {
+      competing = await startRunnerHttpServer({ host: '127.0.0.1', port: 0, token: TOKEN, dbPath: item.dbPath, workspaceRoot: item.root });
+    }, /active Runner/);
+    assert.equal((await item.client.getExperiment('queue:live-owner')).status, 'RUNNING');
+    await item.server.close();
+    replacement = await startRunnerHttpServer({ host: '127.0.0.1', port: 0, token: TOKEN, dbPath: item.dbPath, workspaceRoot: item.root });
+    const replacementClient = new RunnerClient({ baseUrl: replacement.url, token: TOKEN });
+    const recovered = await replacementClient.getExperiment('queue:live-owner');
+    assert.equal(recovered.status, 'UNKNOWN');
+    assert.equal(recovered.queue?.released_at, null);
+  } finally {
+    if (competing) await competing.close();
+    if (replacement) await replacement.close();
+    await item.server.close();
+    fs.rmSync(item.root, { recursive: true, force: true });
+  }
+});
+
+test('Runner ownership blocks another process and permits recovery only after its owner exits', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-runner-owner-'));
+  const dbPath = path.join(root, 'runner.sqlite');
+  const child = spawn(process.execPath, ['--import', 'tsx', path.resolve('tests/runner-owner-worker.ts'), root],
+    { cwd: process.cwd(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  let runner: RunningRunnerServer | undefined;
+  let competing: RunningRunnerServer | undefined;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('owner fixture did not start')), 10_000);
+      child.stdout.on('data', chunk => { if (String(chunk).includes('ready')) { clearTimeout(timer); resolve(); } });
+      child.once('error', error => { clearTimeout(timer); reject(error); });
+      child.once('exit', code => { clearTimeout(timer); reject(new Error(`owner fixture exited early: ${code}`)); });
+    });
+    await assert.rejects(async () => {
+      competing = await startRunnerHttpServer({ host: '127.0.0.1', port: 0, token: TOKEN, dbPath, workspaceRoot: root });
+    }, /active Runner/);
+    const exited = new Promise<void>(resolve => child.once('exit', () => resolve()));
+    child.kill();
+    await exited;
+    runner = await startRunnerHttpServer({ host: '127.0.0.1', port: 0, token: TOKEN, dbPath, workspaceRoot: root });
+    const client = new RunnerClient({ baseUrl: runner.url, token: TOKEN });
+    assert.equal((await client.health()).status, 'READY');
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise<void>(resolve => child.once('exit', () => resolve()));
+      child.kill(); await exited;
+    }
+    if (competing) await competing.close();
+    if (runner) await runner.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('simultaneous Runner processes cannot both acquire the same database', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-runner-owner-race-'));
+  const store = new SqliteRunnerStore(path.join(root, 'runner.sqlite')); store.init(); store.close();
+  const children = [0, 1].map(() => spawn(process.execPath, ['--import', 'tsx', path.resolve('tests/runner-owner-worker.ts'), root],
+    { cwd: process.cwd(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }));
+  const outcome = (child: typeof children[number]) => new Promise<{ status: 'ready' | 'rejected'; error: string }>((resolve, reject) => {
+    let stderr = '';
+    const timer = setTimeout(() => reject(new Error('owner race fixture timed out')), 10_000);
+    child.stderr.on('data', chunk => { stderr += String(chunk); });
+    child.stdout.on('data', chunk => { if (String(chunk).includes('ready')) { clearTimeout(timer); resolve({ status: 'ready', error: stderr }); } });
+    child.once('error', error => { clearTimeout(timer); reject(error); });
+    child.once('close', () => { clearTimeout(timer); resolve({ status: 'rejected', error: stderr }); });
+  });
+  try {
+    const outcomes = await Promise.all(children.map(outcome));
+    assert.equal(outcomes.filter(item => item.status === 'ready').length, 1);
+    const rejected = outcomes.find(item => item.status === 'rejected');
+    assert.ok(rejected); assert.match(rejected.error, /active Runner/);
+  } finally {
+    for (const child of children) if (child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise<void>(resolve => child.once('exit', () => resolve()));
+      child.kill(); await exited;
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Runner refuses an unverified owner without clearing or rewriting its database record', async () => {
+  let pidNamespace: string | null = null;
+  if (process.platform === 'linux') { try { pidNamespace = fs.readlinkSync('/proc/self/ns/pid'); } catch { /* explicitly unknown */ } }
+  const missingToken = JSON.stringify({ version: 1, pid: 2147483647, hostname: os.hostname(), platform: process.platform, pid_namespace: pidNamespace });
+  for (const owner of ['{broken', JSON.stringify({ version: 1, token: 'old', pid: 1, hostname: 'another-host-for-test', platform: process.platform }), missingToken]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-unknown-owner-'));
+    const dbPath = path.join(root, 'runner.sqlite');
+    const store = new SqliteRunnerStore(dbPath); store.init(); store.close();
+    const db = new DatabaseSync(dbPath);
+    db.prepare("INSERT INTO runner_metadata(key, value) VALUES ('executor_owner', ?)").run(owner);
+    db.close();
+    let unexpected: RunningRunnerServer | undefined;
+    try {
+      await assert.rejects(async () => {
+        unexpected = await startRunnerHttpServer({ host: '127.0.0.1', port: 0, token: TOKEN, dbPath, workspaceRoot: root });
+      }, /ownership/);
+      const verify = new DatabaseSync(dbPath);
+      try { assert.equal((verify.prepare("SELECT value FROM runner_metadata WHERE key = 'executor_owner'").get() as { value: string }).value, owner); }
+      finally { verify.close(); }
+    } finally {
+      if (unexpected) await unexpected.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
 for (const priorStatus of ['RUNNING', 'UNKNOWN'] as const) test(`${priorStatus} process ownership blocks recovered pending work until an explicit stopped receipt, without rewriting historical failure`, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-queue-restart-'));
   const dbPath = path.join(root, 'runner.sqlite');
@@ -278,6 +569,105 @@ for (const priorStatus of ['RUNNING', 'UNKNOWN'] as const) test(`${priorStatus} 
   } finally { await item.server.close(); fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test('acquired pending work becomes UNKNOWN on restart and blocks the queue until stopped confirmation', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-queue-acquired-'));
+  const dbPath = path.join(root, 'runner.sqlite');
+  const store = new SqliteRunnerStore(dbPath); store.init();
+  const acquired = plan(root, 'queue:acquired-before-start', "console.log('must not replay')");
+  const acquiredAt = new Date().toISOString();
+  store.createExecution({ ...acquired, current_step: null, cancel_requested: false, failure: null,
+    queue: { policy: 'runner-exclusive-fifo-v1', sequence: store.allocateQueueSequence(), enqueued_at: acquiredAt,
+      acquired_at: acquiredAt, released_at: null, wait_ms: 0 } });
+  const pending = plan(root, 'queue:after-acquired', "console.log('pending resumed')");
+  store.createExecution({ ...pending, current_step: null, cancel_requested: false, failure: null });
+  store.close();
+  let item = await harness({ root, dbPath });
+  try {
+    const history = await item.client.getExperiment('queue:acquired-before-start');
+    assert.equal(history.status, 'UNKNOWN');
+    assert.equal(history.queue?.acquired_at, acquiredAt);
+    assert.equal(history.queue?.released_at, null);
+    assert.equal((await item.client.getExperiment('queue:after-acquired')).queue?.waiting_for, 'queue:acquired-before-start');
+    assert.equal((await item.client.getCommandExecutions('queue:acquired-before-start')).command_executions.length, 0);
+    await item.server.close();
+    item = await harness({ root, dbPath });
+    assert.equal((await item.client.getExperiment('queue:acquired-before-start')).status, 'UNKNOWN');
+    assert.equal((await item.client.getExperiment('queue:after-acquired')).queue?.waiting_for, 'queue:acquired-before-start');
+    await item.client.confirmExperimentStopped('queue:acquired-before-start', 'maintainer', 'Verified no old process remains');
+    await waitForStatus(item.client, 'queue:after-acquired', ['SUCCEEDED']);
+    const released = await item.client.getExperiment('queue:acquired-before-start');
+    assert.equal(released.status, 'UNKNOWN');
+    assert.equal(released.failure?.code, 'RUNNER_RESTART');
+    assert.ok(released.queue?.stop_confirmation);
+  } finally { await item.server.close(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+for (const preflightFails of [false, true]) test(`pending cancellation survives asynchronous candidate preflight ${preflightFails ? 'failure' : 'success'}`, async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-cancel-preflight-'));
+  const store = new SqliteRunnerStore(path.join(root, 'runner.sqlite'));
+  const executor = new ExperimentExecutor(store, { workspaceRoot: root });
+  let release!: () => void;
+  let entered!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  const preflightEntered = new Promise<void>(resolve => { entered = resolve; });
+  const states: string[] = [];
+  const save = store.saveExecution.bind(store);
+  store.saveExecution = record => { if (record.experiment.experiment_id === 'queue:cancel-preflight') states.push(record.experiment.status); save(record); };
+  (executor as unknown as { verifyCandidate: () => Promise<void> }).verifyCandidate = async () => {
+    entered(); await pending;
+    if (preflightFails) throw new Error('candidate verification failed after cancellation');
+  };
+  executor.initialize();
+  const first = plan(root, 'queue:cancel-preflight', "throw new Error('must not run')");
+  first.candidate = { candidate_id: first.experiment.candidate_id!, commit: 'candidate-commit', tree: 'candidate-tree',
+    source_sha256: 'a'.repeat(64), workspace_path: root };
+  try {
+    executor.submit(first);
+    await preflightEntered;
+    assert.equal(executor.cancel(first.experiment.experiment_id)?.status, 'CANCELLED');
+    executor.submit(plan(root, 'queue:after-cancel-preflight', "console.log('next')"));
+    const afterCancel = states.length;
+    release();
+    for (let attempt = 0; attempt < 200; attempt++) {
+      if (executor.getExperiment('queue:after-cancel-preflight')?.status === 'SUCCEEDED') break;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.equal(executor.getExperiment('queue:after-cancel-preflight')?.status, 'SUCCEEDED');
+    const final = executor.getExperiment(first.experiment.experiment_id);
+    assert.equal(final?.status, 'CANCELLED');
+    assert.equal(final?.failure, null);
+    assert.equal(executor.getCommandExecutions(first.experiment.experiment_id)?.command_executions.length, 0);
+    assert.ok(!states.slice(afterCancel).some(status => status === 'RUNNING' || status === 'FAILED'), 'cancelled preflight must not revive or fail the original task');
+  } finally { release(); await executor.shutdown(); executor.closeStore(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('shutdown during asynchronous preflight retains UNKNOWN ownership until explicit reconciliation', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-shutdown-preflight-'));
+  const store = new SqliteRunnerStore(path.join(root, 'runner.sqlite'));
+  const executor = new ExperimentExecutor(store, { workspaceRoot: root });
+  let release!: () => void;
+  let entered!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  const preflightEntered = new Promise<void>(resolve => { entered = resolve; });
+  (executor as unknown as { verifyCandidate: () => Promise<void> }).verifyCandidate = async () => { entered(); await pending; };
+  executor.initialize();
+  const first = plan(root, 'queue:shutdown-preflight', "throw new Error('must not run')");
+  first.candidate = { candidate_id: first.experiment.candidate_id!, commit: 'candidate-commit', tree: 'candidate-tree',
+    source_sha256: 'a'.repeat(64), workspace_path: root };
+  try {
+    executor.submit(first);
+    await preflightEntered;
+    const shutdown = executor.shutdown();
+    assert.equal(executor.getExperiment(first.experiment.experiment_id)?.status, 'UNKNOWN');
+    release(); await shutdown;
+    const final = executor.getExperiment(first.experiment.experiment_id);
+    assert.equal(final?.status, 'UNKNOWN');
+    assert.ok(final?.queue?.acquired_at);
+    assert.equal(final?.queue?.released_at, null);
+    assert.equal(executor.getCommandExecutions(first.experiment.experiment_id)?.command_executions.length, 0);
+  } finally { release(); await executor.shutdown(); executor.closeStore(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test('runner health, machine probe, authentication, and missing experiment responses are real HTTP RPC', async () => {
   const item = await harness();
   try {
@@ -291,6 +681,8 @@ test('runner health, machine probe, authentication, and missing experiment respo
     assert.equal(machine.architecture, os.arch());
     assert.equal(machine.kernel, os.release());
     assert.ok(machine.cpu_count >= 1);
+    assert.equal(machine.runtime_cpu_features?.scope, 'process');
+    assert.ok(['YES', 'NO', 'UNKNOWN'].includes(machine.runtime_cpu_features?.asimd ?? ''));
 
     const unauthenticated = new RunnerClient({ baseUrl: item.server.url, token: 'wrong-token' });
     await assert.rejects(() => unauthenticated.health(), (error: unknown) => error instanceof RunnerClientError && error.status === 401 && error.code === 'UNAUTHORIZED');
@@ -333,6 +725,8 @@ test('POST returns while the command is RUNNING, then retains command output and
     const completed = await waitForStatus(item.client, submitted.experiment_id, ['SUCCEEDED']);
     assert.equal(completed.current_step, null);
     assert.equal(completed.failure_category, null);
+    const observedMachine = (completed.observed_context as { machine: { runtime_cpu_features?: { scope: string } } }).machine;
+    assert.equal(observedMachine.runtime_cpu_features?.scope, 'process');
 
     const commands = await item.client.getCommandExecutions(submitted.experiment_id);
     assert.equal(commands.command_executions.length, 1);
@@ -374,7 +768,7 @@ test('multiple identities are independent and a failed command produces FAILED',
   }
 });
 
-test('cancel request is distinct from confirmed CANCELLED', async () => {
+test('cancel request remains unresolved until the process tree is independently checked', async () => {
   const item = await harness();
   try {
     await item.client.submitExperiment(plan(item.root, 'experiment:cancel', 'setInterval(()=>{},1000)', { timeoutMs: 10_000 }));
@@ -382,12 +776,97 @@ test('cancel request is distinct from confirmed CANCELLED', async () => {
     const requested = await item.client.cancelExperiment('experiment:cancel');
     assert.equal(requested.cancel_requested, true);
     assert.equal(requested.status, 'RUNNING', 'cancel acknowledgement is not terminal confirmation');
-    const cancelled = await waitForStatus(item.client, 'experiment:cancel', ['CANCELLED']);
-    assert.equal(cancelled.status, 'CANCELLED');
+    const cancelled = await waitForStatus(item.client, 'experiment:cancel', ['UNKNOWN']);
+    assert.equal(cancelled.queue?.released_at, null);
     const commands = await item.client.getCommandExecutions('experiment:cancel');
     assert.equal(commands.command_executions.length, 1);
     assert.equal(commands.command_executions[0].cancelled, true);
+    await item.client.confirmExperimentStopped('experiment:cancel', 'maintainer', 'Verified the controlled test process stopped');
+    const reconciled = await item.client.getExperiment('experiment:cancel');
+    assert.equal(reconciled.status, 'UNKNOWN');
+    assert.ok(reconciled.queue?.stop_confirmation);
   } finally {
+    await item.server.close();
+    fs.rmSync(item.root, { recursive: true, force: true });
+  }
+});
+
+test('a cancelled command cannot release the runner while an unverified descendant may still run', async () => {
+  const item = await harness();
+  const pidFile = path.join(item.root, 'descendant.pid');
+  let childPid: number | undefined;
+  try {
+    const script = `const fs=require('fs'),cp=require('child_process');` +
+      `const child=cp.spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:'ignore'});` +
+      `child.unref();fs.writeFileSync(${JSON.stringify(pidFile)},String(child.pid));setInterval(()=>{},1000);`;
+    await item.client.submitExperiment(plan(item.root, 'experiment:descendant', script, { timeoutMs: 30_000 }));
+    await waitForStatus(item.client, 'experiment:descendant', ['RUNNING']);
+    for (let i = 0; i < 200 && !fs.existsSync(pidFile); i++) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.ok(fs.existsSync(pidFile), 'the test process started its descendant');
+    childPid = Number(fs.readFileSync(pidFile, 'utf8'));
+    assert.ok(Number.isInteger(childPid) && childPid > 0);
+    await item.client.submitExperiment(plan(item.root, 'experiment:after-descendant', "console.log('next')"));
+    await item.client.cancelExperiment('experiment:descendant');
+    const state = await waitForStatus(item.client, 'experiment:descendant', ['UNKNOWN', 'CANCELLED']);
+    assert.equal(process.kill(childPid, 0), true, 'the descendant is still running after its parent was cancelled');
+    assert.equal(state.status, 'UNKNOWN', 'the parent exit does not prove its descendant stopped');
+    assert.equal(state.queue?.released_at, null);
+    assert.equal((await item.client.getExperiment('experiment:after-descendant')).status, 'PENDING');
+    process.kill(childPid);
+    let descendantStopped = false;
+    for (let i = 0; i < 100; i++) {
+      try { process.kill(childPid, 0); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ESRCH') { descendantStopped = true; break; }
+        throw error;
+      }
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.equal(descendantStopped, true, 'the test confirms the descendant has actually stopped');
+    childPid = undefined;
+    await item.client.confirmExperimentStopped('experiment:descendant', 'maintainer', 'Stopped the test descendant');
+    await waitForStatus(item.client, 'experiment:after-descendant', ['SUCCEEDED']);
+  } finally {
+    if (childPid !== undefined) { try { process.kill(childPid); } catch { /* already exited */ } }
+    await item.server.close();
+    fs.rmSync(item.root, { recursive: true, force: true });
+  }
+});
+
+test('a timed-out command keeps the queue reserved while its descendant is unverified', async () => {
+  const item = await harness();
+  const pidFile = path.join(item.root, 'timeout-descendant.pid');
+  let childPid: number | undefined;
+  try {
+    const script = `const fs=require('fs'),cp=require('child_process');` +
+      `const child=cp.spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:'ignore'});` +
+      `child.unref();fs.writeFileSync(${JSON.stringify(pidFile)},String(child.pid));setInterval(()=>{},1000);`;
+    await item.client.submitExperiment(plan(item.root, 'experiment:timeout-descendant', script, { timeoutMs: 1500 }));
+    await waitForStatus(item.client, 'experiment:timeout-descendant', ['RUNNING']);
+    for (let i = 0; i < 100 && !fs.existsSync(pidFile); i++) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.ok(fs.existsSync(pidFile), 'the test process started its descendant');
+    childPid = Number(fs.readFileSync(pidFile, 'utf8'));
+    assert.ok(Number.isInteger(childPid) && childPid > 0);
+    await item.client.submitExperiment(plan(item.root, 'experiment:after-timeout', "console.log('next')"));
+    const state = await waitForStatus(item.client, 'experiment:timeout-descendant', ['UNKNOWN', 'FAILED']);
+    assert.equal(process.kill(childPid, 0), true, 'the descendant is still running after its parent timed out');
+    assert.equal(state.status, 'UNKNOWN');
+    assert.equal(state.failure?.code, 'COMMAND_TIMED_OUT');
+    assert.equal(state.queue?.released_at, null);
+    assert.equal((await item.client.getExperiment('experiment:after-timeout')).status, 'PENDING');
+    assert.equal((await item.client.getCommandExecutions('experiment:timeout-descendant')).command_executions[0].timed_out, true);
+    process.kill(childPid);
+    for (let i = 0; i < 100; i++) {
+      try { process.kill(childPid, 0); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ESRCH') { childPid = undefined; break; }
+        throw error;
+      }
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.equal(childPid, undefined, 'the test confirms the descendant has actually stopped');
+    await item.client.confirmExperimentStopped('experiment:timeout-descendant', 'maintainer', 'Stopped the test descendant');
+    await waitForStatus(item.client, 'experiment:after-timeout', ['SUCCEEDED']);
+  } finally {
+    if (childPid !== undefined) { try { process.kill(childPid); } catch { /* already exited */ } }
     await item.server.close();
     fs.rmSync(item.root, { recursive: true, force: true });
   }
@@ -437,7 +916,7 @@ test('completed facts survive restart and an interrupted RUNNING record recovers
 });
 
 test('formal execution isolates and verifies evaluator content before and after use', async () => {
-  const item = await harness();
+  const item = await harness(undefined, true);
   const candidateRoot = path.join(item.root, 'candidates', 'candidate-1');
   const evaluatorRoot = path.join(item.root, 'evaluators', 'evaluator-1');
   fs.mkdirSync(candidateRoot, { recursive: true });
@@ -509,7 +988,7 @@ test('formal execution isolates and verifies evaluator content before and after 
 });
 
 test('formal execution rejects the wrong domain and records evaluator tampering as invalid', async () => {
-  const item = await harness();
+  const item = await harness(undefined, true);
   const candidateRoot = path.join(item.root, 'candidates', 'candidate-2');
   const evaluatorRoot = path.join(item.root, 'evaluators', 'evaluator-2');
   fs.mkdirSync(candidateRoot, { recursive: true });

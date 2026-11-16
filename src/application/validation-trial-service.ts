@@ -12,7 +12,7 @@ import { ApiError } from '../core/api-error.js';
 import { isRunnerSubmissionRejected } from '../core/experiment-execution-backend.js';
 import { isRegisteredRunner } from '../config/runner-config.js';
 import { LibraryPackageLoader } from '../library-package/loader.js';
-import { RunnerClient, RunnerClientError, requireRunnerArtifactPathCheck, requireRunnerStoreIdentity } from '../client/runner-client.js';
+import { RunnerClient, RunnerClientError, requireRunnerArtifactPathCheck, requireRunnerSamplingOrder, requireRunnerStoreIdentity } from '../client/runner-client.js';
 import { AsyncSshTransport } from '../testpack/remote-transport.js';
 import type { TargetConfig } from '../config/target-config.js';
 import type { RemoteValidationTransport } from '../workspace/validation-runner.js';
@@ -247,6 +247,7 @@ export class ValidationTrialService {
     const baselinePath = config.validation.baseline_artifact ?? '';
     const binding = comparison ? packageBaselineBinding(resolved, baselinePath) : null;
     if (purpose !== 'BASELINE_BUILD') {
+      if (mode !== 'correctness') requireRunnerSamplingOrder(probe.health, testPlan.sampling.order);
       if (options.expected_digest && options.expected_digest !== resolved.bundle.content_digest) throw new Error('测试方案已变化，请重新读取后试跑');
       if (!testPlan.execution_matrix && !testPlan.resources.cpu_set) throw new Error('请先在测试条件中设置并保存 CPU 集合');
       if (testPlan.execution_matrix && probe.health.capabilities?.resource_matrix !== 1) throw new Error('请更新执行机器 Runner，以支持多线程和绑核配置矩阵');
@@ -481,7 +482,7 @@ export class ValidationTrialService {
     }
     const commands = commandResult.command_executions;
     const measurements = measurementResult.measurements;
-    const summary = trialSummary(record, measurements);
+    const summary = trialSummary(record, measurements, commands);
     return { trial: record, status, commands, measurements, summary, output,
       passed: status.status === 'SUCCEEDED' && summary.correctness.passed === summary.correctness.planned &&
         summary.performance.measured === summary.performance.planned && summary.issues.length === 0 &&

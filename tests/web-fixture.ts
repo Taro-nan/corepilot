@@ -12,6 +12,8 @@ import { OptimizationWorkflowService } from '../src/workflow/optimization-workfl
 import { createHttpServer } from '../src/http/server.js';
 import { ProjectService } from '../src/application/project-service.js';
 import { TestingService } from '../src/application/testing-service.js';
+import { PrecisionAgentService } from '../src/application/precision-agent-service.js';
+import type { PrecisionLocalService } from '../src/application/precision-local-service.js';
 import { hypothesisProposal } from './hypothesis-fixture.js';
 import type { ProjectRecord } from '../src/contracts/project.js';
 import type { RemoteValidationTransport } from '../src/workspace/validation-runner.js';
@@ -20,7 +22,7 @@ export const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.met
 
 /** Offline integration fixture: real Git, Pi protocol, commands, SQLite, HTTP and reports.
  * The fixture model and sample timings are never product data or hardware evidence. */
-export async function startWebFixture(options: { execute?: boolean; validationTextFirst?: boolean; validationGate?: Promise<void>; validationProposal?: Record<string, unknown>; correctnessPlanProposal?: Record<string, unknown>; validationMissingImportFirst?: boolean; rpcTransport?: RemoteValidationTransport; candidateRewrite?: boolean; candidateRepair?: boolean; candidateOnlyArtifact?: boolean; testingService?: TestingService } = {}) {
+export async function startWebFixture(options: { execute?: boolean; validationTextFirst?: boolean; validationGate?: Promise<void>; validationProposal?: Record<string, unknown>; correctnessPlanProposal?: Record<string, unknown>; validationMissingImportFirst?: boolean; rpcTransport?: RemoteValidationTransport; candidateRewrite?: boolean; candidateRepair?: boolean; candidateOnlyArtifact?: boolean; testingService?: TestingService; precisionLocal?: () => PrecisionLocalService; webRoot?: string } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-web-'));
   const repo = path.join(root, 'repo'); fs.mkdirSync(repo);
   const dataDir = path.join(root, 'data');
@@ -130,9 +132,10 @@ export async function startWebFixture(options: { execute?: boolean; validationTe
     transportFactory: () => ({ transport_type: 'mock', runRemote: () => { throw new Error('offline fixture must not SSH'); } }) });
   const projects = new ProjectService(store, dataDir);
   const testing = options.testingService ?? new TestingService({ dataDir, projects, catalog: projects.packageLoader, machines: projects.machines });
+  const precisionAgent = new PrecisionAgentService(dataDir, projects, testing);
   const token = 'fixture-server-access';
-  const server = createHttpServer(host, { host: '127.0.0.1', port: 0, workflowService: service, projectService: projects, testingService: testing, controlIdentity, accessToken: token,
-    webRoot: path.join(repositoryRoot, 'web', 'dist') });
+  const server = createHttpServer(host, { host: '127.0.0.1', port: 0, workflowService: service, projectService: projects, testingService: testing, precisionAgent, controlIdentity, accessToken: token,
+    ...(options.precisionLocal ? { precisionLocal: options.precisionLocal } : {}), webRoot: options.webRoot ?? path.join(repositoryRoot, 'web', 'dist') });
   await new Promise<void>(resolve => server.once('listening', resolve));
   const control = server.address(); assert.ok(control && typeof control === 'object');
   const url = `http://127.0.0.1:${control.port}`;
@@ -149,7 +152,7 @@ export async function startWebFixture(options: { execute?: boolean; validationTe
     for (const worktree of worktrees) if (path.resolve(worktree) !== path.resolve(repo)) git('worktree', 'remove', '--force', worktree);
     fs.rmSync(root, { recursive: true, force: true });
   }
-  return { root, repo, configPath, dataDir, store, host, service, projects, testing, controlIdentity, token, url, git, close, modelRequests, readyValidation };
+  return { root, repo, configPath, dataDir, store, host, service, projects, testing, precisionAgent, controlIdentity, token, url, git, close, modelRequests, readyValidation };
 }
 
 export function runFixtureCli(url: string, token: string, args: string[]) {

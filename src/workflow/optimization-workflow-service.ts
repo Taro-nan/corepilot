@@ -784,8 +784,10 @@ export class OptimizationWorkflowService {
             });
           },
           revalidationStarted: ({ candidateId, intent }) => {
+            const formalExperimentId = this.records.get(workflowId)?.experiment_id;
+            if (!formalExperimentId) throw new Error('缺少原正式实验身份，不能创建独立复验。');
             const experiment = this.runtime.prepareExperiment({ taskId, candidateId, type: 'REVALIDATION',
-              experimentId: intent.experiment_id, declaredContext: { ...this.runtime.getTask(taskId).declared_context, workflow_experiment_intent: intent },
+              experimentId: intent.experiment_id, declaredContext: { ...this.runtime.getTask(taskId).declared_context, workflow_experiment_intent: intent, revalidation_of: formalExperimentId },
               initialStatus: preflight.runner.mode === 'rpc' ? 'PENDING' : 'RUNNING' });
             return this.options.store.attachOptimizationExperiment(workflowId, experiment, intent).experiment_id;
           },

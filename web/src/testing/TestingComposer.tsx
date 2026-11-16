@@ -15,14 +15,14 @@ import { useTestingRequest } from './useTestingRequest';
 interface TestingDraft { name: string; machineId: string; planKey: string; mode: TestingMode; correctnessBaseline: boolean; candidate: SubjectDraft; baseline: SubjectDraft }
 const planKey = (ref: TestingPlanRef) => JSON.stringify(ref);
 
-export function TestingComposer({ projects, catalog, machines, assets, projectId = '', candidateContext, close, created, assetAdded, prepare }: {
-  projects: ProjectRecord[]; catalog: CatalogItem[]; machines: ExecutionMachineSummary[]; assets: TestingAsset[]; projectId?: string;
+export function TestingComposer({ initialAssetId = '', projects, catalog, machines, assets, projectId = '', candidateContext, close, created, assetAdded, prepare }: {
+  initialAssetId?: string; projects: ProjectRecord[]; catalog: CatalogItem[]; machines: ExecutionMachineSummary[]; assets: TestingAsset[]; projectId?: string;
   candidateContext?: CandidateTestingContext; close: () => void; created: (id: string) => void;
   assetAdded: (asset: TestingAsset) => void; prepare: (projectId: string, functionName: string) => void;
 }) {
-  const storageKey = 'corepilot-testing-draft:' + ((candidateContext?.commit ?? projectId) || 'standalone');
+  const storageKey = 'corepilot-testing-draft:' + ((candidateContext?.commit ?? projectId) || 'standalone') + (initialAssetId ? ':' + initialAssetId : '');
   const [form, setForm] = useState<TestingDraft>(() => {
-    const defaults: TestingDraft = { name: '', machineId: '', planKey: '', mode: 'both', correctnessBaseline: false, candidate: emptySubject(projectId), baseline: emptySubject() };
+    const defaults: TestingDraft = { name: '', machineId: '', planKey: '', mode: 'both', correctnessBaseline: false, candidate: emptySubject(projectId), baseline: initialAssetId ? { kind: 'binary', projectId: '', branch: '', commit: '', assetId: initialAssetId, command: '', cwd: '.', artifact: '', overrideBuild: false } : emptySubject() };
     try {
       const saved = JSON.parse(sessionStorage.getItem(storageKey) ?? 'null');
       if (saved?.version === 1 && saved.form) Object.assign(defaults, saved.form);

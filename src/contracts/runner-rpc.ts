@@ -20,7 +20,9 @@ export interface RunnerHealth {
   protocol_version: typeof RUNNER_PROTOCOL_VERSION;
   status: 'READY';
   resource_enforcement: 'DISABLED' | 'REQUIRED';
-  capabilities?: { controlled_validation: 1; source_archive_upload?: 1; execution_logs?: 1; resource_matrix?: 1; exclusive_queue?: 1; store_identity_guard?: 1; artifact_path_check?: 1 };
+  /** Cooperative opt-in only; this does not prove machine or process isolation. */
+  machine_coordination?: { mode: 'cooperative-whole-machine-v1'; coordinator_id: string };
+  capabilities?: { controlled_validation: 1; source_archive_upload?: 1; execution_logs?: 1; resource_matrix?: 1; exclusive_queue?: 1; store_identity_guard?: 1; artifact_path_check?: 1; revalidation_origin_check?: 1; balanced_order_v1?: 1 };
 }
 
 export interface RunnerQueueState {
@@ -46,6 +48,15 @@ export interface RunnerMachineInfo {
   cpu_model: string | null;
   machine_identity_sha256: string;
   node_runtime: string;
+  /** Process-wide Linux auxiliary-vector capabilities; not a per-core survey. */
+  runtime_cpu_features?: {
+    schema_version: 1;
+    source: 'linux-auxv' | 'unavailable';
+    scope: 'process';
+    asimd: 'YES' | 'NO' | 'UNKNOWN';
+    sve: 'YES' | 'NO' | 'UNKNOWN';
+    sve2: 'YES' | 'NO' | 'UNKNOWN';
+  };
   cpu_identity: {
     product_model: string | null;
     hardware: string | null;

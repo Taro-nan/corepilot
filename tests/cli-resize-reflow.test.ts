@@ -66,6 +66,8 @@ test('width decrease erases every reflowed frame row without clearing or replayi
   const instance = render(React.createElement(App, { ctx: makeContext() }), {
     stdout,
     stdin,
+    // Simulate an interactive terminal regardless of the test runner's CI flag.
+    interactive: true,
     patchConsole: false,
   });
 
@@ -108,6 +110,7 @@ test('repeated Ctrl+wheel-style width decreases never accumulate homepage copies
   const instance = render(React.createElement(App, { ctx: makeContext() }), {
     stdout,
     stdin,
+    interactive: true,
     patchConsole: false,
   });
 

@@ -8,7 +8,7 @@ import type { ValidationQualityPlan } from './validation-quality.js';
 export interface ValidationTestPlan {
   schema_version: 1;
   resources: { cpu_set: string; numa_node: number };
-  sampling: { warmup_count: number; sample_count: number; order: 'paired' | 'alternating' };
+  sampling: { warmup_count: number; sample_count: number; order: 'paired' | 'alternating' | 'balanced-random-v1'; order_seed?: number };
   seed: number;
   inner_iterations: number;
   timing_scope: 'kernel' | 'end-to-end';

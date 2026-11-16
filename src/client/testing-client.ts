@@ -26,6 +26,11 @@ export class TestingClient {
     return this.request('GET', identity ? controlRoute(identity, path) : '/v1' + path, undefined,
       identity ? { [CONTROL_GUARD_HEADER]: '1' } : undefined) as Promise<TestingTaskDetails>;
   }
+  analyze(id: string, projectId: string, identity?: ControlIdentity): Promise<{ analysis: import('../contracts/testing.js').TestingAnalysis }> {
+    const path = `/testing-tasks/${encodeURIComponent(id)}/analyze`;
+    return this.request('POST', identity ? controlRoute(identity, path) : '/v1' + path, { project_id: projectId },
+      identity ? { [CONTROL_GUARD_HEADER]: '1' } : undefined) as Promise<{ analysis: import('../contracts/testing.js').TestingAnalysis }>;
+  }
   cancel(id: string): Promise<TestingTaskDetails> { return this.request('POST', `/v1/testing-tasks/${encodeURIComponent(id)}/cancel`, {}) as Promise<TestingTaskDetails>; }
   preview(plan: TestingPlanRef): Promise<{ plan: TestingPlanPreview }> { return this.request('POST', '/v1/testing-plans/preview', { ...plan }) as Promise<{ plan: TestingPlanPreview }>; }
   listAssets(): Promise<{ assets: TestingAsset[] }> { return this.request('GET', '/v1/testing-assets') as Promise<{ assets: TestingAsset[] }>; }

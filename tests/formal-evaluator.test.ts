@@ -12,11 +12,204 @@ import { sourceTreeSha256 } from '../src/core/source-identity.js';
 import { createFormalEvaluatorSteps } from '../src/evaluator/formal-plan.js';
 import { evaluatorContentSha256, inspectFormalEvaluatorBundle, loadFormalEvaluatorBundle } from '../src/evaluator/formal-evaluator.js';
 import { startRunnerHttpServer } from '../src/runner/http-server.js';
+import { SqliteRunnerStore } from '../src/runner/sqlite-runner-store.js';
+import { isRunnerSubmissionRejected } from '../src/core/experiment-execution-backend.js';
 import { cpuSetIsSubset, type FormalResourceCommandRunner, type FormalResourceContext } from '../src/runner/resource-enforcement.js';
 import { runValidationCommand } from '../src/workspace/validation-runner.js';
 import { createFormalEvaluatorFixture, type FormalEvaluatorFixtureOptions } from './formal-evaluator-fixture.js';
 
 const TOKEN = 'formal-evaluator-test-token';
+
+test('Runner enforces the frozen balanced order and records the executed samples over RPC', async () => {
+  const h = await createHarness();
+  try {
+    assert.equal((await h.client.probe()).health.capabilities?.balanced_order_v1, 1);
+    const { plan } = makePlan(h.root, 'balanced-order', { balancedOrderSeed: 73, warmupCount: 2, sampleCount: 9 }, true);
+    const performance = plan.steps.filter(step => step.step === 'PERFORMANCE');
+    const samples = performance.filter(step => step.formal_context?.phase === 'PERFORMANCE_SAMPLE');
+    assert.equal(samples.length, 18);
+    for (let i = 0; i < samples.length; i += 4) {
+      if (i + 3 >= samples.length) break;
+      assert.notEqual(samples[i].formal_context!.role, samples[i + 2].formal_context!.role);
+    }
+    const altered = structuredClone(plan);
+    altered.experiment.experiment_id = 'experiment:balanced-order-tampered';
+    const index = altered.steps.findIndex(step => step.formal_context?.phase === 'PERFORMANCE_SAMPLE');
+    [altered.steps[index], altered.steps[index + 1]] = [altered.steps[index + 1], altered.steps[index]];
+    await assert.rejects(h.client.submitExperiment(altered), (error: unknown) =>
+      error instanceof RunnerClientError && error.status === 400);
+    await assert.rejects(h.client.getExperiment(altered.experiment.experiment_id), (error: unknown) =>
+      error instanceof RunnerClientError && error.status === 404);
+    await h.client.submitExperiment(plan);
+    const result = await waitForStatus(h.client, plan.experiment.experiment_id, ['SUCCEEDED', 'FAILED']);
+    assert.equal(result.status, 'SUCCEEDED', result.failure?.message);
+    const actual = (await h.client.getMeasurements(plan.experiment.experiment_id)).measurements
+      .filter(row => row.kind === 'PERFORMANCE_SAMPLE');
+    // Measurement retrieval is grouped by role, not execution sequence. The
+    // ordered command facts are the source for the actual process order.
+    const commands = (await h.client.getCommandExecutions(plan.experiment.experiment_id)).command_executions
+      .filter(command => command.step === 'PERFORMANCE');
+    assert.deepEqual(commands.map(command => command.args), performance.map(step => step.command.args));
+    assert.deepEqual(actual.map(row => `${row.role}:${row.sample_index}`).sort(), samples.map(step =>
+      `${step.formal_context!.role}:${step.formal_context!.iteration_index}`).sort());
+  } finally { await h.close(); }
+});
+
+test('disabled Runner rejects new formal work before persistence and does not launch old queued work after restart', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-formal-disabled-'));
+  const dbPath = path.join(root, 'runner.sqlite');
+  const marker = path.join(root, 'must-not-execute');
+  const prepared = makePlan(root, 'disabled', {}, false);
+  prepared.plan.steps.unshift({ step: 'BUILD', execution_domain: 'CANDIDATE', command: {
+    executable: process.execPath, args: ['-e', `require('fs').writeFileSync(${JSON.stringify(marker)},'executed')`],
+    cwd: prepared.plan.candidate!.workspace_path, environment: {}, timeout_ms: 5000,
+  } });
+  let server = await startRunnerHttpServer({ host: '127.0.0.1', port: 0, token: TOKEN, dbPath, workspaceRoot: root });
+  let client = new RunnerClient({ baseUrl: server.url, token: TOKEN });
+  try {
+    for (const type of ['FORMAL_EVALUATION', 'REVALIDATION'] as const) {
+      const request = structuredClone(prepared.plan);
+      request.experiment.type = type;
+      request.experiment.experiment_id = `experiment:disabled:${type}`;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await assert.rejects(() => client.submitExperiment(request), (error: unknown) =>
+          error instanceof RunnerClientError && error.status === 400 && error.code === 'RESOURCE_ENFORCEMENT_REQUIRED'
+            && isRunnerSubmissionRejected(error));
+      }
+      await assert.rejects(() => client.getExperiment(request.experiment.experiment_id), (error: unknown) =>
+        error instanceof RunnerClientError && error.status === 404);
+    }
+    assert.equal(fs.existsSync(marker), false);
+    const development = structuredClone(prepared.plan);
+    development.experiment.experiment_id = 'experiment:disabled:development';
+    development.experiment.type = 'DEVELOPMENT_FEEDBACK';
+    delete development.candidate;
+    delete development.evaluator;
+    development.steps = [{ step: 'BUILD', command: { executable: process.execPath, args: ['-e', 'process.stdout.write("ok")'],
+      cwd: root, environment: {}, timeout_ms: 5000 } }];
+    await client.submitExperiment(development);
+    assert.equal((await waitForStatus(client, development.experiment.experiment_id, ['SUCCEEDED'])).status, 'SUCCEEDED');
+    await server.close();
+
+    // Simulate records written by an older Runner before the new rule existed.
+    const store = new SqliteRunnerStore(dbPath); store.init();
+    const pending = structuredClone(prepared.plan);
+    pending.experiment.experiment_id = 'experiment:legacy:pending';
+    store.createExecution({ ...pending, current_step: null, cancel_requested: false, failure: null });
+    const pendingRevalidation = structuredClone(prepared.plan);
+    pendingRevalidation.experiment.experiment_id = 'experiment:legacy:pending-revalidation';
+    pendingRevalidation.experiment.type = 'REVALIDATION';
+    store.createExecution({ ...pendingRevalidation, current_step: null, cancel_requested: false, failure: null });
+    const completed = structuredClone(prepared.plan);
+    completed.experiment.experiment_id = 'experiment:legacy:completed';
+    completed.experiment.status = 'SUCCEEDED'; completed.experiment.validity = 'VALID';
+    store.createExecution({ ...completed, current_step: null, cancel_requested: false, failure: null });
+    store.close();
+    server = await startRunnerHttpServer({ host: '127.0.0.1', port: 0, token: TOKEN, dbPath, workspaceRoot: root });
+    client = new RunnerClient({ baseUrl: server.url, token: TOKEN });
+    const blocked = await waitForStatus(client, pending.experiment.experiment_id, ['FAILED']);
+    assert.equal(blocked.failure_category, 'RESOURCE_UNAVAILABLE');
+    assert.equal(blocked.failure?.code, 'RESOURCE_CONSTRAINT_UNSATISFIED');
+    assert.equal((await client.getCommandExecutions(pending.experiment.experiment_id)).command_executions.length, 0);
+    const blockedRevalidation = await waitForStatus(client, pendingRevalidation.experiment.experiment_id, ['FAILED']);
+    assert.equal(blockedRevalidation.failure_category, 'RESOURCE_UNAVAILABLE');
+    assert.equal((await client.getCommandExecutions(pendingRevalidation.experiment.experiment_id)).command_executions.length, 0);
+    assert.equal((await client.getExperiment(completed.experiment.experiment_id)).status, 'SUCCEEDED');
+    const duplicate = structuredClone(prepared.plan);
+    duplicate.experiment.experiment_id = completed.experiment.experiment_id;
+    await assert.rejects(() => client.submitExperiment(duplicate), (error: unknown) =>
+      error instanceof RunnerClientError && error.status === 409 && error.code === 'EXPERIMENT_ALREADY_EXISTS');
+    assert.equal((await client.getExperiment(development.experiment.experiment_id)).status, 'SUCCEEDED');
+    assert.equal(fs.existsSync(marker), false);
+
+    await server.close();
+    const recoveryStore = new SqliteRunnerStore(dbPath); recoveryStore.init();
+    const unknown = structuredClone(prepared.plan);
+    unknown.experiment.experiment_id = 'experiment:legacy:unknown';
+    unknown.experiment.status = 'UNKNOWN'; unknown.experiment.failure_category = 'UNKNOWN';
+    recoveryStore.createExecution({ ...unknown, current_step: 'BUILD', cancel_requested: false,
+      failure: { code: 'STATE_UNKNOWN', message: 'historic unresolved execution', step: 'BUILD', command_execution_id: null } });
+    recoveryStore.close();
+    server = await startRunnerHttpServer({ host: '127.0.0.1', port: 0, token: TOKEN, dbPath, workspaceRoot: root });
+    client = new RunnerClient({ baseUrl: server.url, token: TOKEN });
+    const recovered = await client.getExperiment(unknown.experiment.experiment_id);
+    assert.equal(recovered.status, 'UNKNOWN');
+    assert.equal(recovered.failure?.message, 'historic unresolved execution');
+    assert.equal(fs.existsSync(marker), false);
+  } finally { await server.close(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('new revalidation binds the saved formal plan and rejects omitted or altered frozen steps over RPC', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-revalidation-plan-'));
+  const dbPath = path.join(root, 'runner.sqlite');
+  const original = makePlan(root, 'revalidation-origin', {}, true).plan;
+  original.steps.unshift({ step: 'BUILD', execution_domain: 'CANDIDATE', command: { executable: process.execPath,
+    args: ['-e', 'process.exit(0)'], cwd: original.candidate!.workspace_path, environment: {}, timeout_ms: 5000 } });
+  const store = new SqliteRunnerStore(dbPath); store.init();
+  store.createExecution({ ...structuredClone(original), experiment: { ...original.experiment, status: 'SUCCEEDED', validity: 'VALID' },
+    current_step: null, cancel_requested: false, failure: null });
+  const correctnessOnly = makePlan(root, 'correctness-origin', {}, false).plan;
+  correctnessOnly.steps.unshift({ step: 'BUILD', execution_domain: 'CANDIDATE', command: { executable: process.execPath,
+    args: ['-e', 'process.exit(0)'], cwd: correctnessOnly.candidate!.workspace_path, environment: {}, timeout_ms: 5000 } });
+  store.createExecution({ ...structuredClone(correctnessOnly), experiment: { ...correctnessOnly.experiment, status: 'SUCCEEDED', validity: 'VALID' },
+    current_step: null, cancel_requested: false, failure: null });
+  const failedOrigin = structuredClone(original);
+  failedOrigin.experiment.experiment_id = 'experiment:formal:failed-origin';
+  failedOrigin.experiment.status = 'FAILED';
+  store.createExecution({ ...failedOrigin, current_step: null, cancel_requested: false, failure: null });
+  store.close();
+  const server = await startRunnerHttpServer({ host: '127.0.0.1', port: 0, token: TOKEN, dbPath, workspaceRoot: root,
+    resourceEnforcement: 'REQUIRED', formalResourceCommandRunner: fakeResourceRunner(false) });
+  const client = new RunnerClient({ baseUrl: server.url, token: TOKEN });
+  try {
+    const good = structuredClone(original);
+    good.experiment.type = 'REVALIDATION'; good.experiment.experiment_id = 'experiment:revalidation:good';
+    good.experiment.declared_context = { revalidation_of: original.experiment.experiment_id };
+    const mutations: Array<[string, (plan: ExperimentExecutionPlan) => void]> = [
+      ['missing-origin', plan => { delete plan.experiment.declared_context.revalidation_of; }],
+      ['wrong-origin', plan => { plan.experiment.declared_context.revalidation_of = 'experiment:unknown'; }],
+      ['conflicting-origin', plan => { plan.experiment.declared_context.reproduction_of = 'experiment:unknown'; }],
+      ['different-origin', plan => { plan.experiment.declared_context.revalidation_of = correctnessOnly.experiment.experiment_id; }],
+      ['failed-origin', plan => { plan.experiment.declared_context.revalidation_of = failedOrigin.experiment.experiment_id; }],
+      ['baseline-changed', plan => { plan.experiment.baseline = { id: 'other' }; }],
+      ['all-performance-missing', plan => { plan.steps = plan.steps.filter(step => step.step !== 'PERFORMANCE'); }],
+      ['one-sample-missing', plan => { plan.steps.pop(); }],
+      ['resource-changed', plan => { plan.steps.find(step => step.formal_context)!.formal_context!.resources.cpu_set = '23'; }],
+      ['setup-substituted', plan => { plan.steps[1].command.args[0] = path.join(plan.evaluator!.workspace_path, 'fake.sh'); }],
+      ['extra-step', plan => { plan.steps.push({ ...structuredClone(plan.steps[0]), step: 'REVALIDATION' }); }],
+    ];
+    for (const [name, mutate] of mutations) {
+      const bad = structuredClone(good); bad.experiment.experiment_id = `experiment:revalidation:${name}`; mutate(bad);
+      await assert.rejects(client.submitExperiment(bad), (error: unknown) => error instanceof RunnerClientError && error.status === 400, name);
+      await assert.rejects(client.getExperiment(bad.experiment.experiment_id), (error: unknown) => error instanceof RunnerClientError && error.status === 404);
+    }
+    await client.submitExperiment(good);
+    const result = await waitForStatus(client, good.experiment.experiment_id, ['SUCCEEDED', 'FAILED']);
+    assert.equal(result.status, 'SUCCEEDED', result.failure?.message);
+    assert.equal((await client.getMeasurements(good.experiment.experiment_id)).measurements.filter(item => item.kind === 'PERFORMANCE_SAMPLE').length, 6);
+    assert.equal((await client.getExperiment(original.experiment.experiment_id)).status, 'SUCCEEDED');
+    const correctnessRepeat = structuredClone(correctnessOnly);
+    correctnessRepeat.experiment.type = 'REVALIDATION'; correctnessRepeat.experiment.experiment_id = 'experiment:revalidation:correctness-only';
+    // Old delivery reproductions already persisted their original formal ID under this name.
+    correctnessRepeat.experiment.declared_context = { reproduction_of: correctnessOnly.experiment.experiment_id };
+    await client.submitExperiment(correctnessRepeat);
+    assert.equal((await waitForStatus(client, correctnessRepeat.experiment.experiment_id, ['SUCCEEDED', 'FAILED'])).status, 'SUCCEEDED');
+    assert.equal((await client.getMeasurements(correctnessRepeat.experiment.experiment_id)).measurements.some(item => item.kind === 'PERFORMANCE_SAMPLE'), false);
+    const expanded = structuredClone(correctnessRepeat);
+    expanded.experiment.experiment_id = 'experiment:revalidation:expanded';
+    const originalArtifact = correctnessOnly.steps.find(step => step.step === 'CORRECTNESS')!.formal_context!.artifact;
+    expanded.steps = [correctnessOnly.steps[0], ...createFormalEvaluatorSteps({
+      bundle: loadFormalEvaluatorBundle(correctnessOnly.evaluator!.workspace_path, { requireQualified: true }),
+      stagedEvaluatorRoot: correctnessOnly.evaluator!.workspace_path, runtimeRoot: correctnessOnly.steps[1].command.args[1],
+      candidateArtifact: { artifactId: originalArtifact.artifact_id, path: originalArtifact.path, sha256: originalArtifact.sha256 },
+      baselineArtifact: { artifactId: 'baseline:test', path: originalArtifact.path, sha256: correctnessOnly.experiment.baseline.digest! },
+      correctnessTimeoutMs: 5000, performanceTimeoutMs: 5000, includePerformance: true,
+    })];
+    await client.submitExperiment(expanded);
+    assert.equal((await waitForStatus(client, expanded.experiment.experiment_id, ['SUCCEEDED', 'FAILED'])).status, 'SUCCEEDED');
+    assert.equal((await client.getMeasurements(expanded.experiment.experiment_id)).measurements.filter(item => item.kind === 'PERFORMANCE_SAMPLE').length, 6);
+  } finally { await server.close(); fs.rmSync(root, { recursive: true, force: true }); }
+});
 
 test('frozen evaluator namespace drives RPC measurements without changing content or qualification', async () => {
   const harness = await createHarness();
@@ -237,7 +430,8 @@ test('qualified evaluator preserves raw samples, derives medians, enforces symme
     assert.equal(medians.find((item) => item.role === 'BASELINE')?.value, 6);
     assert.equal(medians.find((item) => item.role === 'CANDIDATE')?.value, 4);
     assert.equal(response.measurements.every((item) => item.evaluator?.digest === valid.digest), true);
-    assert.equal((raw[0].domain_payload.resource_policy as { enforcement: { cpu_set: string } }).enforcement.cpu_set, 'NOT_ENFORCED');
+    assert.equal((raw[0].domain_payload.resource_policy as { enforcement: { cpu_set: string } }).enforcement.cpu_set, 'ENFORCED');
+    assert.equal((raw[0].domain_payload.resource_policy as { validity: string }).validity, 'VALID');
 
     const commands = await harness.client.getCommandExecutions(valid.plan.experiment.experiment_id);
     assert.equal(commands.command_executions.every((item) => item.evaluator?.digest === valid.digest), true);
@@ -371,16 +565,24 @@ test('missing measurement fields, evaluator errors, and timeouts stay distinct o
         if (correctness) correctness.command.timeout_ms = 250;
       }
       await harness.client.submitExperiment(prepared.plan);
-      const rejected = await waitForStatus(harness.client, prepared.plan.experiment.experiment_id, ['FAILED']);
+      const rejected = await waitForStatus(harness.client, prepared.plan.experiment.experiment_id, options.correctnessHang ? ['UNKNOWN'] : ['FAILED']);
       const classification = rejected.failure_classification;
-      assert.equal(classification?.evaluation_status, 'UNKNOWN');
-      assert.equal(classification?.failure_origin, options.omitCorrectnessValue ? 'CONTRACT' : options.correctnessExitCode ? 'EVALUATOR' : 'EXECUTION');
-      if (options.omitCorrectnessValue) {
+      if (options.correctnessHang) {
+        assert.equal(classification, null, 'unknown process-tree state is not a terminal classification');
+        assert.equal(rejected.failure?.code, 'COMMAND_TIMED_OUT');
+        assert.equal(rejected.queue?.released_at, null);
+        const commands = (await harness.client.getCommandExecutions(prepared.plan.experiment.experiment_id)).command_executions;
+        assert.equal(commands.at(-1)?.timed_out, true);
+      } else if (options.omitCorrectnessValue) {
+        assert.equal(classification?.evaluation_status, 'UNKNOWN');
+        assert.equal(classification?.failure_origin, 'CONTRACT');
         assert.equal(classification?.violation_reason, 'MISSING_MEASUREMENT_FIELD');
         assert.deepEqual(rejected.failure?.missing_fields, ['measurement.value']);
       } else {
+        assert.equal(classification?.evaluation_status, 'UNKNOWN');
+        assert.equal(classification?.failure_origin, 'EVALUATOR');
         assert.equal(classification?.contract_status, 'VALID');
-        assert.equal(classification?.execution_status, options.correctnessHang ? 'TIMEOUT' : 'FAILED');
+        assert.equal(classification?.execution_status, 'FAILED');
       }
       assert.equal((await harness.client.getMeasurements(prepared.plan.experiment.experiment_id)).measurements.length, 0);
     }
@@ -410,6 +612,32 @@ test('missing required Runner observations report the missing resource fields', 
     assert.equal(rejected.failure?.code, 'MISSING_RESOURCE_CONTEXT');
     assert.deepEqual(rejected.failure?.missing_fields, ['command.resource_context.observed.max_runtime_threads']);
     assert.equal(rejected.failure_classification?.violation_reason, 'MISSING_RESOURCE_CONTEXT');
+    assert.equal((await client.getMeasurements(prepared.plan.experiment.experiment_id)).measurements.length, 0);
+  } finally {
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('formal execution rejects an unobserved child CPU affinity', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-missing-child-affinity-'));
+  const prepared = makePlan(root, 'missing-child-affinity', {}, false);
+  const server = await startRunnerHttpServer({
+    host: '127.0.0.1', port: 0, token: TOKEN, dbPath: path.join(root, 'runner.sqlite'), workspaceRoot: root,
+    resourceEnforcement: 'REQUIRED',
+    formalResourceCommandRunner: async (command, resources, signal) => {
+      const constrained = await fakeResourceRunner(false)(command, resources, signal);
+      constrained.resourceContext.observed.child_cpu_set = null;
+      return constrained;
+    },
+  });
+  try {
+    const client = new RunnerClient({ baseUrl: server.url, token: TOKEN });
+    await client.submitExperiment(prepared.plan);
+    const rejected = await waitForStatus(client, prepared.plan.experiment.experiment_id, ['FAILED', 'SUCCEEDED']);
+    assert.equal(rejected.status, 'FAILED');
+    assert.equal(rejected.failure?.code, 'MISSING_RESOURCE_CONTEXT');
+    assert.deepEqual(rejected.failure?.missing_fields, ['command.resource_context.observed.child_cpu_set']);
     assert.equal((await client.getMeasurements(prepared.plan.experiment.experiment_id)).measurements.length, 0);
   } finally {
     await server.close();
@@ -556,6 +784,7 @@ async function createHarness() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-formal-evaluator-'));
   const server = await startRunnerHttpServer({
     host: '127.0.0.1', port: 0, token: TOKEN, dbPath: path.join(root, 'runner.sqlite'), workspaceRoot: root,
+    resourceEnforcement: 'REQUIRED', formalResourceCommandRunner: fakeResourceRunner(false),
   });
   return {
     root,

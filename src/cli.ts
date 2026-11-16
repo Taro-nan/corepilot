@@ -8,6 +8,8 @@ import { isBuildConfigured, loadOptimizationConfig, resolveOptimizationApiKey, r
 import { SqliteTaskStore } from './storage/sqlite-task-store.js';
 import { ControlIdentityGuard } from './storage/control-identity.js';
 import { TaskHost } from './core/task-host.js';
+import { PrecisionLocalService } from './application/precision-local-service.js';
+import { PrecisionAgentService } from './application/precision-agent-service.js';
 import { OptimizationWorkflowService } from './workflow/optimization-workflow-service.js';
 import { createHttpServer } from './http/server.js';
 import { MockRemoteTransport, AsyncSshTransport } from './testpack/remote-transport.js';
@@ -194,13 +196,17 @@ async function serve(args: string[]): Promise<number> {
   const token = process.env[MANAGED_BACKEND_TOKEN_ENV];
   const projects = new ProjectService(store, dataDir);
   const testing = new TestingService({ dataDir, projects, catalog: projects.packageLoader, machines: projects.machines });
-  server = createHttpServer(host, { host: hostName, port, workflowService: service, projectService: projects, testingService: testing, controlIdentity,
+  const precisionAgent = new PrecisionAgentService(dataDir, projects, testing);
+  let precision: PrecisionLocalService | undefined;
+  server = createHttpServer(host, { host: hostName, port, workflowService: service, projectService: projects, testingService: testing,
+    precisionAgent, precisionLocal: () => precision ??= new PrecisionLocalService(dataDir, projects.machines), controlIdentity,
     accessToken, ...(web ? { webRoot } : {}), ...(token ? { managedShutdown: { token, requestShutdown: shutdown } } : {}) });
   process.once('SIGINT', shutdown);
   process.once('SIGTERM', shutdown);
   console.log(`corepilot server listening on http://${hostName}:${port}`);
   if (web) console.log(`CorePilot 网页与 CLI 共用此 API；数据目录：${dataDir}`);
   await new Promise<void>((resolve) => server.once('close', resolve));
+  if (precision) await precision.close();
   await host.stop();
   return 0;
 }

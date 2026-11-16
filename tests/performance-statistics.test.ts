@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DEFAULT_STATISTICS } from '../src/contracts/performance-statistics.js';
-import { evaluatePerformanceGate, parsePerformanceMeasurements } from '../src/workspace/validation-runner.js';
+import { evaluatePerformanceGate, parsePerformanceMeasurements, runValidationCommand } from '../src/workspace/validation-runner.js';
 import type { ValidationTestpack } from '../src/contracts/validation-testpack.js';
 import { calibratePerformance } from '../src/evaluator/performance-statistics.js';
 
@@ -51,6 +51,30 @@ test('versioned target failures distinguish a missed target from regression and 
   assert.equal(oldPass.gate_version, 3); assert.equal(oldPass.statistics?.verdict, 'PASSED');
   const oldFailure = evaluatePerformanceGate(legacy, measurements(12, 0.8));
   assert.equal(oldFailure.gate_version, 3); assert.equal(oldFailure.statistics?.verdict, 'FAILED');
+});
+
+test('frozen gates apply the overall workload floor even when the critical floor is lower', () => {
+  const testpack = pack(12);
+  testpack.performance.cases.forEach(row => { row.weight = 1; });
+  testpack.performance.thresholds = { weighted_geomean_min: 1, overall_ci_lower_min: 1, key_case_ci_lower_min: 0.98, confidence_level: 0.95 };
+  const data = measurements(12, 1);
+  data[0].baseline_samples = Array(12).fill(1.2);
+  data[1].baseline_samples = Array(12).fill(0.99);
+  for (const row of data) row.candidate_samples = Array(12).fill(1);
+
+  const current = evaluatePerformanceGate(testpack, data);
+  assert.ok(current.statistics!.overall_interval!.lower > 1);
+  assert.ok(current.workloads[1].ci_lower! > 0.98);
+  assert.ok(current.workloads[1].ci_upper! < 1);
+  assert.equal(current.statistics?.verdict, 'FAILED');
+  assert.equal(current.workloads[1].regression, true);
+
+  const historical = structuredClone(testpack);
+  historical.performance.statistics = { ...DEFAULT_STATISTICS, method: 'paired-block-bootstrap-v1' };
+  const old = evaluatePerformanceGate(historical, data);
+  assert.equal(old.gate_version, 3);
+  assert.equal(old.statistics?.verdict, 'INCONCLUSIVE');
+  assert.equal(old.workloads[1].regression, false);
 });
 
 test('v4 calls a proven slowdown a regression but still follows a permissive frozen target', () => {
@@ -119,6 +143,47 @@ test('structured samples retain gaps and duplicates instead of silently re-pairi
   const result = evaluatePerformanceGate(pack(), parsed);
   assert.equal(result.statistics?.verdict, 'INVALID');
   assert.match(result.reason!, /sample index/);
+});
+
+test('an extra malformed structured sample cannot disappear and turn complete valid samples into a pass', () => {
+  const lines = ['small', 'large'].flatMap(id => ['BASELINE', 'CANDIDATE'].flatMap(role => Array.from({ length: 12 }, (_, i) =>
+    'COREPILOT_MEASUREMENT ' + JSON.stringify({ kind: 'PERFORMANCE_SAMPLE', subject_id: id, role, sample_index: i,
+      value: role === 'CANDIDATE' ? 1 : 2, validity: 'VALID' }))));
+  assert.equal(evaluatePerformanceGate(pack(), parsePerformanceMeasurements(lines.join('\n'))).statistics?.verdict, 'PASSED');
+  const invalid = [
+    'COREPILOT_MEASUREMENT ' + JSON.stringify({ kind: 'PERFORMANCE_SAMPLE', subject_id: 'small', role: 'CANDIDATE', sample_index: 12, value: 0, validity: 'INVALID' }),
+    'COREPILOT_MEASUREMENT ' + JSON.stringify({ kind: 'PERFORMANCE_SAMPLE', subject_id: 'small', role: 'CANDIDATE', sample_index: 12, value: 1, validity: 'UNKNOWN' }),
+    'COREPILOT_MEASUREMENT {invalid json',
+  ];
+  for (const bad of invalid) {
+    const parsed = parsePerformanceMeasurements([...lines, bad].join('\n'));
+    const result = evaluatePerformanceGate(pack(), parsed);
+    assert.equal(result.statistics?.verdict, 'INVALID');
+    assert.equal(result.passed, false);
+    assert.match(result.reason, /无效的结构化测量记录/);
+    const v3 = structuredClone(pack()); v3.performance.statistics = { ...DEFAULT_STATISTICS, method: 'paired-block-bootstrap-v1' };
+    assert.equal(evaluatePerformanceGate(v3, parsed).statistics?.verdict, 'INVALID');
+    const old = structuredClone(pack()); delete old.performance.statistics;
+    assert.equal(evaluatePerformanceGate(old, parsed).passed, false);
+  }
+  assert.equal(evaluatePerformanceGate(pack(), parsePerformanceMeasurements(['ordinary log', ...lines].join('\n'))).statistics?.verdict, 'PASSED');
+});
+
+test('truncated command output cannot promote its visible samples to a valid result', async () => {
+  const lines = ['small', 'large'].flatMap(id => ['BASELINE', 'CANDIDATE'].flatMap(role => Array.from({ length: 12 }, (_, i) =>
+    'COREPILOT_MEASUREMENT ' + JSON.stringify({ kind: 'PERFORMANCE_SAMPLE', subject_id: id, role, sample_index: i,
+      value: role === 'CANDIDATE' ? 1 : 2, validity: 'VALID' }))));
+  const script = `process.stdout.write(${JSON.stringify(lines.join('\n') + '\n')});process.stdout.write('x'.repeat(2200000));`;
+  const command = { executable: process.execPath, args: ['-e', script], cwd: process.cwd(), environment: {}, timeout_ms: 10000 };
+  const output = await runValidationCommand(command, process.cwd());
+  assert.equal(output.ok, true);
+  assert.equal(output.stdout_truncated, true);
+  const gate = evaluatePerformanceGate(pack(), parsePerformanceMeasurements(output.stdout, { stdoutTruncated: output.stdout_truncated }));
+  assert.equal(gate.statistics?.verdict, 'INVALID');
+  assert.equal(gate.passed, false);
+  assert.match(gate.reason, /输出被截断/);
+  const exact = await runValidationCommand({ ...command, args: ['-e', "process.stdout.write('x'.repeat(2097152))"] }, process.cwd());
+  assert.equal(exact.stdout_truncated, false, 'output exactly at the bound is complete');
 });
 
 test('A/A calibration describes equality and bias separately from optimization acceptance', () => {

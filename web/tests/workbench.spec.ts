@@ -525,8 +525,8 @@ test('browser configures, optimizes, reports and delivers through the same CLI b
   await page.getByRole('button', { name: '添加第一个项目' }).click();
   await page.getByLabel('项目名称').fill('CorePilot Integration');
   await page.getByLabel('服务器上的源码目录').fill(f.repo);
-  await page.getByText('导入已有 CorePilot 配置（可选）', { exact: true }).click();
-  await page.getByLabel('CorePilot 配置文件路径').fill(f.configPath);
+  await page.getByText('导入已有 phyopt 配置（可选）', { exact: true }).click();
+  await page.getByLabel('phyopt 配置文件路径').fill(f.configPath);
   await page.getByRole('dialog').getByRole('button', { name: '添加项目', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'CorePilot Integration' })).toBeVisible();
   const list = await runFixtureCli(f.url, f.token, ['project', 'list']);
@@ -1376,7 +1376,7 @@ test('source picker jumps between disk roots and paths, and saves the selected d
   const dialog = page.getByRole('dialog', { name: '添加源码项目' });
   await dialog.getByLabel('项目名称').fill('Source picker');
   await expect(dialog.getByText('首次使用无需准备配置文件。', { exact: false })).toBeVisible();
-  await expect(dialog.getByLabel('CorePilot 配置文件路径')).not.toBeVisible();
+  await expect(dialog.getByLabel('phyopt 配置文件路径')).not.toBeVisible();
   await dialog.getByRole('button', { name: '浏览', exact: true }).click();
   const picker = page.getByRole('dialog', { name: '选择源码文件夹' });
   await picker.locator('.picker-sidebar').getByRole('button', { name: path.parse(f.repo).root, exact: true }).click();
@@ -1419,8 +1419,8 @@ test('folder picker recovers from a bad path and cancellation preserves the proj
   const form = page.getByRole('dialog', { name: '添加源码项目' });
   await form.getByLabel('项目名称').fill('Keep my draft');
   await form.getByLabel('服务器上的源码目录').fill(f.repo);
-  await form.getByText('导入已有 CorePilot 配置（可选）', { exact: true }).click();
-  await form.getByLabel('CorePilot 配置文件路径').fill(f.configPath);
+  await form.getByText('导入已有 phyopt 配置（可选）', { exact: true }).click();
+  await form.getByLabel('phyopt 配置文件路径').fill(f.configPath);
   await form.getByRole('button', { name: '浏览', exact: true }).click();
   const picker = page.getByRole('dialog', { name: '选择源码文件夹' });
   await picker.getByRole('button', { name: '输入文件夹路径', exact: true }).click();
@@ -1437,7 +1437,7 @@ test('folder picker recovers from a bad path and cancellation preserves the proj
   await expect(form).toBeVisible();
   await expect(form.getByLabel('项目名称')).toHaveValue('Keep my draft');
   await expect(form.getByLabel('服务器上的源码目录')).toHaveValue(f.repo);
-  await expect(form.getByLabel('CorePilot 配置文件路径')).toHaveValue(f.configPath);
+  await expect(form.getByLabel('phyopt 配置文件路径')).toHaveValue(f.configPath);
   await form.getByRole('button', { name: '浏览', exact: true }).click();
   await picker.getByRole('row', { name: 'include', exact: true }).click();
   await picker.getByRole('button', { name: '选择文件夹', exact: true }).click();

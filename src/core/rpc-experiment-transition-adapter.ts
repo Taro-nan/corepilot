@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { resolveCandidateRoot } from '../config/runtime-path.js';
 import { withRunnerValidationStatus } from '../workspace/validation-outcome.js';
-import { requireRunnerArtifactPathCheck, requireRunnerStoreIdentity, RunnerClientError } from '../client/runner-client.js';
+import { requireRunnerArtifactPathCheck, requireRunnerSamplingOrder, requireRunnerStoreIdentity, RunnerClientError } from '../client/runner-client.js';
 import type { Candidate, Experiment } from '../contracts/optimization-domain.js';
 import type {
   ExperimentExecutionPlan,
@@ -23,6 +23,7 @@ import { ExperimentStateChangedError } from '../storage/optimization-store.js';
 import { loadFormalEvaluatorBundle } from '../evaluator/formal-evaluator.js';
 import { createFormalEvaluatorSteps } from '../evaluator/formal-plan.js';
 import { validateFormalTestpackCompatibility } from '../evaluator/testpack-compatibility.js';
+import { readValidationTestPlan } from '../evaluator/validation-test-plan.js';
 import { remoteWorkspaceBuild } from '../workspace/remote-build.js';
 
 const CONFIRMED_TERMINAL = new Set<ExperimentStatusResponse['status']>(['SUCCEEDED', 'FAILED', 'CANCELLED']);
@@ -109,7 +110,7 @@ export class RemoteExperimentCancelledError extends Error {
 export class RpcExperimentTransitionAdapter {
   private readonly pollIntervalMs: number;
   private readonly cancelConfirmationMs: number;
-  private preflightResult: { runnerId: string; storeInstanceId: string; machine: RunnerMachineInfo; artifactPathCheck: boolean } | null = null;
+  private preflightResult: { runnerId: string; storeInstanceId: string; machine: RunnerMachineInfo; artifactPathCheck: boolean; revalidationOriginCheck: boolean; health: import('../contracts/runner-rpc.js').RunnerHealth } | null = null;
 
   constructor(private readonly options: RpcExperimentTransitionAdapterOptions) {
     if (!Number.isInteger(options.pollIntervalMs) || options.pollIntervalMs < 1) throw new Error('runner poll interval must be a positive integer');
@@ -123,8 +124,9 @@ export class RpcExperimentTransitionAdapter {
     if (!options?.allowLegacyArtifactPathCheck) requireRunnerArtifactPathCheck(result.health);
     this.options.backend.bindStoreIdentity(storeInstanceId);
     this.preflightResult = { runnerId: result.health.runner_id, storeInstanceId, machine: result.machine,
-      artifactPathCheck: result.health.capabilities?.artifact_path_check === 1 };
-    return this.preflightResult;
+      artifactPathCheck: result.health.capabilities?.artifact_path_check === 1,
+      revalidationOriginCheck: result.health.capabilities?.revalidation_origin_check === 1, health: result.health };
+    return { runnerId: result.health.runner_id, storeInstanceId, machine: result.machine };
   }
 
   async executeValidation(input: {
@@ -141,6 +143,7 @@ export class RpcExperimentTransitionAdapter {
     const experiment = this.pendingExperiment(input.experimentId);
     if (!this.preflightResult) await this.preflight(input.signal);
     this.requireCurrentArtifactPathCheck();
+    if (input.includePerformance) this.requireCurrentSamplingOrder(input.testpack);
     const candidate = this.options.runtime.getCandidate(experiment.candidate_id);
     const staged = await this.stage(experiment, candidate, input.workspace, input.signal);
     const evaluator = await this.stageEvaluator(experiment, requireEvaluator(input.testpack), input.signal);
@@ -190,6 +193,8 @@ export class RpcExperimentTransitionAdapter {
     const experiment = this.pendingExperiment(input.experimentId);
     if (!this.preflightResult) await this.preflight(input.signal);
     this.requireCurrentArtifactPathCheck();
+    if (!this.preflightResult?.revalidationOriginCheck) throw new Error('请升级 Runner：新的独立复验需要核对原正式实验和冻结清单。');
+    this.requireCurrentSamplingOrder(input.testpack);
     const candidate = this.options.runtime.getCandidate(experiment.candidate_id);
     const staged = await this.stage(experiment, candidate, input.workspace, input.signal);
     const evaluator = await this.stageEvaluator(experiment, requireEvaluator(input.testpack), input.signal);
@@ -282,6 +287,15 @@ export class RpcExperimentTransitionAdapter {
   private requireCurrentArtifactPathCheck(): void {
     if (!this.preflightResult?.artifactPathCheck) throw new RunnerClientError(null, 'RUNNER_ARTIFACT_PATH_CHECK_UNAVAILABLE',
       'Runner 尚不支持库产物路径核对，请由维护者升级 Runner 后再开始新的测试或正式实验。');
+  }
+
+  private requireCurrentSamplingOrder(testpack: ValidationTestpack): void {
+    const spec = requireEvaluator(testpack);
+    const bundle = loadFormalEvaluatorBundle(spec.root, { requireQualified: true,
+      ...(this.options.allowTargetValidatedDigest ? { allowTargetValidatedDigest: this.options.allowTargetValidatedDigest } : {}),
+      expected: { evaluatorId: spec.id, version: spec.version, digest: spec.sha256 } });
+    if (!this.preflightResult) throw new Error('Runner preflight required');
+    requireRunnerSamplingOrder(this.preflightResult.health, readValidationTestPlan(bundle.root, bundle.manifest).sampling.order);
   }
 
   private async stage(

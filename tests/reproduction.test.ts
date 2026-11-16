@@ -10,10 +10,10 @@ import type { OptimizationWorkflowRecord } from '../src/contracts/workflow.js';
 import { OptimizationRuntime } from '../src/core/optimization-runtime.js';
 import { OptimizationWorkflowService } from '../src/workflow/optimization-workflow-service.js';
 
-async function finished(f: Awaited<ReturnType<typeof startWebFixture>>, id: string) {
+async function finished(f: Awaited<ReturnType<typeof startWebFixture>>, id: string, includeUnknown = false) {
   for (let i = 0; i < 600; i++) {
     const job = f.service.get(id)?.reproduction;
-    if (job && ['SUCCEEDED', 'FAILED', 'CANCELLED', 'INCONCLUSIVE'].includes(job.status)) return job;
+    if (job && (['SUCCEEDED', 'FAILED', 'CANCELLED', 'INCONCLUSIVE'].includes(job.status) || includeUnknown && job.status === 'UNKNOWN')) return job;
     await delay(25);
   }
   assert.fail(JSON.stringify(f.service.get(id)?.reproduction));
@@ -51,20 +51,26 @@ test('public CLI/API rebuilds exact frozen source in a new Runner directory, app
   } finally { await f.service.reproductions.stop(); await r.runner.close(); await f.close(); }
 });
 
-test('observation restart reconciles the same reproduction ID; confirmed cancellation preserves original workflow and history', async () => {
+test('observation restart reconciles the same reproduction ID; unresolved cancellation preserves original workflow and history', async () => {
   const f = await startWebFixture(); const r = await prepareReproductionFixture(f, { buildGate: path.join(f.root, 'release') });
   try {
     const api = new ApiClient(f.url, { token: f.token });
     const job = await api.reproduceWorkflow(r.record.workflow_id) as NonNullable<OptimizationWorkflowRecord['reproduction']>;
     for (let i = 0; i < 300 && (await r.client.getExperiment(job.experiment_id).catch(() => null))?.status !== 'RUNNING'; i++) await delay(25);
+    assert.equal((await r.client.getExperiment(job.experiment_id)).status, 'RUNNING');
     await f.service.reproductions.stop();
     assert.equal(f.service.get(r.record.workflow_id)?.reproduction?.status, 'UNKNOWN');
     const resumed = await api.reproduceWorkflow(r.record.workflow_id) as typeof job;
     assert.equal(resumed.experiment_id, job.experiment_id);
     const cancelled = await runFixtureCli(f.url, f.token, ['workflow', 'reproduce', r.record.workflow_id, '--cancel', '--json']);
     assert.equal(cancelled.code, 0, cancelled.stderr);
-    const done = await finished(f, r.record.workflow_id);
-    assert.equal(done.status, 'CANCELLED', done.error ?? done.phase);
+    for (let i = 0; i < 300 && (await r.client.getExperiment(job.experiment_id)).status !== 'UNKNOWN'; i++) await delay(25);
+    const remote = await r.client.getExperiment(job.experiment_id);
+    assert.equal(remote.status, 'UNKNOWN');
+    assert.equal(remote.queue?.released_at, null);
+    const done = await finished(f, r.record.workflow_id, true);
+    assert.equal(done.status, 'UNKNOWN', done.error ?? done.phase);
+    assert.equal(done.experiment_id, job.experiment_id);
     assert.equal(f.store.listExperiments(r.candidate.task_id).length, 2);
     assert.equal(f.service.get(r.record.workflow_id)?.status, 'WAITING_APPROVAL');
     assert.equal(f.modelRequests.inference, 0);

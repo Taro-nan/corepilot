@@ -18,7 +18,11 @@ export interface ExecutionStateRecord {
 export interface RunnerStore {
   init(): void;
   close(): void;
+  acquireExecutorOwnership(): void;
+  releaseExecutorOwnership(): void;
   resolveRunnerIdentity(preferredId?: string): string;
+  resolveStoreInstanceId(): string;
+  bindMachineCoordinatorIdentity(identity?: string): void;
   allocateQueueSequence(): number;
   createExecution(record: ExecutionStateRecord): void;
   saveExecution(record: ExecutionStateRecord): void;

@@ -187,6 +187,8 @@ export interface CommandExecution {
   duration_ms: number;
   exit_code: number | null;
   stdout: string;
+  /** Absent on older records and remote transports that cannot report truncation. */
+  stdout_truncated?: boolean;
   stderr: string;
   timeout_ms: number;
   timed_out: boolean;

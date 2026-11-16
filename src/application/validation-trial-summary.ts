@@ -1,9 +1,10 @@
-import type { Measurement } from '../contracts/optimization-domain.js';
+import type { CommandExecution, Measurement } from '../contracts/optimization-domain.js';
 import type { ValidationTestPlan } from '../contracts/validation-assets.js';
 import type { ValidationCase } from '../contracts/validation-testpack.js';
 import type { ValidationQualityPlan } from '../contracts/validation-quality.js';
 import { calibratePerformance } from '../evaluator/performance-statistics.js';
 import { validationQualityResult } from '../evaluator/validation-quality.js';
+import { samplingInterleaveSeed } from '../evaluator/validation-test-plan.js';
 
 type TrialSummaryInput = {
   trial_id: string;
@@ -25,7 +26,7 @@ const median = (values: number[]) => {
 };
 
 /** Check the complete trial inventory without hiding duplicate or unplanned observations. */
-export function trialSummary(record: TrialSummaryInput, measurements: Measurement[]) {
+export function trialSummary(record: TrialSummaryInput, measurements: Measurement[], commands: CommandExecution[] = []) {
   const slots = new Map<string, Slot>();
   const add = (id: string, kind: string, subject: string, role: string, index: number | null) => {
     const slot = { id, key: key(kind, subject, role, index), observations: [] as Measurement[] };
@@ -87,7 +88,7 @@ export function trialSummary(record: TrialSummaryInput, measurements: Measuremen
   }) : [];
   const calibration = record.mode === 'calibration' && record.test_plan?.statistics && record.workload_specs ? calibratePerformance({ performance: {
     statistics: record.test_plan.statistics, cases: record.workload_specs, sampling: { warmup: record.test_plan.sampling.warmup_count,
-      samples: record.test_plan.sampling.sample_count, interleave_seed: record.test_plan.seed, bootstrap_iterations: record.test_plan.statistics.iterations },
+      samples: record.test_plan.sampling.sample_count, interleave_seed: samplingInterleaveSeed(record.test_plan), bootstrap_iterations: record.test_plan.statistics.iterations },
     thresholds: { weighted_geomean_min: 1, overall_ci_lower_min: 1, key_case_ci_lower_min: 1, confidence_level: record.test_plan.statistics.confidence_level }, key_cases: [],
   } }, comparisons.map(row => ({ case_id: row.workload_id, baseline_samples: row.baseline_samples, candidate_samples: row.candidate_samples,
     sample_indices: { baseline: measurements.filter(m => m.kind === 'PERFORMANCE_SAMPLE' && m.subject_id === row.workload_id && m.role === 'BASELINE').map(m => m.sample_index!).sort((a,b) => a-b),
@@ -108,6 +109,6 @@ export function trialSummary(record: TrialSummaryInput, measurements: Measuremen
       missing: performance.filter(slot => !slot.observations.length).map(slot => slot.id), invalid: invalidPerformance },
     issues, comparisons, ...(calibration ? { calibration } : {}),
     quality: validationQualityResult(record.quality, record.correctness_inputs ?? record.case_ids.map(input_id => ({ input_id })),
-      measurements.filter(row => row.experiment_id === record.trial_id)),
+      measurements.filter(row => row.experiment_id === record.trial_id), commands, record.case_ids),
   };
 }

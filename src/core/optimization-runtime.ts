@@ -741,6 +741,7 @@ export class OptimizationRuntime {
         duration_ms: item.result.duration_ms,
         exit_code: item.result.exit_code,
         stdout: item.result.stdout,
+        ...(item.result.stdout_truncated !== undefined ? { stdout_truncated: item.result.stdout_truncated } : {}),
         stderr: item.result.stderr,
         timeout_ms: item.result.timeout_ms,
         timed_out: item.result.timed_out,

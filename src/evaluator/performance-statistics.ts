@@ -26,6 +26,8 @@ export function evaluateStatisticalPerformance(testpack: StatisticalInput, input
   const gateVersion = statisticsGateVersion(policy);
   const issues: string[] = [], workloads: PerformanceWorkloadResult[] = [], declared = testpack.performance.cases;
   const seen = new Set<string>(); let invalid = false, insufficient = false;
+  if (input.some(row => row.invalid_observation_count)) { issues.push('性能命令包含无效的结构化测量记录'); invalid = true; }
+  if (input.some(row => row.truncated_output)) { issues.push('性能命令输出被截断，无法核对完整记录'); invalid = true; }
   for (const row of input) {
     if (!declared.some(item => item.case_id === row.case_id) || seen.has(row.case_id)) { issues.push(`undeclared or duplicate workload: ${row.case_id}`); invalid = true; }
     seen.add(row.case_id);

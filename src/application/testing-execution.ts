@@ -13,7 +13,7 @@ import type { TestingStore } from '../storage/testing-store.js';
 import type { TestingAssetService } from './testing-assets.js';
 import { freezeSourceSubject, stageBinarySubject, stageSourceSubject, type TestingBinaryStager, type TestingRunner, type TestingSubjectContext } from './testing-subjects.js';
 import type { ResolvedTestingPlan } from './testing-plan.js';
-import { requireRunnerArtifactPathCheck, requireRunnerStoreIdentity } from '../client/runner-client.js';
+import { requireRunnerArtifactPathCheck, requireRunnerSamplingOrder, requireRunnerStoreIdentity } from '../client/runner-client.js';
 
 export interface TestingPreparation {
   store: TestingStore;
@@ -68,6 +68,7 @@ export async function prepareTestingExecution(context: TestingPreparation): Prom
     if (probe.health.capabilities?.source_archive_upload !== 1) throw new Error('请更新执行机器 Runner，以支持固定源码归档上传。');
   }
   const testPlan = record.plan.test_plan;
+  if (record.input.mode !== 'correctness') requireRunnerSamplingOrder(probe.health, testPlan.sampling.order);
   if (!testPlan.execution_matrix && !testPlan.resources.cpu_set) throw new Error('测试方案尚未指定 CPU 集合，请先完善测试条件。');
   if (testPlan.execution_matrix && probe.health.capabilities?.resource_matrix !== 1) throw new Error('请更新 Runner，以支持多线程和绑核矩阵。');
   const online = probe.machine.cpu_topology?.online_cpus;

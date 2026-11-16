@@ -191,7 +191,7 @@ test('same-key creates and closes serialize across processes; a busy loser must 
         fs.writeFileSync(path.join(f.root, 'release-intake-lock'), 'release');
         await winner.until('RESULT ');
         await Promise.all([winner.exited, loser.exited]);
-        assert.equal(winner.result().ok, true);
+        assert.equal(winner.result().ok, true, `winner ${scenario}: ${JSON.stringify(winner.result())}`);
         assert.equal(loser.result().ok, false);
         assert.match(loser.result().message ?? '', /database is locked/);
         if (scenario === 'create-close') {

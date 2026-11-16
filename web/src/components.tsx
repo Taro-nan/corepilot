@@ -24,7 +24,7 @@ export function Icon({ name, size = 20 }: { name: string; size?: number }) {
   };
   return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{paths[name] ?? paths.tasks}</svg>;
 }
-export function Brand() { return <div className="brand"><svg width="31" height="35" viewBox="0 0 32 36" fill="none" aria-hidden="true"><path d="m16 2 13 7v6l-13-7-7 4 7 4 13 7v6l-13 7-13-7v-6l13 7 7-4-7-4-13-7V9Z" fill="#246bfe" /></svg><span>CorePilot</span></div>; }
+export function Brand() { return <div className="brand"><svg width="31" height="35" viewBox="0 0 32 36" fill="none" aria-hidden="true"><path d="m16 2 13 7v6l-13-7-7 4 7 4 13 7v6l-13 7-13-7v-6l13 7 7-4-7-4-13-7V9Z" fill="#246bfe" /></svg><span>phyopt</span></div>; }
 const labels: Record<string, string> = { CREATED: '已创建', GENERATING: '优化中', WAITING_APPROVAL: '待人工审阅', DELIVERABLE: '已交付', PERFORMANCE_THRESHOLD_NOT_MET: '未达性能目标', FAILED: '失败', CANCELLED: '已取消', NO_CANDIDATE: '尚无候选', VALIDATION_BLOCKED: '验证受阻', BUDGET_EXHAUSTED: '预算已用完', INTERRUPTED: '已中断', PROPOSED: '已提出', REJECTED: '未采纳', INCONCLUSIVE: '无结论', ABANDONED: '已放弃', SUCCEEDED: '执行完成', RUNNING: '运行中', PENDING: '等待执行', UNKNOWN: '待核对', VALID: '有效', INVALID: '无效', PASSED: '通过', PASS: '通过', INCOMPLETE: '不完整', NOT_EXECUTED: '未执行', FROZEN: '已冻结', APPROVED: '已批准', QUALIFIED: '已验证可用', DRAFT: '待完善' };
 labels.TARGET_VALIDATED = '目标机验证完成，待确认';
 labels.CANDIDATE_READY = '代码待验证';

@@ -8,8 +8,7 @@ import { runnerArtifactPathCheckMatches } from '../evaluator/runner-artifact-pat
 
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const sha = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/i.test(value);
-// runValidationCommand retains at most this many UTF-16 code units and does
-// not record whether the output was truncated; a full buffer is ambiguous.
+// A full legacy buffer remains ambiguous; newer records also carry an explicit flag.
 const MAX_RETAINED_STDOUT = 2 * 1024 * 1024;
 function canonical(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonical);
@@ -45,6 +44,7 @@ export function assertMeasurementTrace(input: { candidate: Candidate; experiment
   let candidateArtifact: FormalExecutionContext['artifact'] | undefined, baselineArtifact: FormalExecutionContext['artifact'] | undefined;
   const visited = new Set<string>();
   const measured = new Map<string, Measurement>();
+  let previousCommandEnd: number | null = null;
   const key = (kind: string, role: unknown, subject: unknown, index: unknown) => JSON.stringify([kind, role, subject, index]);
   for (const row of rows) if (row.kind === 'CORRECTNESS_CASE' || row.kind === 'PERFORMANCE_SAMPLE') {
     const id = key(row.kind, row.role, row.subject_id, row.sample_index);
@@ -58,8 +58,14 @@ export function assertMeasurementTrace(input: { candidate: Candidate; experiment
         !samePath(command.cwd, step.command.cwd) || command.exit_code !== 0 || command.timed_out || command.cancelled ||
         command.evaluator?.id !== experiment.evaluator.id || command.evaluator.version !== experiment.evaluator.version ||
         command.evaluator.digest !== experiment.evaluator.digest) return fail(`第 ${index + 1} 条执行命令与计划不一致`);
+    const start = typeof command.start_time === 'string' ? Date.parse(command.start_time) : NaN;
+    const end = typeof command.end_time === 'string' ? Date.parse(command.end_time) : NaN;
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end < start || previousCommandEnd !== null && start < previousCommandEnd) {
+      return fail(`第 ${index + 1} 条执行命令时间无效、倒序或与前一条重叠`);
+    }
+    previousCommandEnd = end;
     const context = step.formal_context;
-    if (context && (typeof command.stdout !== 'string' || command.stdout.length >= MAX_RETAINED_STDOUT)) {
+    if (context && (command.stdout_truncated === true || typeof command.stdout !== 'string' || command.stdout.length >= MAX_RETAINED_STDOUT)) {
       return fail(`第 ${index + 1} 条命令输出达到保留上限或缺失，可能已截断`);
     }
     if (!context || context.phase === 'PERFORMANCE_WARMUP') continue;

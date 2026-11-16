@@ -12,6 +12,18 @@ import { summarizeTestingTask } from '../src/application/testing-results.js';
 import { createTestingFixture, testingPlanRef, waitTestingPreparation } from './testing-fixture.js';
 import { startWebFixture } from './web-fixture.js';
 
+test('independent performance test requires balanced-order Runner support before submission', async () => {
+  const f = createTestingFixture({ balancedOrder: true });
+  try {
+    const candidate = await f.binary('candidate'), baseline = await f.binary('baseline');
+    const task = await f.service.start({ machine_id: f.machine.identity.machine_id, plan: testingPlanRef, mode: 'performance', candidate, baseline });
+    const result = await waitTestingPreparation(f.service, task.task_id);
+    assert.equal(result.execution.status, 'FAILED');
+    assert.match(result.execution.failure?.message ?? '', /升级 Runner/);
+    assert.equal(f.plans.length, 0);
+  } finally { f.close(); }
+});
+
 test('file-file testing uses existing Runner without a project, fixed oracle or formal approval mutation', async () => {
   const f = createTestingFixture();
   try {

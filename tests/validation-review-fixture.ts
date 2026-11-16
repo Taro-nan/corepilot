@@ -29,7 +29,7 @@ export async function prepareReviewFixture(f: Awaited<ReturnType<typeof startWeb
         reported_paths: [{ field: 'input_path', path: input, realpath: input, file_id: fileId },
           { field: 'resolved_symbol_path', path: input, realpath: input, file_id: fileId }] } };
   };
-  const state = { status: 'SUCCEEDED', commandValidity: 'VALID', measurements: [
+  const state = { status: 'SUCCEEDED', commandValidity: 'VALID', extraCommands: [] as Array<Record<string, unknown>>, measurements: [
     { experiment_id: trialId, kind: 'CORRECTNESS_CASE', role: 'EVALUATOR', subject_id: 'kernel-check', sample_index: null, value: 'PASS', unit: null, validity: 'VALID', domain_payload: payload('candidate') },
     ...(['BASELINE', 'CANDIDATE'] as const).flatMap(role => [0, 1].map(index => ({ experiment_id: trialId, kind: 'PERFORMANCE_SAMPLE', role,
       subject_id: 'small', sample_index: index, value: role === 'BASELINE' ? 2 : 1, unit: 'seconds', validity: 'VALID', domain_payload: payload(role) }))),
@@ -43,7 +43,7 @@ export async function prepareReviewFixture(f: Awaited<ReturnType<typeof startWeb
     else if (req.url?.endsWith('/commands')) res.end(JSON.stringify({ command_executions: ['BUILD', 'EVALUATOR_SETUP', 'CORRECTNESS', ...Array(4).fill('PERFORMANCE')].map((step, sequence) => ({
       step, sequence, command: 'fixture-test', args: [], exit_code: 0, stdout: '', stderr: '', duration_ms: 1,
       resource_context: { ...resource, validity: state.commandValidity },
-    })) }));
+    })).concat(state.extraCommands as never[]) }));
     else if (req.url?.endsWith('/measurements')) res.end(JSON.stringify({ measurements: state.measurements }));
     else if (req.url?.endsWith('/output')) res.end(JSON.stringify({ stdout: '', stderr: '', truncated: false }));
     else res.end(JSON.stringify({ experiment_id: trialId, status: state.status, current_step: null, started_at: now,

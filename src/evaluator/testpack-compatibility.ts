@@ -2,7 +2,7 @@ import type { LoadedFormalEvaluatorBundle } from '../contracts/formal-evaluator.
 import type { ValidationTestpack } from '../contracts/validation-testpack.js';
 import { parametersAreSubset, validationCaseParameters } from '../testpack/validation-parameters.js';
 import { formalCaseParameters, formalWorkloadParameters } from './formal-arguments.js';
-import { readValidationTestPlan } from './validation-test-plan.js';
+import { readValidationTestPlan, samplingInterleaveSeed } from './validation-test-plan.js';
 
 /** The plan used for execution and evidence must describe the same qualified evaluator. */
 export function validateFormalTestpackCompatibility(testpack: ValidationTestpack, bundle: LoadedFormalEvaluatorBundle): void {
@@ -36,7 +36,11 @@ export function validateFormalTestpackCompatibility(testpack: ValidationTestpack
     throw new Error('formal testpack sampling differs from evaluator bundle');
   }
   const policy = testpack.performance.statistics;
-  const qualifiedPolicy = readValidationTestPlan(bundle.root, bundle.manifest).statistics;
+  const testPlan = readValidationTestPlan(bundle.root, bundle.manifest);
+  if (testPlan.sampling.order === 'balanced-random-v1' && testpack.performance.sampling.interleave_seed !== samplingInterleaveSeed(testPlan)) {
+    throw new Error('formal testpack interleave seed differs from evaluator bundle');
+  }
+  const qualifiedPolicy = testPlan.statistics;
   if (!!policy !== !!qualifiedPolicy || (policy && qualifiedPolicy &&
       (Object.keys(qualifiedPolicy) as Array<keyof typeof qualifiedPolicy>).some(key => policy[key] !== qualifiedPolicy[key]))) {
     throw new Error('formal testpack statistical policy differs from evaluator bundle');

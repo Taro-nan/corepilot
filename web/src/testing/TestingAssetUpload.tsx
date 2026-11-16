@@ -16,10 +16,10 @@ export function TestingAssetUpload({ close, added }: { close: () => void; added:
   const [error, setError] = useState('');
   function select(list: FileList | null) {
     const all = Array.from(list ?? []);
-    const selected = all.filter(file => /\.(?:so(?:\.[A-Za-z0-9_.+-]+)?|h|hpp|hh)$/.test(file.name))
+    const selected = all.filter(file => /\.(?:so(?:\.[A-Za-z0-9_.+-]+)?|dll|a|lib|h|hpp|hh)$/i.test(file.name))
       .map(file => ({ file, path: file.webkitRelativePath ? file.webkitRelativePath.split('/').slice(1).join('/') : file.name }));
     setSkipped(all.length - selected.length);
-    setFiles(selected); setEntry(selected.find(item => /\.so(?:\.|$)/.test(item.path))?.path ?? ''); setError('');
+    setFiles(selected); setEntry(selected.find(item => /\.(?:so(?:\.|$)|dll|a|lib)$/i.test(item.path))?.path ?? ''); setError('');
     if (!name && selected.length) setName(selected[0].file.webkitRelativePath.split('/')[0] || selected[0].file.name);
   }
   async function upload(event: React.FormEvent) {
@@ -46,9 +46,9 @@ export function TestingAssetUpload({ close, added }: { close: () => void; added:
           <Field label="或选择已解压的库目录"><input type="file" multiple {...{ webkitdirectory: '' }} onChange={event => select(event.target.files)} /></Field>
         </div>
         <p className="hint">上传动态库、依赖和需要的头文件，保留目录结构。本次固定的文件不会覆盖项目基线。</p>
-        {!!skipped && <p className="hint" role="status">已忽略 {skipped} 个其他文件，仅上传 .so 动态库与头文件。</p>}
+        {!!skipped && <p className="hint" role="status">已忽略 {skipped} 个其他文件，仅上传库文件与头文件。</p>}
         {!!files.length && <><Field label="动态库入口"><select required value={entry} onChange={event => setEntry(event.target.value)}>
-          <option value="" disabled>选择要调用的 .so 文件</option>{files.filter(item => /\.so(?:\.|$)/.test(item.path)).map(item => <option key={item.path} value={item.path}>{item.path}</option>)}
+          <option value="" disabled>选择库文件入口</option>{files.filter(item => /\.(?:so(?:\.|$)|dll|a|lib)$/i.test(item.path)).map(item => <option key={item.path} value={item.path}>{item.path}</option>)}
         </select></Field><p className="hint">已选择 {files.length} 个文件 · {(files.reduce((total, item) => total + item.file.size, 0) / 1024 ** 2).toFixed(1)} MB</p></>}
       </fieldset>
       {progress && <p role="status">{progress}</p>}{error && <Feedback text={error} bad />}

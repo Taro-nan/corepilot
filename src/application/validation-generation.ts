@@ -130,6 +130,7 @@ NOT_APPLICABLE or UNKNOWN; COVERED must cite logical input IDs. Include at least
 with the same ABI (for example a missing vector tail or incorrect stride). Supply its source in support/ and compile
 it from setup_script into runtime_root/sensitivity/<name>.so; artifact is that relative sensitivity/... path.
 Runner executes the unchanged correctness script on each known-bad artifact; it must emit actual FAIL to detect it.
+After emitting PASS or FAIL, exit normally with code 0; a nonzero exit means the diagnostic did not complete.
 Do not branch the correctness test on artifact filenames or on a probe flag, fabricate PASS/FAIL, or count a crash as
 detection. Use independent reference logic on the actual outputs. Do not replace existing user-owned quality conditions.
 For performance, provide support/test-performance.py using TestContext.for_performance(__file__),

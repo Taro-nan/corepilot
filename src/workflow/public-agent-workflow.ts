@@ -558,8 +558,9 @@ export async function runPublicAgentWorkflow(input: {
             await capture('AGENT', round + 1);
             continue;
           }
-          const measurements = await input.readPerformanceMeasurements?.(validation) ?? parsePerformanceMeasurements(validation.performance?.stdout ?? '');
-          performance = evaluatePerformanceGate(input.preflight.testpack.testpack, measurements);
+          const measurements = await input.readPerformanceMeasurements?.(validation) ?? parsePerformanceMeasurements(validation.performance?.stdout ?? '', { stdoutTruncated: validation.performance?.stdout_truncated });
+          performance = evaluatePerformanceGate(input.preflight.testpack.testpack, validation.performance?.stdout_truncated
+            ? measurements.map(row => ({ ...row, truncated_output: true })) : measurements);
           evaluationFeedback = feedback(performance);
           await completeExperiment(performance);
           await input.onProgress?.({ phase: performance.passed ? 'PERFORMANCE_PASSED' : 'PERFORMANCE_THRESHOLD_NOT_MET', round, workspace, checkpoint, validation, performance, candidate_evaluation_feedback: evaluationFeedback, last_event: performance.reason });
@@ -608,7 +609,7 @@ export async function runPublicAgentWorkflow(input: {
         : await runRevalidationCycle({ workspace, testpack: input.preflight.testpack.testpack, build, sourceRoot: workspace.repository, testpackDir: input.preflight.testpack.testpackDir, remote, signal: input.signal });
       resultAwaitingPersistence = true;
       if (input.experimentExecution && revalidation.formal?.performance?.ok) {
-        const revalidationMeasurements = parsePerformanceMeasurements(revalidation.formal.performance.stdout);
+        const revalidationMeasurements = parsePerformanceMeasurements(revalidation.formal.performance.stdout, { stdoutTruncated: revalidation.formal.performance.stdout_truncated });
         const revalidationGate = evaluatePerformanceGate(input.preflight.testpack.testpack, revalidationMeasurements);
         revalidation = {
           ...revalidation,

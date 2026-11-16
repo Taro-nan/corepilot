@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import { ApiError } from '../core/api-error.js';
-import type { TestingAsset, TestingTaskDetails, TestingTaskRecord } from '../contracts/testing.js';
+import type { TestingAnalysis, TestingAsset, TestingTaskDetails, TestingTaskRecord } from '../contracts/testing.js';
 import { isControlIdentity, type ControlIdentity } from '../contracts/control-identity.js';
 
 interface ClosedTestingRequest { schema_version: 1; kind: 'CLOSED_TESTING_REQUEST'; task_id: string; request_key_digest: string; request_control_identity?: ControlIdentity }
@@ -199,6 +199,19 @@ export class TestingStore {
       const current = this.task(result.task.task_id);
       if (!isDeepStrictEqual(current.execution, result.task.execution)) return false;
       this.write(path.join(this.taskRoot(result.task.task_id), 'result.json'), result);
+      return true;
+    });
+  }
+  analysis(id: string): TestingAnalysis | null {
+    const filename = path.join(this.taskRoot(id), 'analysis.json');
+    if (!fs.existsSync(filename)) return null;
+    return this.read<TestingAnalysis>(filename);
+  }
+  saveAnalysis(id: string, analysis: TestingAnalysis): boolean {
+    return this.withTaskWriteLock(() => {
+      const filename = path.join(this.taskRoot(id), 'analysis.json');
+      if (fs.existsSync(filename)) return false;
+      this.write(filename, analysis, true);
       return true;
     });
   }

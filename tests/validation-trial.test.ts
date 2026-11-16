@@ -199,7 +199,7 @@ for (const matrix of [false, true]) test(`comparison pins ${matrix ? 'matrix' : 
     f.projects.saveConfig(project.project_id, { ...f.projects.config(project.project_id), validation: { testpack: '',
       library_package: { package_id: packageId, package_version: version, target_id: targetId }, baseline_artifact: baseline } });
     const original = f.projects.validationAssets.get(project, packageId, version, targetId);
-    const saved = f.projects.validationAssets.save(project, packageId, version, targetId, { ...original, source: 'edited', expected_digest: original.evaluator_digest,
+    let saved = f.projects.validationAssets.save(project, packageId, version, targetId, { ...original, source: 'edited', expected_digest: original.evaluator_digest,
       candidate_artifact: 'build/lib/libfixture.so',
       test_plan: { ...original.test_plan, resources: { cpu_set: '0-1', numa_node: 0 }, seed: 42, inner_iterations: 17,
         sampling: { warmup_count: 1, sample_count: 2, order: 'alternating' },
@@ -215,6 +215,14 @@ for (const matrix of [false, true]) test(`comparison pins ${matrix ? 'matrix' : 
     }));
     (f.projects as unknown as { validationTrials: ValidationTrialService }).validationTrials = trials;
     const api = new ApiClient(f.url, { token: f.token });
+    if (!matrix) {
+      const balanced = f.projects.validationAssets.save(project, packageId, version, targetId, { ...saved, source: 'edited', expected_digest: saved.evaluator_digest,
+        test_plan: { ...saved.test_plan, sampling: { ...saved.test_plan.sampling, order: 'balanced-random-v1', order_seed: 73 } } });
+      await assert.rejects(trials.start(project, packageId, version, targetId, undefined, 'VALIDATION_DRAFT',
+        { mode: 'comparison', expected_digest: balanced.evaluator_digest }), /升级 Runner/);
+      assert.equal(submitted, null);
+      saved = f.projects.validationAssets.save(project, packageId, version, targetId, { ...saved, source: 'edited', expected_digest: balanced.evaluator_digest });
+    }
     await assert.rejects(trials.start(project, packageId, version, targetId, undefined, 'VALIDATION_DRAFT', { mode: 'comparison', expected_digest: '0'.repeat(64) }), /已变化/);
     const start = await trials.start(project, packageId, version, targetId, undefined, 'VALIDATION_DRAFT', { mode: 'comparison', expected_digest: saved.evaluator_digest });
     assert.equal(submitted, null);

@@ -27,7 +27,7 @@ export interface ExperimentExecutionBackend {
 /** These responses are emitted by the Runner before an experiment is stored. */
 export function isRunnerSubmissionRejected(error: unknown): boolean {
   return error instanceof RunnerClientError && (
-    error.status === 400 && ['INVALID_JSON', 'INVALID_EXPERIMENT_PLAN'].includes(error.code)
+    error.status === 400 && ['INVALID_JSON', 'INVALID_EXPERIMENT_PLAN', 'RESOURCE_ENFORCEMENT_REQUIRED'].includes(error.code)
     || error.status === 401 && error.code === 'UNAUTHORIZED'
     || error.status === 413 && error.code === 'PAYLOAD_TOO_LARGE'
   );

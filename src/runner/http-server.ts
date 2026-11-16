@@ -2,7 +2,7 @@ import { timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
 import { ApiError } from '../core/api-error.js';
 import { RUNNER_PROTOCOL_VERSION, RUNNER_STORE_ROUTE, type RunnerHealth } from '../contracts/runner-rpc.js';
-import { DuplicateExperimentError, ExperimentExecutor, RunnerPlanError } from './experiment-executor.js';
+import { DuplicateExperimentError, ExperimentExecutor, RunnerPlanError, RunnerResourceEnforcementError } from './experiment-executor.js';
 import { probeRunnerMachine } from './machine-probe.js';
 import { probeRunnerToolchain } from './toolchain-probe.js';
 import type { RunnerToolchain } from '../contracts/build-planning.js';
@@ -26,6 +26,7 @@ export interface RunnerHttpServerOptions {
   resourceEnforcement?: ResourceEnforcementMode;
   formalResourceCommandRunner?: FormalResourceCommandRunner;
   allowTargetValidatedDigest?: string;
+  machineCoordinatorPath?: string;
 }
 
 export interface RunningRunnerServer {
@@ -46,6 +47,7 @@ export async function startRunnerHttpServer(options: RunnerHttpServerOptions): P
     ...(options.resourceEnforcement ? { resourceEnforcement: options.resourceEnforcement } : {}),
     ...(options.formalResourceCommandRunner ? { formalResourceCommandRunner: options.formalResourceCommandRunner } : {}),
     ...(options.allowTargetValidatedDigest ? { allowTargetValidatedDigest: options.allowTargetValidatedDigest } : {}),
+    ...(options.machineCoordinatorPath ? { machineCoordinatorPath: options.machineCoordinatorPath } : {}),
   });
   let initialized: ReturnType<ExperimentExecutor['initialize']>;
   let storeInstanceId: string;
@@ -128,7 +130,8 @@ async function handle(
       protocol_version: RUNNER_PROTOCOL_VERSION,
       status: 'READY',
       resource_enforcement: executor.resourceEnforcementMode,
-      capabilities: { controlled_validation: 1, source_archive_upload: 1, execution_logs: 1, resource_matrix: 1, exclusive_queue: 1, store_identity_guard: 1, artifact_path_check: 1 },
+      ...(executor.machineCoordination ? { machine_coordination: executor.machineCoordination } : {}),
+      capabilities: { controlled_validation: 1, source_archive_upload: 1, execution_logs: 1, resource_matrix: 1, exclusive_queue: 1, store_identity_guard: 1, artifact_path_check: 1, revalidation_origin_check: 1, balanced_order_v1: 1 },
     };
     sendJson(res, 200, response);
     return;
@@ -199,6 +202,7 @@ async function handle(
 
 function toApiError(error: unknown): ApiError {
   if (error instanceof ApiError) return error;
+  if (error instanceof RunnerResourceEnforcementError) return new ApiError(400, 'RESOURCE_ENFORCEMENT_REQUIRED', error.message);
   if (error instanceof RunnerPlanError) return new ApiError(400, 'INVALID_EXPERIMENT_PLAN', error.message);
   if (error instanceof DuplicateExperimentError) return new ApiError(409, 'EXPERIMENT_ALREADY_EXISTS', error.message);
   return new ApiError(500, 'INTERNAL', (error as Error).message);

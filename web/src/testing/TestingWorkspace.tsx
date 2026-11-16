@@ -5,14 +5,16 @@ import type { CandidateTestingContext } from '../SourceOptimizationWorkbench';
 import { api } from '../api';
 import { Badge, Empty, Feedback, Icon, Modal, Panel, time } from '../components';
 import { TestingComposer } from './TestingComposer';
+import { TestingAutoStart } from './TestingAutoStart';
+import { TestingAutoBatchStart } from './TestingAutoBatchStart';
 import { TestingResult } from './TestingResult';
 import { subjectCaption } from './testing-draft';
 import { useTestingOptions } from './useTestingOptions';
 import { readTestingTaskIdentity } from './testing-request-storage';
 
-export function TestingWorkspace({ taskId, projects, projectId, navigate, prepare, notify, optimize }: {
-  taskId: string; projects: ProjectRecord[]; projectId?: string;
-  navigate: (id?: string) => void; prepare: (projectId: string, functionName: string) => void;
+export function TestingWorkspace({ taskId, initialAssetId = '', projects, projectId, navigate, prepare, notify, optimize }: {
+  taskId: string; initialAssetId?: string; projects: ProjectRecord[]; projectId?: string;
+  navigate: (id?: string, query?: string) => void; prepare: (projectId: string, functionName: string) => void;
   notify: (text: string, bad?: boolean) => void; optimize: (projectId: string, branch: string, functionName: string) => void;
 }) {
   const [tasks, setTasks] = useState<TestingTaskRecord[]>([]);
@@ -50,10 +52,23 @@ export function TestingWorkspace({ taskId, projects, projectId, navigate, prepar
   const params = new URLSearchParams(location.hash.split('?')[1] ?? '');
   const candidateContext: CandidateTestingContext | undefined = params.get('commit') && params.get('project') ? {
     projectId: params.get('project')!, branch: params.get('branch') ?? '', commit: params.get('commit')!, functionName: params.get('function') ?? '' } : undefined;
+  const autoStart = taskId === 'new' && params.get('auto') === '1';
+  const autoProjectId = params.get('project') ?? projectId ?? '';
+  const autoFunctionName = params.get('function') ?? '';
+  const autoFunctions = (params.get('functions') ?? autoFunctionName).split(',').map(value => value.trim()).filter(Boolean);
+  const autoMappings = (params.get('mappings') ?? params.get('mapping') ?? '').split(',').map(value => value.trim()).filter(Boolean);
+  const autoModelProjectId = params.get('model') ?? autoProjectId;
+  if (autoStart) {
+    if (options.data && (autoFunctions.length > 1 || autoMappings.length > 1)) return <TestingAutoBatchStart projectId={autoProjectId} targets={autoFunctions.map((functionName, index) => ({ functionName, mappingId: autoMappings[index] ?? '' }))} assetId={initialAssetId} assetIds={(params.get('assets') ?? initialAssetId).split(',').filter(Boolean)} inventoryId={params.get('inventory') ?? ''} projects={projects} options={options.data}
+      created={(id, batchId) => navigate(id, batchId ? `batch=${encodeURIComponent(batchId)}` : undefined)} close={() => navigate()} />;
+    if (options.data) return <TestingAutoStart projectId={autoProjectId} functionName={autoFunctionName} assetId={initialAssetId} assetIds={(params.get('assets') ?? initialAssetId).split(',').filter(Boolean)} inventoryId={params.get('inventory') ?? ''} mappingId={params.get('mapping') ?? ''} modelProjectId={autoModelProjectId} projects={projects} options={options.data}
+      created={(id, batchId) => navigate(id, batchId ? `batch=${encodeURIComponent(batchId)}` : undefined)} close={() => navigate()} />;
+    return <section className="precision-auto-start" aria-live="polite"><h1>正在准备精度对比</h1>{options.error ? <><Feedback text={'无法读取自动测试条件：' + options.error} bad /><button type="button" onClick={options.retry}>重新读取</button></> : <p role="status">正在读取执行机器、库包与测试方案…</p>}<button type="button" onClick={() => navigate()}>返回精度对比</button></section>;
+  }
   const shown = tasks.filter(task => (status === 'all' || task.execution.status === status) && `${task.name} ${task.plan.function_name}`.toLowerCase().includes(search.toLowerCase()));
   if (taskId && taskId !== 'new') return <>
     {error && <><Feedback text={error} bad /><button onClick={refresh}>重新读取任务</button></>}
-    {details ? <TestingResult details={details} back={() => navigate()} refresh={refresh} notify={notify} optimize={optimize} />
+    {details ? <TestingResult details={details} precisionBatchId={new URLSearchParams(location.hash.split('?')[1] ?? '').get('batch') ?? ''} back={() => navigate()} refresh={refresh} notify={notify} optimize={optimize} />
       : <Empty title={error ? '测试任务暂时无法打开' : '正在读取测试任务…'} description={error ? '已有记录保留在服务器。请检查连接并重新读取。' : '正在查询原作业的进度和结果。'} action={<button onClick={() => navigate()}>返回测试任务</button>} />}
   </>;
   return <>
@@ -69,7 +84,7 @@ export function TestingWorkspace({ taskId, projects, projectId, navigate, prepar
           <td>{task.machine.name}</td><td><Badge value={task.execution.status} /></td><td>{time(task.updated_at)}</td><td><button className="text-btn" onClick={() => navigate(task.task_id)}>查看任务<Icon name="arrow" size={15} /></button></td>
         </tr>)}</tbody></table>{!shown.length && <p className="center muted">没有匹配的测试，请调整筛选。</p>}</div>
       </Panel>}
-    {taskId === 'new' && (options.data ? <TestingComposer projects={projects} projectId={candidateContext?.projectId ?? params.get('draft_project') ?? params.get('project') ?? projectId} candidateContext={candidateContext} catalog={options.data.catalog} machines={options.data.machines} assets={options.data.assets}
+    {taskId === 'new' && (options.data ? <TestingComposer initialAssetId={initialAssetId} projects={projects} projectId={candidateContext?.projectId ?? params.get('draft_project') ?? params.get('project') ?? projectId} candidateContext={candidateContext} catalog={options.data.catalog} machines={options.data.machines} assets={options.data.assets}
       close={() => navigate()} created={id => { navigate(id); notify('测试已提交，关闭页面后后台继续执行。'); }}
       assetAdded={options.addAsset} prepare={prepare} /> : <Modal title="创建测试任务" onClose={() => navigate()}>
         {options.error ? <><Feedback text={'创建条件暂时无法读取：' + options.error} bad /><button onClick={options.retry}>重新读取创建条件</button></>

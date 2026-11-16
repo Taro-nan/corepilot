@@ -227,6 +227,8 @@ test('resizing does not leave duplicate rules or a duplicated homepage', async (
   const instance = render(React.createElement(App, { ctx: makeContext(), nativeCursor: false }), {
     stdout,
     stdin,
+    // Exercise interactive redraws when this test itself runs in CI.
+    interactive: true,
     patchConsole: false,
   });
 

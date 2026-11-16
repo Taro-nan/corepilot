@@ -66,6 +66,8 @@ test('homepage is written once and the input area is redrawn on resize', async (
   const instance = render(React.createElement(App, { ctx: makeContext() }), {
     stdout,
     stdin,
+    // These are interactive-terminal tests even when Node itself runs in CI.
+    interactive: true,
     patchConsole: false,
   });
 
@@ -110,6 +112,7 @@ test('missing-config guidance stays in the live frame across terminal resize', a
   const instance = render(React.createElement(App, { ctx: context }), {
     stdout,
     stdin,
+    interactive: true,
     patchConsole: false,
   });
   await new Promise((resolve) => setTimeout(resolve, 80));
@@ -178,6 +181,7 @@ test('hides missing-config guidance while /model configuration is active', async
   const instance = render(React.createElement(App, { ctx: context }), {
     stdout,
     stdin,
+    interactive: true,
     patchConsole: false,
   });
   await new Promise((resolve) => setTimeout(resolve, 80));

@@ -15,9 +15,10 @@ import { startRunnerHttpServer } from '../src/runner/http-server.js';
 import { RunnerClient } from '../src/client/runner-client.js';
 
 /** A local proxy loses responses only after the real local Runner has accepted the plan. */
-async function proxyRunner(target: string, mode: '500' | 'disconnect' | 'reject' | 'pass' | 'hold-upload' | 'no-artifact') {
+async function proxyRunner(target: string, mode: '500' | 'disconnect' | 'reject' | 'pass' | 'hold-upload' | 'no-artifact' | 'no-origin') {
   let posts = 0; let uploads = 0; let checks = 0; let cancels = 0; let hideExperiment = false; let failCancel = false;
   let hideArtifactCapability = mode === 'no-artifact';
+  let hideOriginCapability = mode === 'no-origin';
   let base = new URL(target);
   const server = http.createServer((req, res) => {
     const url = req.url ?? '/';
@@ -38,9 +39,10 @@ async function proxyRunner(target: string, mode: '500' | 'disconnect' | 'reject'
       req.resume(); res.writeHead(503, { 'content-type': 'application/json' }); res.end('{"error":{"code":"UNAVAILABLE"}}'); return;
     }
     const upstream = http.request(new URL(url, base), { method: req.method, headers: { ...req.headers, host: base.host } }, response => {
-      if (req.method === 'GET' && url.endsWith('/health') && hideArtifactCapability && response.statusCode === 200) {
+      if (req.method === 'GET' && url.endsWith('/health') && (hideArtifactCapability || hideOriginCapability) && response.statusCode === 200) {
         const chunks: Buffer[] = []; response.on('data', chunk => chunks.push(Buffer.from(chunk)));
-        response.on('end', () => { const health = JSON.parse(Buffer.concat(chunks).toString()); delete health.capabilities.artifact_path_check;
+        response.on('end', () => { const health = JSON.parse(Buffer.concat(chunks).toString()); if (hideArtifactCapability) delete health.capabilities.artifact_path_check;
+          if (hideOriginCapability) delete health.capabilities.revalidation_origin_check;
           res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(health)); }); return;
       }
       if (req.method === 'POST' && url.endsWith('/experiments') && response.statusCode === 202 && mode !== 'pass') {
@@ -57,7 +59,7 @@ async function proxyRunner(target: string, mode: '500' | 'disconnect' | 'reject'
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const address = server.address(); assert.ok(address && typeof address === 'object');
   return { url: `http://127.0.0.1:${address.port}`, get posts() { return posts; }, get uploads() { return uploads; }, get checks() { return checks; }, get cancels() { return cancels; }, hide() { hideExperiment = true; },
-    failCancel() { failCancel = true; }, setTarget(value: string) { base = new URL(value); }, hideArtifact() { hideArtifactCapability = true; },
+    failCancel() { failCancel = true; }, setTarget(value: string) { base = new URL(value); }, hideArtifact() { hideArtifactCapability = true; }, hideOrigin() { hideOriginCapability = true; },
     async close() { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); } };
 }
 
@@ -70,6 +72,15 @@ async function settled(service: OptimizationWorkflowService, id: string) {
   const active = (service.reproductions as unknown as { active: Map<string, unknown> }).active;
   for (let i = 0; i < 800; i++) { if (!active.has(id)) return service.get(id)!.reproduction!; await delay(25); }
   assert.fail(JSON.stringify(service.get(id)?.reproduction));
+}
+
+async function waitForRunnerStatus(client: RunnerClient, id: string, status: 'RUNNING' | 'UNKNOWN') {
+  for (let i = 0; i < 400; i++) {
+    const current = await client.getExperiment(id);
+    if (current.status === status) return current;
+    await delay(25);
+  }
+  assert.fail(`Runner experiment ${id} did not reach ${status}`);
 }
 
 for (const mode of ['500', 'disconnect'] as const) test(`accepted reproduction POST with ${mode} is never replayed after Runner 404`, async () => {
@@ -141,6 +152,7 @@ test('reproduction resumes and cancels only against its frozen Runner store', as
     const api = new ApiClient(f.url, { token: f.token });
     const job = await api.reproduceWorkflow(r.record.workflow_id) as NonNullable<OptimizationWorkflowRecord['reproduction']>;
     assert.equal((await settled(f.service, r.record.workflow_id)).status, 'UNKNOWN');
+    await waitForRunnerStatus(r.client, job.experiment_id, 'RUNNING');
     assert.equal(f.store.getExperiment(job.experiment_id)?.declared_context.runner_store_instance_id, r.runner.storeInstanceId);
     assert.equal(proxy.posts, 1); await f.service.reproductions.stop();
     proxy.setTarget(replacement.url);
@@ -154,7 +166,10 @@ test('reproduction resumes and cancels only against its frozen Runner store', as
     proxy.setTarget(r.runner.url);
     restarted.reproductions.start(r.record.workflow_id);
     const stopped = await settled(restarted, r.record.workflow_id);
-    assert.equal(stopped.status, 'CANCELLED'); assert.equal(proxy.posts, 1);
+    assert.equal(stopped.status, 'UNKNOWN'); assert.equal(proxy.posts, 1);
+    const remote = await waitForRunnerStatus(r.client, job.experiment_id, 'UNKNOWN');
+    assert.equal(remote.queue?.released_at, null);
+    assert.equal(f.store.getExperiment(job.experiment_id)?.status, 'UNKNOWN');
   } finally {
     await restarted?.stop(); await f.service.reproductions.stop(); await proxy.close(); await replacement.close(); await r.runner.close(); await f.close();
   }
@@ -172,6 +187,18 @@ test('a new reproduction rejects missing path checks before any upload or submis
   } finally { await f.service.reproductions.stop(); await proxy.close(); await r.runner.close(); await f.close(); }
 });
 
+test('a new reproduction rejects an older Runner before uploading when origin verification is unavailable', async () => {
+  const f = await startWebFixture(); const r = await prepareReproductionFixture(f);
+  const proxy = await proxyRunner(r.runner.url, 'no-origin'); useProxy(f.configPath, proxy.url);
+  try {
+    const job = await new ApiClient(f.url, { token: f.token }).reproduceWorkflow(r.record.workflow_id) as NonNullable<OptimizationWorkflowRecord['reproduction']>;
+    const failed = await settled(f.service, r.record.workflow_id);
+    assert.equal(failed.status, 'FAILED'); assert.match(failed.error!, /升级 Runner/);
+    assert.equal(proxy.uploads, 0); assert.equal(proxy.posts, 0);
+    assert.equal(f.store.getExperiment(job.experiment_id)?.declared_context.runner_store_instance_id, undefined);
+  } finally { await f.service.reproductions.stop(); await proxy.close(); await r.runner.close(); await f.close(); }
+});
+
 test('an already submitted reproduction can be reconciled even if the Runner does not advertise new path checks', async () => {
   const f = await startWebFixture(); const r = await prepareReproductionFixture(f, { buildGate: path.join(f.root, 'gate') });
   const proxy = await proxyRunner(r.runner.url, '500'); useProxy(f.configPath, proxy.url);
@@ -180,10 +207,13 @@ test('an already submitted reproduction can be reconciled even if the Runner doe
     const api = new ApiClient(f.url, { token: f.token });
     const job = await api.reproduceWorkflow(r.record.workflow_id) as NonNullable<OptimizationWorkflowRecord['reproduction']>;
     assert.equal((await settled(f.service, r.record.workflow_id)).status, 'UNKNOWN');
-    proxy.hideArtifact(); await api.cancelReproduction(r.record.workflow_id);
+    await waitForRunnerStatus(r.client, job.experiment_id, 'RUNNING');
+    proxy.hideArtifact(); proxy.hideOrigin(); await api.cancelReproduction(r.record.workflow_id);
     restarted = new OptimizationWorkflowService({ store: f.store }); restarted.reproductions.start(r.record.workflow_id);
-    assert.equal((await settled(restarted, r.record.workflow_id)).status, 'CANCELLED');
-    assert.equal(f.store.getExperiment(job.experiment_id)?.status, 'CANCELLED'); assert.equal(proxy.posts, 1);
+    assert.equal((await settled(restarted, r.record.workflow_id)).status, 'UNKNOWN');
+    const remote = await waitForRunnerStatus(r.client, job.experiment_id, 'UNKNOWN');
+    assert.equal(remote.queue?.released_at, null);
+    assert.equal(f.store.getExperiment(job.experiment_id)?.status, 'UNKNOWN'); assert.equal(proxy.posts, 1);
   } finally { await restarted?.stop(); await f.service.reproductions.stop(); await proxy.close(); await r.runner.close(); await f.close(); }
 });
 

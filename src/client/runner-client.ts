@@ -44,6 +44,12 @@ export function requireRunnerArtifactPathCheck(health: RunnerHealth): void {
   }
 }
 
+export function requireRunnerSamplingOrder(health: RunnerHealth, order: string): void {
+  if (order === 'balanced-random-v1' && health.capabilities?.balanced_order_v1 !== 1) {
+    throw new RunnerClientError(null, 'RUNNER_SAMPLING_ORDER_UNAVAILABLE', 'Runner 尚不支持平衡随机测量顺序，请由维护者升级 Runner 后重试。');
+  }
+}
+
 export interface RunnerClientOptions {
   baseUrl: string;
   token: string;

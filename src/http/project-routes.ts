@@ -203,6 +203,11 @@ export async function projectRoutes(req: http.IncomingMessage, res: http.ServerR
     if (method === 'GET' && project[2] === 'build-options') {
       sendJson(res, 200, await service.buildPlanning.options(service.get(id), url.searchParams.get('machine_id') || undefined)); return true;
     }
+    if (method === 'POST' && project[2] === 'build-options') {
+      const body = await readJson(req);
+      if (body.instructions !== undefined && (typeof body.instructions !== 'string' || body.instructions.length > 12000)) throw new ApiError(400, 'INVALID_ARGUMENT', '构建修改提示词必须是 12000 字符以内的文本');
+      sendJson(res, 200, await service.buildPlanning.modelOptions(service.get(id), typeof body.machine_id === 'string' ? body.machine_id : undefined, typeof body.instructions === 'string' ? body.instructions : '')); return true;
+    }
     if (project[2] === 'config') {
       if (method === 'GET') { sendJson(res, 200, { config: service.config(id) }); return true; }
       if (method === 'PUT') { const body = await readJson(req); sendJson(res, 200, { config: service.saveConfig(id, body.config) }); return true; }
