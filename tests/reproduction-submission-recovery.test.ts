@@ -92,7 +92,7 @@ for (const mode of ['500', 'disconnect'] as const) test(`accepted reproduction P
     const api = new ApiClient(f.url, { token: f.token });
     const job = await api.reproduceWorkflow(r.record.workflow_id) as NonNullable<OptimizationWorkflowRecord['reproduction']>;
     const unknown = await settled(f.service, r.record.workflow_id);
-    assert.equal(unknown.status, 'UNKNOWN'); assert.match(unknown.error!, /不会重新提交/);
+    assert.equal(unknown.status, 'UNKNOWN', unknown.error ?? unknown.phase); assert.match(unknown.error!, /不会重新提交/);
     assert.doesNotMatch(unknown.error!, /fixture-secret-token/);
     const experiment = f.store.getExperiment(job.experiment_id)!;
     assert.equal(experiment.status, 'UNKNOWN');
@@ -173,6 +173,21 @@ test('reproduction resumes and cancels only against its frozen Runner store', as
   } finally {
     await restarted?.stop(); await f.service.reproductions.stop(); await proxy.close(); await replacement.close(); await r.runner.close(); await f.close();
   }
+});
+
+test('a historical plan without a frozen source digest cannot start a reproduction on the Runner', async () => {
+  const f = await startWebFixture(); const r = await prepareReproductionFixture(f);
+  const proxy = await proxyRunner(r.runner.url, 'pass'); useProxy(f.configPath, proxy.url);
+  try {
+    const original = f.store.getExperiment(r.experiment.experiment_id)!;
+    const { source_sha256: _digest, ...candidate } = r.plan.candidate!;
+    original.declared_context.runner_execution_plan = { ...r.plan, candidate };
+    f.store.saveExperiment(original);
+    await new ApiClient(f.url, { token: f.token }).reproduceWorkflow(r.record.workflow_id);
+    const failed = await settled(f.service, r.record.workflow_id);
+    assert.equal(failed.status, 'FAILED'); assert.match(failed.error!, /缺少源码或测试资产身份/);
+    assert.equal(proxy.uploads, 0); assert.equal(proxy.posts, 0);
+  } finally { await f.service.reproductions.stop(); await proxy.close(); await r.runner.close(); await f.close(); }
 });
 
 test('a new reproduction rejects missing path checks before any upload or submission', async () => {

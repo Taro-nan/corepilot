@@ -1,4 +1,7 @@
+import { categoryKey } from '../contracts/project.js';
+import { ModelBudget } from '../model/model-budget.js';
 import type http from 'node:http';
+import { parsePrecisionGenerationSelection } from '../application/precision-generation-evidence.js';
 import { ApiError } from '../core/api-error.js';
 import type { ProjectService } from '../application/project-service.js';
 import type { OptimizationWorkflowService } from '../workflow/optimization-workflow-service.js';
@@ -18,12 +21,24 @@ function downloadTestPackage(res: http.ServerResponse, body: Buffer, filename: s
 export async function projectRoutes(req: http.IncomingMessage, res: http.ServerResponse, url: URL, service: ProjectService, workflows: OptimizationWorkflowService, assertOwnership: () => void): Promise<boolean> {
   const pathname = url.pathname;
   const method = req.method ?? 'GET';
+  const budgetRoute = pathname.match(/^\/v1\/projects\/([^/]+)\/model-budget(?:\/([^/]+)\/acknowledge)?$/);
+  if (budgetRoute) {
+    const project = service.get(decodeURIComponent(budgetRoute[1]));
+    const ledger = new ModelBudget(service.dataDir);
+    try {
+      if (method === 'GET' && !budgetRoute[2]) { sendJson(res, 200, ledger.status(project.project_id)); return true; }
+      if (method === 'PUT' && !budgetRoute[2]) { const body = await readJson(req); assertOwnership(); sendJson(res, 200, ledger.configure(project.project_id, body.request_limit, body.token_threshold)); return true; }
+      if (method === 'DELETE' && !budgetRoute[2]) { assertOwnership(); sendJson(res, 200, ledger.disable(project.project_id)); return true; }
+      if (method === 'POST' && budgetRoute[2]) { const body = await readJson(req); assertOwnership(); sendJson(res, 200, ledger.acknowledge(project.project_id, decodeURIComponent(budgetRoute[2]), body.total_tokens)); return true; }
+    } finally { ledger.close(); }
+  }
   if (pathname === '/v1/projects') {
-    if (method === 'GET') { sendJson(res, 200, { projects: service.list() }); return true; }
+    if (method === 'GET') { sendJson(res, 200, { projects: service.list(url.searchParams.get('include_archived') === 'true') }); return true; }
     if (method === 'POST') {
       const body = await readJson(req);
+      if (!categoryKey(body.category)) throw new ApiError(400, 'INVALID_CATEGORY', '请填写有效的类别。');
       if (body.source_branch !== undefined && typeof body.source_branch !== 'string') throw new ApiError(400, 'INVALID_ARGUMENT', 'source_branch must be a string');
-      sendJson(res, 201, { project: service.add({ name: String(body.name ?? ''), repository_root: String(body.repository_root ?? ''), ...(body.config_path ? { config_path: String(body.config_path) } : {}), ...(body.source_branch === undefined ? {} : { source_branch: body.source_branch as string }) }) }); return true;
+      sendJson(res, 201, { project: service.add({ category: body.category as string, name: String(body.name ?? ''), repository_root: String(body.repository_root ?? ''), ...(body.config_path ? { config_path: String(body.config_path) } : {}), ...(body.source_branch === undefined ? {} : { source_branch: body.source_branch as string }) }) }); return true;
     }
   }
   if (pathname === '/v1/catalog' && method === 'GET') { sendJson(res, 200, { packages: service.catalog() }); return true; }
@@ -136,7 +151,7 @@ export async function projectRoutes(req: http.IncomingMessage, res: http.ServerR
     service.get(id);
     const runs = service.validationAssets.generations;
     const matches = (item: { package_id: string; package_version: string; target_id: string }) => item.package_id === packageId && item.package_version === version && item.target_id === targetId;
-    if (method === 'GET' && !generationId) { sendJson(res, 200, { generations: runs.list(id).filter(matches).map(({ result: _result, ...record }) => record) }); return true; }
+    if (method === 'GET' && !generationId) { sendJson(res, 200, { generations: runs.list(id).filter(matches).map(({ result: _result, checkpoint: _checkpoint, ...record }) => record) }); return true; }
     if (generationId) {
       const record = runs.get(id, generationId);
       if (!matches(record)) throw new ApiError(404, 'GENERATION_NOT_FOUND', '生成记录不属于当前函数');
@@ -179,21 +194,48 @@ export async function projectRoutes(req: http.IncomingMessage, res: http.ServerR
       if (body.scope !== undefined && !['correctness', 'performance', 'both'].includes(String(body.scope))) throw new ApiError(400, 'INVALID_ARGUMENT', 'scope must be correctness, performance or both');
       if (body.purpose !== undefined && !['CORRECTNESS_PLAN', 'TEST_CODE'].includes(String(body.purpose))) throw new ApiError(400, 'INVALID_ARGUMENT', 'purpose must be TEST_CODE or CORRECTNESS_PLAN');
       if (body.instructions !== undefined && (typeof body.instructions !== 'string' || body.instructions.length > 12000)) throw new ApiError(400, 'INVALID_ARGUMENT', '生成提示词必须是 12000 字符以内的文本');
+      if (body.reuse !== undefined && typeof body.reuse !== 'boolean') throw new ApiError(400, 'INVALID_ARGUMENT', 'reuse must be a boolean');
+      if (body.expected_source_commit !== undefined && (typeof body.expected_source_commit !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(body.expected_source_commit))) throw new ApiError(400, 'INVALID_ARGUMENT', 'expected_source_commit must be a Git commit');
+      if (body.expected_source_commit !== undefined && body.background !== true) throw new ApiError(400, 'INVALID_ARGUMENT', 'expected_source_commit requires background generation');
+      if (body.correctness_plan_generation_id !== undefined && (body.background !== true || body.purpose !== 'TEST_CODE' || typeof body.correctness_plan_generation_id !== 'string' || !body.correctness_plan_generation_id)) throw new ApiError(400, 'INVALID_ARGUMENT', 'correctness_plan_generation_id requires background TEST_CODE generation');
+      if (body.revise_oracle !== undefined && (typeof body.revise_oracle !== 'boolean' || body.background !== true || body.purpose !== 'CORRECTNESS_PLAN')) throw new ApiError(400, 'INVALID_ARGUMENT', 'revise_oracle requires background CORRECTNESS_PLAN generation');
+      const selection = parsePrecisionGenerationSelection(body.precision_selection);
       if (body.background === true) {
-        sendJson(res, 202, service.validationAssets.startGeneration(project, loadOptimizationConfig(project.config_path).config,
+        sendJson(res, 202, await service.validationAssets.startGeneration(project, loadOptimizationConfig(project.config_path).config,
           packageId, version, targetId, body.purpose === 'CORRECTNESS_PLAN' ? 'correctness' : body.scope as ValidationGenerationScope | undefined,
-          body.purpose as 'CORRECTNESS_PLAN' | 'TEST_CODE' | undefined, body.instructions as string | undefined)); return true;
+          body.purpose as 'CORRECTNESS_PLAN' | 'TEST_CODE' | undefined, body.instructions as string | undefined, body.reuse === true, selection, body.expected_source_commit as string | undefined, body.correctness_plan_generation_id as string | undefined, body.revise_oracle === true)); return true;
       }
-      if (body.purpose === 'CORRECTNESS_PLAN') { sendJson(res, 200, await service.validationAssets.proposeCorrectness(project, loadOptimizationConfig(project.config_path).config, packageId, version, targetId, body.instructions as string | undefined)); return true; }
+      if (body.purpose === 'CORRECTNESS_PLAN') { sendJson(res, 200, await service.validationAssets.proposeCorrectness(project, loadOptimizationConfig(project.config_path).config, packageId, version, targetId, body.instructions as string | undefined, selection)); return true; }
       sendJson(res, 200, await service.validationAssets.generate(project,
         loadOptimizationConfig(project.config_path).config,
-        packageId, version, targetId, body.scope as ValidationGenerationScope | undefined, body.instructions as string | undefined)); return true;
+        packageId, version, targetId, body.scope as ValidationGenerationScope | undefined, body.instructions as string | undefined, selection)); return true;
     }
   }
-  const project = pathname.match(/^\/v1\/projects\/([^/]+)(?:\/(config|defaults|machine|check|models|model-test|runner-test|target-test|discover|setup|source-inspection|build-options|validation-plans))?$/);
+  const buildActivity = pathname.match(/^\/v1\/projects\/([^/]+)\/build-options\/activities\/([^/]+)$/);
+  if (buildActivity && method === 'GET') {
+    service.get(decodeURIComponent(buildActivity[1]));
+    sendJson(res, 200, { activity: service.buildPlanning.getActivity(decodeURIComponent(buildActivity[2])) }); return true;
+  }
+  const buildActivityStream = pathname.match(/^\/v1\/projects\/([^/]+)\/build-options\/activities\/([^/]+)\/stream$/);
+  if (buildActivityStream && method === 'GET') {
+    service.get(decodeURIComponent(buildActivityStream[1]));
+    const activityId = decodeURIComponent(buildActivityStream[2]);
+    const activity = service.buildPlanning.getActivity(activityId);
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache', connection: 'keep-alive' });
+    const send = (value: unknown) => res.write(`data: ${JSON.stringify(value)}\n\n`);
+    send({ activity });
+    const unsubscribe = service.buildPlanning.subscribeActivity(activityId, current => send({ activity: current }));
+    req.on('close', unsubscribe);
+    return true;
+  }
+  const project = pathname.match(/^\/v1\/projects\/([^/]+)(?:\/(config|defaults|machine|check|models|model-test|runner-test|target-test|discover|setup|source-inspection|build-options|validation-plans|category|restore|permanent))?$/);
   if (project) {
     const id = decodeURIComponent(project[1]);
     if (method === 'GET' && !project[2]) { sendJson(res, 200, { project: service.get(id) }); return true; }
+    if (method === 'DELETE' && !project[2]) { assertOwnership(); sendJson(res, 200, { project: service.setArchived(id, true) }); return true; }
+    if (method === 'DELETE' && project[2] === 'permanent') { assertOwnership(); service.delete(id); sendJson(res, 200, { permanent: true, deleted_id: id }); return true; }
+    if (method === 'POST' && project[2] === 'restore') { assertOwnership(); sendJson(res, 200, { project: service.setArchived(id, false) }); return true; }
+    if (method === 'PUT' && project[2] === 'category') { const body = await readJson(req); assertOwnership(); sendJson(res, 200, { project: service.assignCategory(id, body.category) }); return true; }
     if (method === 'GET' && project[2] === 'setup') { sendJson(res, 200, await service.setupStatus(id)); return true; }
     if (method === 'GET' && project[2] === 'validation-plans') {
       const name = url.searchParams.get('function_name');
@@ -205,7 +247,10 @@ export async function projectRoutes(req: http.IncomingMessage, res: http.ServerR
     }
     if (method === 'POST' && project[2] === 'build-options') {
       const body = await readJson(req);
+      assertOwnership();
       if (body.instructions !== undefined && (typeof body.instructions !== 'string' || body.instructions.length > 12000)) throw new ApiError(400, 'INVALID_ARGUMENT', '构建修改提示词必须是 12000 字符以内的文本');
+      if (body.reuse !== undefined && typeof body.reuse !== 'boolean') throw new ApiError(400, 'INVALID_ARGUMENT', 'reuse must be a boolean');
+      if (body.background === true) { sendJson(res, 202, { activity: service.buildPlanning.startModelOptions(service.get(id), typeof body.machine_id === 'string' ? body.machine_id : undefined, typeof body.instructions === 'string' ? body.instructions : '', body.reuse === true) }); return true; }
       sendJson(res, 200, await service.buildPlanning.modelOptions(service.get(id), typeof body.machine_id === 'string' ? body.machine_id : undefined, typeof body.instructions === 'string' ? body.instructions : '')); return true;
     }
     if (project[2] === 'config') {

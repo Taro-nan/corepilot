@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { ApiError } from '../core/api-error.js';
 import type { TestingAnalysis, TestingAsset, TestingTaskDetails, TestingTaskRecord } from '../contracts/testing.js';
 import { isControlIdentity, type ControlIdentity } from '../contracts/control-identity.js';
+import type { PrecisionBuildPreparation, PrecisionRepair, PrecisionWork } from '../contracts/precision-agent.js';
 
 interface ClosedTestingRequest { schema_version: 1; kind: 'CLOSED_TESTING_REQUEST'; task_id: string; request_key_digest: string; request_control_identity?: ControlIdentity }
 type RequestDecision = { state: 'NOT_FOUND' } | { state: 'CLOSED' } | { state: 'CREATED'; task: TestingTaskRecord };
@@ -120,6 +121,106 @@ export class TestingStore {
       this.replaceTask(path.join(this.taskRoot(id), 'task.json'), record); return record;
     });
   }
+  private precisionPreparationPath(id: string): string {
+    if (!/^[a-f0-9]{64}$/.test(id)) throw new ApiError(400, 'INVALID_PREPARATION_ID', '构建准备标识无效。');
+    return path.join(this.root, 'precision-preparations', id + '.json');
+  }
+  precisionPreparation(id: string): PrecisionBuildPreparation {
+    const record = this.read<PrecisionBuildPreparation>(this.precisionPreparationPath(id));
+    if (record.preparation_id !== id) throw new Error('precision preparation identity mismatch');
+    return record;
+  }
+  precisionPreparations(): PrecisionBuildPreparation[] {
+    const directory = path.join(this.root, 'precision-preparations');
+    return fs.existsSync(directory) ? fs.readdirSync(directory).filter(file => /^[a-f0-9]{64}\.json$/.test(file))
+      .map(file => this.precisionPreparation(file.slice(0, -5))) : [];
+  }
+  createPrecisionPreparation(record: PrecisionBuildPreparation): PrecisionBuildPreparation {
+    return this.withTaskWriteLock(() => {
+      const filename = this.precisionPreparationPath(record.preparation_id);
+      if (fs.existsSync(filename)) return this.precisionPreparation(record.preparation_id);
+      const active = this.precisionPreparations().find(item => item.project_id === record.project_id && item.machine_id === record.machine_id
+        && item.function_name === record.function_name && !['SUCCEEDED', 'FAILED'].includes(item.phase) && !this.belongsToSettledPausedWork(item, record));
+      if (active) throw new ApiError(409, 'PRECISION_PREPARATION_ACTIVE', `已有尚未确认结束的构建准备 ${active.preparation_id}，请核对原记录。`);
+      this.write(filename, record, true); return record;
+    });
+  }
+  private belongsToSettledPausedWork(prior: PrecisionBuildPreparation, next: PrecisionBuildPreparation): boolean {
+    if (!next.work_id || !['UNKNOWN', 'NEED_MODEL'].includes(prior.phase) || !isDeepStrictEqual(prior.control_identity, next.control_identity)) return false;
+    const owner = this.precisionWorks().find(work => work.build_preparation_id === prior.preparation_id);
+    if (!owner || owner.work_id === next.work_id || owner.phase !== 'STOPPED' || !isDeepStrictEqual(owner.control_identity, prior.control_identity)) return false;
+    // The retired planning operation may have no model receipt. An independent
+    // batch can proceed only when every persisted build request is settled.
+    return prior.attempts.every(attempt => {
+      const request = this.requestDecision(attempt.request_id, prior.control_identity);
+      if (!attempt.task_id) return request.state === 'CLOSED';
+      return request.state === 'CREATED' && request.task.task_id === attempt.task_id &&
+        ['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(request.task.execution.status);
+    });
+  }
+  updatePrecisionPreparation(id: string, update: (record: PrecisionBuildPreparation) => boolean): PrecisionBuildPreparation {
+    return this.withTaskWriteLock(() => {
+      const record = this.precisionPreparation(id);
+      if (update(record)) { record.updated_at = new Date().toISOString(); this.write(this.precisionPreparationPath(id), record, true); }
+      return record;
+    });
+  }
+  private precisionWorkPath(id: string): string {
+    if (!/^[a-f0-9]{64}$/.test(id)) throw new ApiError(400, 'INVALID_PRECISION_WORK_ID', '精度任务标识无效。');
+    return path.join(this.root, 'precision-work', id + '.json');
+  }
+  precisionWork(id: string): PrecisionWork {
+    const record = this.read<PrecisionWork>(this.precisionWorkPath(id));
+    if (record.work_id !== id) throw new Error('precision work identity mismatch');
+    return record;
+  }
+  precisionWorks(): PrecisionWork[] {
+    const directory = path.join(this.root, 'precision-work');
+    return fs.existsSync(directory) ? fs.readdirSync(directory).filter(file => /^[a-f0-9]{64}\.json$/.test(file))
+      .map(file => this.precisionWork(file.slice(0, -5))) : [];
+  }
+  createPrecisionWork(record: PrecisionWork, guard?: () => void): PrecisionWork {
+    return this.withTaskWriteLock(() => {
+      const filename = this.precisionWorkPath(record.work_id);
+      if (fs.existsSync(filename)) return this.precisionWork(record.work_id);
+      guard?.();
+      this.write(filename, record, true); return record;
+    });
+  }
+  updatePrecisionWork(id: string, update: (record: PrecisionWork) => boolean): PrecisionWork {
+    return this.withTaskWriteLock(() => {
+      const record = this.precisionWork(id);
+      if (update(record)) { record.updated_at = new Date().toISOString(); this.write(this.precisionWorkPath(id), record, true); }
+      return record;
+    });
+  }
+  private precisionRepairPath(id: string): string {
+    if (!/^[a-f0-9]{64}$/.test(id)) throw new ApiError(400, 'INVALID_REPAIR_ID', '修复任务标识无效。');
+    return path.join(this.root, 'precision-repairs', id + '.json');
+  }
+  precisionRepair(id: string): PrecisionRepair {
+    const record = this.read<PrecisionRepair>(this.precisionRepairPath(id));
+    if (record.repair_id !== id) throw new Error('precision repair identity mismatch');
+    return record;
+  }
+  precisionRepairs(): PrecisionRepair[] {
+    const directory = path.join(this.root, 'precision-repairs');
+    return fs.existsSync(directory) ? fs.readdirSync(directory).filter(file => /^[a-f0-9]{64}\.json$/.test(file)).map(file => this.precisionRepair(file.slice(0, -5))) : [];
+  }
+  createPrecisionRepair(record: PrecisionRepair): PrecisionRepair {
+    return this.withTaskWriteLock(() => {
+      const filename = this.precisionRepairPath(record.repair_id);
+      if (fs.existsSync(filename)) return this.precisionRepair(record.repair_id);
+      this.write(filename, record, true); return record;
+    });
+  }
+  updatePrecisionRepair(id: string, update: (record: PrecisionRepair) => boolean): PrecisionRepair {
+    return this.withTaskWriteLock(() => {
+      const record = this.precisionRepair(id);
+      if (update(record)) { record.updated_at = new Date().toISOString(); this.write(this.precisionRepairPath(id), record, true); }
+      return record;
+    });
+  }
   tasks(): TestingTaskRecord[] {
     const root = path.join(this.root, 'tasks');
     if (!fs.existsSync(root)) return [];
@@ -183,12 +284,79 @@ export class TestingStore {
     if (record.asset_id !== id) throw new Error('testing asset identity mismatch');
     return record;
   }
-  saveAsset(record: TestingAsset): void { this.write(path.join(this.assetRoot(record.asset_id), 'asset.json'), record); }
+  saveAsset(record: TestingAsset): void {
+    this.withTaskWriteLock(() => {
+      const filename = path.join(this.assetRoot(record.asset_id), 'asset.json');
+      // Upload/finalize may have started before a metadata update.
+      if (fs.existsSync(filename)) {
+        const current = this.asset(record.asset_id);
+        record.name = current.name;
+        if (current.category === undefined) delete record.category; else record.category = current.category;
+        if (current.archived === undefined) delete record.archived; else record.archived = current.archived;
+      } else this.assertUniqueAssetName(record.asset_id, record.name, record.version);
+      this.write(filename, record, true);
+    });
+  }
+  renameAsset(id: string, name: string): TestingAsset {
+    return this.updateAsset(id, asset => {
+      if (name !== asset.name) this.assertUniqueAssetName(id, name, asset.version);
+      asset.name = name;
+    });
+  }
+  private assertUniqueAssetName(id: string, name: string, version: string): void {
+    const key = name.toLowerCase();
+    if (this.assets().some(asset => asset.asset_id !== id && asset.name.trim().toLowerCase() === key && asset.version.trim() === version.trim())) {
+      throw new ApiError(409, 'TEST_ASSET_DUPLICATE', `库包“${name}${version ? ` ${version}` : ''}”已存在，请使用其他名称。`);
+    }
+  }
+  updateAsset(id: string, change: (record: TestingAsset) => void): TestingAsset {
+    return this.withTaskWriteLock(() => {
+      const record = this.asset(id);
+      change(record);
+      this.write(path.join(this.assetRoot(id), 'asset.json'), record, true);
+      return record;
+    });
+  }
   assets(): TestingAsset[] {
     const root = path.join(this.root, 'assets');
     if (!fs.existsSync(root)) return [];
     return fs.readdirSync(root).filter(id => /^[a-f0-9-]{36}$/.test(id) && fs.existsSync(path.join(root, id, 'asset.json')))
       .map(id => this.asset(id)).sort((a, b) => b.created_at.localeCompare(a.created_at));
+  }
+
+  /** Serialize deletion against persisted test and precision-work creation. */
+  withUnusedResource<T>(kind: 'project' | 'asset', id: string, action: () => T): T {
+    return this.withTaskWriteLock(() => {
+      const active = (status: string) => !['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(status);
+      const task = this.tasks().find(item => active(item.execution.status) && (kind === 'project'
+        ? item.input.analysis_project_id === id || [item.input.candidate, item.input.baseline].some(subject => subject?.kind === 'source' && subject.project_id === id)
+        : [item.input.candidate, item.input.baseline].some(subject => subject?.kind === 'binary' && subject.asset_id === id)));
+      if (task) throw new ApiError(409, 'RESOURCE_IN_USE', `该对象关联尚未结束或状态未确认的测试 ${task.task_id}，请先核对任务。`);
+      const work = this.precisionWorks().find(item => !['COMPLETED', 'PARTIAL', 'FAILED', 'STOPPED'].includes(item.phase) &&
+        !(item.workflow === 'ORACLE_BASELINE' && item.phase === 'AWAITING_APPROVAL' && !item.samples_request &&
+          item.items.length > 0 && item.oracle_baselines?.length === item.items.length) &&
+        (kind === 'project' ? item.project_id === id : item.asset_ids.includes(id)));
+      if (work) throw new ApiError(409, 'RESOURCE_IN_USE', `该对象关联尚未结束或状态未确认的精度任务 ${work.work_id}，请先核对任务。`);
+      if (kind === 'project') {
+        const preparation = this.precisionPreparations().find(item => item.project_id === id && !['SUCCEEDED', 'FAILED'].includes(item.phase));
+        const repair = this.precisionRepairs().find(item => item.project_id === id && !['SUCCEEDED', 'FAILED'].includes(item.phase));
+        if (preparation || repair) throw new ApiError(409, 'RESOURCE_IN_USE', '该项目关联尚未结束或状态未确认的准备或修复任务，请先核对任务。');
+      } else {
+        const repair = this.precisionRepairs().find(item => !['SUCCEEDED', 'FAILED'].includes(item.phase) && item.selection.asset_ids.includes(id));
+        if (repair) throw new ApiError(409, 'RESOURCE_IN_USE', '该库包关联尚未结束或状态未确认的修复任务，请先核对任务。');
+      }
+      return action();
+    });
+  }
+
+  deleteAsset(id: string): void {
+    this.withUnusedResource('asset', id, () => {
+      this.asset(id);
+      const parent = path.resolve(this.root, 'assets');
+      const target = path.resolve(this.assetRoot(id));
+      if (path.relative(parent, target) !== id || fs.lstatSync(target).isSymbolicLink()) throw new ApiError(400, 'INVALID_TESTING_ID', '库包存储路径无效。');
+      fs.rmSync(target, { recursive: true });
+    });
   }
   cache(id: string): TestingTaskDetails | null {
     const filename = path.join(this.taskRoot(id), 'result.json');
@@ -207,10 +375,26 @@ export class TestingStore {
     if (!fs.existsSync(filename)) return null;
     return this.read<TestingAnalysis>(filename);
   }
-  saveAnalysis(id: string, analysis: TestingAnalysis): boolean {
+  analysisFailure(id: string): { message: string; created_at: string } | null {
+    const directory = path.join(this.taskRoot(id), 'analysis-failures');
+    if (!fs.existsSync(directory)) return null;
+    const files = fs.readdirSync(directory).filter(name => /^[0-9]{13}-[a-f0-9-]{36}\.json$/.test(name)).sort();
+    return files.length ? this.read<{ message: string; created_at: string }>(path.join(directory, files[files.length - 1])) : null;
+  }
+  saveAnalysisFailure(id: string, message: string): void {
+    this.withTaskWriteLock(() => {
+      const filename = path.join(this.taskRoot(id), 'analysis-failures', `${Date.now()}-${randomUUID()}.json`);
+      this.write(filename, { message, created_at: new Date().toISOString() }, true);
+    });
+  }
+  saveAnalysis(id: string, analysis: TestingAnalysis, replace = false): boolean {
     return this.withTaskWriteLock(() => {
       const filename = path.join(this.taskRoot(id), 'analysis.json');
-      if (fs.existsSync(filename)) return false;
+      if (fs.existsSync(filename)) {
+        if (!replace) return false;
+        const previous = this.read<TestingAnalysis>(filename);
+        this.write(path.join(this.taskRoot(id), 'analysis-history', `${Date.now()}-${randomUUID()}.json`), previous, true);
+      }
       this.write(filename, analysis, true);
       return true;
     });

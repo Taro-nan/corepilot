@@ -1,4 +1,5 @@
 import type http from 'node:http';
+import { categoryKey } from '../contracts/project.js';
 import type { TestingService } from '../application/testing-service.js';
 import type { CreateTestingTask, TestingPlanRef } from '../contracts/testing.js';
 import type { ControlIdentity } from '../contracts/control-identity.js';
@@ -58,6 +59,15 @@ export async function testingRoutes(req: http.IncomingMessage, res: http.ServerR
       sendJson(res, 202, { task }); return true;
     }
   }
+  const capture = url.pathname.match(/^\/v1\/testing-tasks\/([^/]+)\/precision-captures\/([a-f0-9]{64})$/);
+  if (capture && method === 'GET') {
+    const id = decodeURIComponent(capture[1]);
+    service.assertRequestControl(id, controlIdentity, currentControl);
+    const file = service.precisionCapture(id, capture[2]);
+    res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': file.length,
+      'content-disposition': `attachment; filename="precision-${capture[2]}.bin"`, 'cache-control': 'no-store' });
+    res.end(file); return true;
+  }
   const task = url.pathname.match(/^\/v1\/testing-tasks\/([^/]+)(?:\/(cancel))?$/);
   if (task) {
     const id = decodeURIComponent(task[1]);
@@ -70,29 +80,37 @@ export async function testingRoutes(req: http.IncomingMessage, res: http.ServerR
     const body = await readJson(req);
     assertControl(); assertOwnership();
     if (!projects || typeof body.project_id !== 'string' || !body.project_id.trim()) throw new ApiError(400, 'INVALID_ARGUMENT', '请选择模型配置所属项目。');
+    if (body.retry !== undefined && typeof body.retry !== 'boolean') throw new ApiError(400, 'INVALID_ARGUMENT', 'retry must be a boolean');
+    if (body.regenerate !== undefined && typeof body.regenerate !== 'boolean') throw new ApiError(400, 'INVALID_ARGUMENT', 'regenerate must be a boolean');
     service.assertRequestControl(id, controlIdentity, currentControl);
     const project = projects.get(body.project_id);
-    sendJson(res, 200, { analysis: await service.analyze(id, loadOptimizationConfig(project.config_path).config, controlIdentity) }); return true;
+    sendJson(res, 200, { analysis: await service.analyze(id, loadOptimizationConfig(project.config_path).config, controlIdentity, { retry: body.retry === true, regenerate: body.regenerate === true, modelProjectId: project.project_id }) }); return true;
   }
   if (url.pathname === '/v1/testing-assets') {
-    if (method === 'GET') { sendJson(res, 200, { assets: service.assets.list() }); return true; }
+    if (method === 'GET') { sendJson(res, 200, { assets: service.assets.list(url.searchParams.get('include_archived') === 'true') }); return true; }
     if (method === 'POST') {
       const body = await readJson(req);
+      if (!categoryKey(body.category)) throw new ApiError(400, 'INVALID_CATEGORY', '请填写有效的类别。');
       if (typeof body.name !== 'string' || body.version !== undefined && typeof body.version !== 'string') throw new ApiError(400, 'INVALID_ARGUMENT', '请填写库包名称，版本为可选文本。');
-      sendJson(res, 201, { asset: service.assets.create({ name: body.name, ...(body.version === undefined ? {} : { version: body.version }) }) }); return true;
+      sendJson(res, 201, { asset: service.assets.create({ category: body.category as string, name: body.name, ...(body.version === undefined ? {} : { version: body.version }) }) }); return true;
     }
   }
-  const asset = url.pathname.match(/^\/v1\/testing-assets\/([^/]+)(?:\/(files|finalize))?$/);
+  const asset = url.pathname.match(/^\/v1\/testing-assets\/([^/]+)(?:\/(files|finalize|name|category|restore|permanent))?$/);
   if (asset) {
     const id = decodeURIComponent(asset[1]);
     if (!asset[2] && method === 'GET') { sendJson(res, 200, { asset: service.assets.get(id) }); return true; }
+    if (!asset[2] && method === 'DELETE') { assertOwnership(); sendJson(res, 200, { asset: service.assets.setArchived(id, true) }); return true; }
+    if (asset[2] === 'permanent' && method === 'DELETE') { assertOwnership(); service.assets.delete(id); sendJson(res, 200, { permanent: true, deleted_id: id }); return true; }
+    if (asset[2] === 'restore' && method === 'POST') { assertOwnership(); sendJson(res, 200, { asset: service.assets.setArchived(id, false) }); return true; }
+    if (asset[2] === 'name' && method === 'PUT') { const body = await readJson(req); assertOwnership(); sendJson(res, 200, { asset: service.assets.rename(id, body.name) }); return true; }
+    if (asset[2] === 'category' && method === 'PUT') { const body = await readJson(req); assertOwnership(); sendJson(res, 200, { asset: service.assets.assignCategory(id, body.category) }); return true; }
     if (asset[2] === 'files' && method === 'PUT') {
       sendJson(res, 200, { file: await service.assets.upload(id, url.searchParams.get('path') ?? '', req) }); return true;
     }
     if (asset[2] === 'finalize' && method === 'POST') {
       const body = await readJson(req);
       if (typeof body.entry_path !== 'string') throw new ApiError(400, 'INVALID_ARGUMENT', '请选择库包的入口文件。');
-      sendJson(res, 200, { asset: await service.assets.finalize(id, { entry_path: body.entry_path }) }); return true;
+      sendJson(res, 200, { asset: await service.assets.finalize(id, { entry_path: body.entry_path, preload_paths: body.preload_paths }) }); return true;
     }
   }
   return false;

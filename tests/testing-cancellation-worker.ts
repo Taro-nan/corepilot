@@ -7,6 +7,9 @@ import { RunnerClientError } from '../src/client/runner-client.js';
 import { SqliteTaskStore } from '../src/storage/sqlite-task-store.js';
 import { TaskHost } from '../src/core/task-host.js';
 import type { TestingRunner } from '../src/application/testing-subjects.js';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { sourceTreeSha256 } from '../src/core/source-identity.js';
 
 const [action, descriptionPath] = process.argv.slice(2);
 const description = JSON.parse(fs.readFileSync(descriptionPath, 'utf8'));
@@ -31,6 +34,15 @@ if (action === 'hold-lock') {
       if (description.pause === 'probe') { fs.writeFileSync(description.marker, 'probing'); await new Promise<void>(() => {}); }
       return description.probe;
     }, bindStoreIdentity() {},
+    async uploadSourceArchive(input: { filename: string; workspacePath: string }) {
+      const unpacked = fs.mkdtempSync(path.join(description.root, 'worker-upload-'));
+      try {
+        execFileSync('tar', ['-xf', input.filename, '-C', unpacked], { windowsHide: true });
+        const data = fs.readFileSync(input.filename);
+        return { workspace_path: input.workspacePath, source_sha256: sourceTreeSha256(unpacked),
+          archive_sha256: createHash('sha256').update(data).digest('hex'), archive_bytes: data.length };
+      } finally { fs.rmSync(unpacked, { recursive: true, force: true }); }
+    },
     async submitExperiment(plan: { experiment: { experiment_id: string } }) {
       fs.writeFileSync(description.marker, plan.experiment.experiment_id);
       await new Promise<void>(() => {});
@@ -39,8 +51,6 @@ if (action === 'hold-lock') {
   } as unknown as TestingRunner;
   const service = new TestingService({ dataDir: description.root, projects: { get() { throw new Error('unexpected project'); } },
     machines: { resolve() { return description.machine; } }, runnerFactory: () => runner,
-    transportFactory: () => ({ async runRemote(argv) { return { command: argv[0], argv, stdout: '', stderr: '', exit_code: 0 }; },
-      uploadFile() { return { exit_code: 0, stderr: '' }; } }),
     async stageBinary(input) { return { ok: true, machine_identity_sha256: description.probe.machine.machine_identity_sha256,
       checked_at: new Date().toISOString(), entry_sha256: input.files.find(file => file.path === input.entryPath)!.sha256,
       libraries: [], resolved_libraries: [], issues: [] }; } });

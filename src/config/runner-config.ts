@@ -1,5 +1,5 @@
 /** Shared by configuration parsing, project setup and the browser form. */
-export const DEFAULT_RUNNER_REQUEST_TIMEOUT_MS = 10_000;
+export const DEFAULT_RUNNER_REQUEST_TIMEOUT_MS = 30_000;
 export const DEFAULT_RUNNER_POLL_INTERVAL_MS = 250;
 
 export type RunnerMode = 'legacy' | 'rpc';

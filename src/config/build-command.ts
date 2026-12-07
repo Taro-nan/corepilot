@@ -93,6 +93,50 @@ export function isolatedWorkspaceBuild(build: OptimizationConfig['build']): Opti
   return isolated === original ? build : commandBuild(isolated, build);
 }
 
+function configuresRunnerRoot(commands: ShellWord[][]): boolean {
+  return commands.some(words => /^(?:[^\s'"$]+\/)?cmake$/.test(words[0].raw) && words.some((word, i) => {
+    if (!word.raw.startsWith('-B')) return false;
+    const raw = word.raw === '-B' ? words[i + 1]?.raw : word.raw.slice(2);
+    const value = raw?.replace(/^"(.*)"$/, '$1').replace(/\/+$/, '');
+    return value === '$COREPILOT_BUILD_ROOT' || value === '${COREPILOT_BUILD_ROOT}';
+  }));
+}
+
+/** Diagnose paths against the command Runner will actually execute, including an already explicit -B. */
+export function unrelocatedCmakePath(build: OptimizationConfig['build'], artifact?: string): string | undefined {
+  const original = displayBuildCommand(build);
+  const isolated = isolateCmakeBuildCommand(original, build.cwd);
+  const explicitRoot = configuresRunnerRoot(directCommands(original) ?? []);
+  if (isolated === original && !explicitRoot) return;
+  let cleanup: string | undefined;
+  let stagedArtifact = false;
+  for (const tokens of directCommands(isolated) ?? []) {
+    const words = ['if', 'then', 'elif', 'else', '!'].includes(tokens[0].raw) ? tokens.slice(1) : tokens;
+    const executable = words[0]?.raw.split('/').at(-1);
+    if (executable === 'cmake' && ['--build', '--install'].includes(words[1]?.raw)) {
+      const directory = literalPath(words[2]?.raw ?? '');
+      if (directory && (explicitRoot || isolatedCmakeArtifact(build, `${build.cwd}/${directory}/__path_check__`) !== null)) return directory;
+    }
+    if (!['ls', 'cp', 'mv', 'rm', 'find', 'test', '[', '[[', 'stat', 'realpath', 'nm', 'file', 'readelf', 'sha256sum'].includes(executable ?? '') &&
+        !(executable === 'cmake' && words[1]?.raw === '-E')) continue;
+    if (artifact && (executable === 'cp' || executable === 'mv')) {
+      const destination = literalPath(words.at(-1)!.raw);
+      if (destination && [build.cwd, destination].filter(p => p !== '.').join('/') === artifact) stagedArtifact = true;
+    }
+    for (const word of words.slice(1)) {
+      const relative = literalPath(word.raw);
+      if (relative && (isolatedCmakeArtifact(build, `${build.cwd}/${relative}/__path_check__`) !== null ||
+          explicitRoot && /^\.corepilot-build(?:\/|$)/.test(relative))) {
+        if (executable !== 'rm') return relative;
+        cleanup ??= relative;
+      }
+    }
+  }
+  // Without a literal -B mapping Runner checks a source-relative artifact in the source tree.
+  if (artifact && explicitRoot && !stagedArtifact && isolatedCmakeArtifact(build, artifact) === null) return artifact;
+  return cleanup;
+}
+
 /** Map a declared source-relative output into the CMake tree relocated for this run. */
 export function isolatedCmakeArtifact(build: OptimizationConfig['build'], relativeArtifact: string): string | null {
   const commands = directCommands(displayBuildCommand(build));

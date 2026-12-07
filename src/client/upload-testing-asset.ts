@@ -5,7 +5,7 @@ import { ApiClient, ApiClientError } from './api-client.js';
 import type { TestingAsset } from '../contracts/testing.js';
 
 /** Stream a library directory through the same asset API used by the workbench. */
-export async function uploadTestingAsset(baseUrl: string, input: { directory: string; entry: string; name: string; version?: string }, token = process.env.COREPILOT_SERVER_TOKEN): Promise<TestingAsset> {
+export async function uploadTestingAsset(baseUrl: string, input: { directory: string; entry: string; name: string; category: string; version?: string }, token = process.env.COREPILOT_SERVER_TOKEN): Promise<TestingAsset> {
   const root = fs.realpathSync(input.directory);
   if (!fs.statSync(root).isDirectory()) throw new Error('--directory 应是已解压的库包目录。');
   const entry = input.entry.replaceAll('\\', '/');
@@ -27,7 +27,7 @@ export async function uploadTestingAsset(baseUrl: string, input: { directory: st
   visit(root);
   if (!files.length) throw new Error('库包目录中没有 .so 动态库或头文件。');
   const api = new ApiClient(baseUrl, { token });
-  const { asset } = await api.testing.createAsset({ name: input.name, ...(input.version ? { version: input.version } : {}) });
+  const { asset } = await api.testing.createAsset({ name: input.name, category: input.category, ...(input.version ? { version: input.version } : {}) });
   for (const file of files) {
     const response = await fetch(`${baseUrl.replace(/\/+$/, '')}/v1/testing-assets/${encodeURIComponent(asset.asset_id)}/files?path=${encodeURIComponent(file.relative)}`, {
       method: 'PUT', headers: { 'content-type': 'application/octet-stream', ...(token ? { authorization: `Bearer ${token}` } : {}) },

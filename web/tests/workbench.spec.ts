@@ -524,6 +524,7 @@ test('browser configures, optimizes, reports and delivers through the same CLI b
   await expect(page.getByRole('heading', { name: '从一个项目开始' })).toBeVisible();
   await page.getByRole('button', { name: '添加第一个项目' }).click();
   await page.getByLabel('项目名称').fill('CorePilot Integration');
+  await page.getByLabel('类别').fill('Test');
   await page.getByLabel('服务器上的源码目录').fill(f.repo);
   await page.getByText('导入已有 phyopt 配置（可选）', { exact: true }).click();
   await page.getByLabel('phyopt 配置文件路径').fill(f.configPath);
@@ -637,6 +638,7 @@ test('fresh project setup and responsive layouts have usable controls and no pag
   await page.getByRole('button', { name: '进入工作台' }).click();
   await page.getByRole('button', { name: '添加第一个项目' }).click();
   await page.getByLabel('项目名称').fill('Fresh project');
+  await page.getByLabel('类别').fill('Test');
   await page.getByLabel('服务器上的源码目录').fill(f.repo);
   await page.getByRole('dialog').getByRole('button', { name: '添加项目', exact: true }).click();
   await page.getByRole('navigation').getByRole('button', { name: '模型与机器', exact: true }).click();
@@ -737,6 +739,7 @@ test('first-use settings explain project setup and invalid paths stay visible in
   await page.getByRole('main').getByRole('button', { name: '添加项目', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: '添加源码项目' });
   await dialog.getByLabel('项目名称').fill('Path error');
+  await dialog.getByLabel('类别').fill('Test');
   await dialog.getByLabel('服务器上的源码目录').fill(path.join(fixture.root, 'does-not-exist'));
   await dialog.getByRole('button', { name: '添加项目', exact: true }).click();
   await expect(dialog.getByRole('alert')).toContainText('找不到源码目录');
@@ -1148,6 +1151,42 @@ test('model lists load on entry and vendor selection, react to credential change
   await expect(page.getByLabel('构建命令', { exact: true })).toHaveCount(0);
 });
 
+test('DeepSeek thinking settings persist per model through the project config API', async ({ page }) => {
+  const f = fixture;
+  f.projects.add({ name: 'Thinking settings', repository_root: f.repo, config_path: f.configPath });
+  await page.route('**/v1/projects/*/models', route => route.fulfill({ json: { models:
+    ['deepseek-flash', 'deepseek-v4-pro'].map(id => ({ id, label: id })) } }));
+  await login(page);
+  await page.getByRole('button', { name: '模型与机器', exact: true }).click();
+  await page.getByLabel('模型来源').selectOption('deepseek');
+  const id = page.getByRole('combobox', { name: '模型 ID', exact: true });
+  const mode = page.getByLabel('思考模式');
+  const effort = page.getByLabel('推理强度', { exact: true });
+  await id.selectOption('deepseek-flash');
+  await mode.selectOption('on');
+  await effort.selectOption('max');
+  await id.selectOption('deepseek-v4-pro');
+  await expect(mode).toHaveValue('off');
+  await mode.selectOption('on');
+  await effort.selectOption('low');
+  await mode.selectOption('off');
+  await expect(effort).toHaveCount(0);
+  await page.getByRole('button', { name: '保存配置', exact: true }).click();
+  await expect(page.getByText(/配置已保存/).first()).toBeVisible();
+  expect(loadOptimizationConfig(f.configPath).config.model.deepseek_thinking).toMatchObject({
+    'deepseek-flash': { enabled: true, effort: 'max' }, 'deepseek-v4-pro': { enabled: false, effort: 'low' },
+  });
+  await page.reload();
+  await expect(mode).toHaveValue('off');
+  await mode.selectOption('on');
+  await expect(effort).toHaveValue('low');
+  await id.selectOption('deepseek-flash');
+  await expect(mode).toHaveValue('on');
+  await expect(effort).toHaveValue('max');
+  await page.getByLabel('模型来源').selectOption('openai');
+  await expect(mode).toHaveCount(0);
+});
+
 test('automatic model discovery failures preserve manual IDs and can be refreshed without saving', async ({ page }) => {
   const f = fixture;
   f.projects.add({ name: 'Model recovery', repository_root: f.repo, config_path: f.configPath });
@@ -1375,6 +1414,7 @@ test('source picker jumps between disk roots and paths, and saves the selected d
   await page.getByRole('button', { name: '添加第一个项目' }).click();
   const dialog = page.getByRole('dialog', { name: '添加源码项目' });
   await dialog.getByLabel('项目名称').fill('Source picker');
+  await dialog.getByLabel('类别').fill('Test');
   await expect(dialog.getByText('首次使用无需准备配置文件。', { exact: false })).toBeVisible();
   await expect(dialog.getByLabel('phyopt 配置文件路径')).not.toBeVisible();
   await dialog.getByRole('button', { name: '浏览', exact: true }).click();
@@ -1418,6 +1458,7 @@ test('folder picker recovers from a bad path and cancellation preserves the proj
   await page.locator('.sidebar').getByRole('button', { name: '添加项目', exact: true }).click();
   const form = page.getByRole('dialog', { name: '添加源码项目' });
   await form.getByLabel('项目名称').fill('Keep my draft');
+  await form.getByLabel('类别').fill('Test');
   await form.getByLabel('服务器上的源码目录').fill(f.repo);
   await form.getByText('导入已有 phyopt 配置（可选）', { exact: true }).click();
   await form.getByLabel('phyopt 配置文件路径').fill(f.configPath);

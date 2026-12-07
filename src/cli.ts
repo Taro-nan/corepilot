@@ -1,3 +1,4 @@
+import { modelReasoningEffort } from './model/model-reasoning.js';
 import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs';
@@ -191,7 +192,13 @@ async function serve(args: string[]): Promise<number> {
   const shutdown = () => {
     if (shuttingDown) return;
     shuttingDown = true;
-    void service.stop().finally(() => server.close(() => { void host.stop(); }));
+    precisionAgent.stopBackground();
+    // Release the durable host lease before the port becomes available to a
+    // replacement. Open browser event streams must not keep shutdown pending.
+    void service.stop().finally(async () => {
+      try { await host.stop(); }
+      finally { server.close(); server.closeAllConnections(); }
+    });
   };
   const token = process.env[MANAGED_BACKEND_TOKEN_ENV];
   const projects = new ProjectService(store, dataDir);
@@ -199,7 +206,7 @@ async function serve(args: string[]): Promise<number> {
   const precisionAgent = new PrecisionAgentService(dataDir, projects, testing);
   let precision: PrecisionLocalService | undefined;
   server = createHttpServer(host, { host: hostName, port, workflowService: service, projectService: projects, testingService: testing,
-    precisionAgent, precisionLocal: () => precision ??= new PrecisionLocalService(dataDir, projects.machines), controlIdentity,
+    precisionAgent, dataDir, precisionLocal: () => precision ??= new PrecisionLocalService(dataDir, projects.machines), controlIdentity,
     accessToken, ...(web ? { webRoot } : {}), ...(token ? { managedShutdown: { token, requestShutdown: shutdown } } : {}) });
   process.once('SIGINT', shutdown);
   process.once('SIGTERM', shutdown);
@@ -261,7 +268,7 @@ async function check(args: string[]): Promise<number> {
 
 async function projectCommand(args: string[]): Promise<number> {
   try {
-    const parsed = parseArgs({ args, allowPositionals: true, options: { root: { type: 'string' }, name: { type: 'string' }, config: { type: 'string' }, branch: { type: 'string' }, function: { type: 'string' }, allow: { type: 'string', multiple: true }, exclude: { type: 'string', multiple: true }, 'source-only': { type: 'boolean' }, inspect: { type: 'boolean' }, file: { type: 'string' }, directory: { type: 'string' }, entry: { type: 'string' }, generate: { type: 'boolean' }, propose: { type: 'boolean' }, 'accept-plan': { type: 'string' }, scope: { type: 'string' }, prompt: { type: 'string' }, download: { type: 'string' }, compare: { type: 'boolean' }, calibrate: { type: 'boolean' }, 'library-name': { type: 'string' }, 'library-version': { type: 'string' }, 'build-script': { type: 'string' }, 'build-cwd': { type: 'string' }, 'request-id': { type: 'string' }, artifact: { type: 'string' } } });
+    const parsed = parseArgs({ args, allowPositionals: true, options: { root: { type: 'string' }, name: { type: 'string' }, category: { type: 'string' }, config: { type: 'string' }, branch: { type: 'string' }, function: { type: 'string' }, allow: { type: 'string', multiple: true }, exclude: { type: 'string', multiple: true }, 'source-only': { type: 'boolean' }, inspect: { type: 'boolean' }, file: { type: 'string' }, directory: { type: 'string' }, entry: { type: 'string' }, generate: { type: 'boolean' }, propose: { type: 'boolean' }, 'accept-plan': { type: 'string' }, scope: { type: 'string' }, prompt: { type: 'string' }, download: { type: 'string' }, compare: { type: 'boolean' }, calibrate: { type: 'boolean' }, 'library-name': { type: 'string' }, 'library-version': { type: 'string' }, 'build-script': { type: 'string' }, 'build-cwd': { type: 'string' }, 'request-id': { type: 'string' }, artifact: { type: 'string' } } });
     const [action, id] = parsed.positionals;
     if (action !== 'check' && (parsed.values.allow || parsed.values.exclude || parsed.values['source-only'])) return fail('--allow、--exclude 和 --source-only 仅用于 project check');
     if (parsed.values['request-id'] !== undefined && !['trial', 'baseline-branch'].includes(action)) return fail('--request-id 只能用于 project trial 或 baseline-branch');
@@ -270,7 +277,7 @@ async function projectCommand(args: string[]): Promise<number> {
     const api = new ApiClient(serverUrl());
     let result: unknown;
     if (action === 'list') result = await api.listProjects();
-    else if (action === 'add' && parsed.values.root && parsed.values.name) result = await api.addProject({ name: parsed.values.name, repository_root: parsed.values.root, config_path: parsed.values.config, source_branch: parsed.values.branch });
+    else if (action === 'add' && parsed.values.root && parsed.values.name && parsed.values.category?.trim()) result = await api.addProject({ name: parsed.values.name, category: parsed.values.category, repository_root: parsed.values.root, config_path: parsed.values.config, source_branch: parsed.values.branch });
     else if (action === 'inspect' && id) result = await api.projectAction(id);
     else if (action === 'check' && id) result = await api.projectAction(id, 'check', {
       ...(parsed.values.function ? { function_name: parsed.values.function } : {}),
@@ -343,7 +350,7 @@ async function projectCommand(args: string[]): Promise<number> {
         library: parsed.values['library-name'], libraryVersion: parsed.values['library-version'],
         directory: path.resolve(parsed.values.directory), entry: parsed.values.entry });
     }
-    else return fail('project list | project add --name <名称> --root <服务器绝对路径> [--config <服务器配置路径>] [--branch <本地分支>] | project inspect|check <id> | project setup <id> [--inspect] | project build-options <id> [machine-id] | project machine <项目 ID> <机器 ID> | project validation <项目 ID> <Package ID> <版本> <目标 ID> [--propose | --accept-plan <生成记录 ID> | --generate --scope correctness|performance|both | --file <草稿.json> | --download <测试包.tar.gz>] | project trial <项目 ID> <Package ID> <版本> <目标 ID> [--compare | --calibrate] [--branch <分支>] | project trial-status <项目 ID> <试跑 ID> | project baseline-branch <项目 ID> <Package ID> <版本> <目标 ID> --branch <分支> | project baseline-freeze <项目 ID> <试跑 ID> | project baseline-upload <项目 ID> <Package ID> <版本> <目标 ID> --file <产物> --library-name <名称> --library-version <版本> | project baseline-bundle <项目 ID> <Package ID> <版本> <目标 ID> --directory <已解包目录> --entry <入口库相对路径> --library-name <名称> --library-version <版本>');
+    else return fail('project list | project add --name <名称> --category <类别> --root <服务器绝对路径> [--config <服务器配置路径>] [--branch <本地分支>] | project inspect|check <id> | project setup <id> [--inspect] | project build-options <id> [machine-id] | project machine <项目 ID> <机器 ID> | project validation <项目 ID> <Package ID> <版本> <目标 ID> [--propose | --accept-plan <生成记录 ID> | --generate --scope correctness|performance|both | --file <草稿.json> | --download <测试包.tar.gz>] | project trial <项目 ID> <Package ID> <版本> <目标 ID> [--compare | --calibrate] [--branch <分支>] | project trial-status <项目 ID> <试跑 ID> | project baseline-branch <项目 ID> <Package ID> <版本> <目标 ID> --branch <分支> | project baseline-freeze <项目 ID> <试跑 ID> | project baseline-upload <项目 ID> <Package ID> <版本> <目标 ID> --file <产物> --library-name <名称> --library-version <版本> | project baseline-bundle <项目 ID> <Package ID> <版本> <目标 ID> --directory <已解包目录> --entry <入口库相对路径> --library-name <名称> --library-version <版本>');
     console.log(JSON.stringify(result, null, 2)); return ['baseline-bundle', 'baseline-upload'].includes(action ?? '') && (result as { ok?: boolean }).ok === false ? 1 : 0;
   } catch (error) { return fail((error as Error).message); }
 }
@@ -415,11 +422,12 @@ async function libraryPackageCommand(args: string[]): Promise<number> {
         const credential = resolveOptimizationApiKey(loaded.config, { cliApiKey: parsed.values['api-key'] });
         const modelConfig = {
           modelId: loaded.config.model.model_id, endpoint: loaded.config.model.endpoint, apiKey: credential.apiKey,
-          reasoningEffort: loaded.config.model.reasoning_effort, maxOutputTokens: loaded.config.model.max_output_tokens,
+          reasoningEffort: modelReasoningEffort(loaded.config.model), maxOutputTokens: loaded.config.model.max_output_tokens,
         };
         modelTransport = createModelTransport(resolveOptimizationProxy(loaded.config)?.proxy);
         pi = {
           model: createPiModel(modelConfig),
+          thinkingLevel: modelConfig.reasoningEffort,
           streamFn: createPiRuntimeStream(createPiModels(modelConfig), { fetch: modelTransport.fetch, timeoutMs: loaded.config.model.timeout_ms }),
         };
       } else if (parsed.values['api-key']) return fail('--api-key requires --config');

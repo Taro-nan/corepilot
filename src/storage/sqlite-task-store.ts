@@ -63,6 +63,9 @@ export class SqliteTaskStore implements TaskStore {
     const absolute = path.resolve(dbPath);
     fs.mkdirSync(path.dirname(absolute), { recursive: true });
     this.db = new DatabaseSync(absolute);
+    // Keep ordinary writer overlaps tolerable without blocking Node's event
+    // loop long enough for repeated read requests to starve lease heartbeats.
+    this.db.exec('PRAGMA busy_timeout = 1000');
   }
 
   init(): void {
@@ -651,6 +654,10 @@ export class SqliteTaskStore implements TaskStore {
   saveProject(project: ProjectRecord): void {
     this.db.prepare('INSERT INTO projects (project_id, repository_root, record_json) VALUES (?, ?, ?) ON CONFLICT(project_id) DO UPDATE SET repository_root=excluded.repository_root, record_json=excluded.record_json')
       .run(project.project_id, project.repository_root, JSON.stringify(project));
+  }
+
+  deleteProject(projectId: string): void {
+    this.db.prepare('DELETE FROM projects WHERE project_id = ?').run(projectId);
   }
 
   /** Relocate configuration references without changing frozen requests or evidence. */

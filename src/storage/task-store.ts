@@ -75,6 +75,7 @@ export interface TaskStore extends OptimizationStore {
   listProjects(): ProjectRecord[];
   getProject(projectId: string): ProjectRecord | null;
   saveProject(project: ProjectRecord): void;
+  deleteProject(projectId: string): void;
   migrateProjectConfigPath(projectId: string, previousPath: string, nextPath: string): void;
   listExecutionMachines(): ExecutionMachineRecord[];
   getExecutionMachine(machineId: string): ExecutionMachineRecord | null;

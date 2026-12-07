@@ -9,9 +9,16 @@ export interface RunnerConnectionCheck {
   machine: RunnerMachineInfo;
 }
 
+/** Categories retain their original spelling; this key is for comparisons. */
+export function categoryKey(value: unknown): string {
+  return typeof value === 'string' ? value.trim().toLowerCase() : '';
+}
+
 export interface ProjectRecord {
   project_id: string;
   name: string;
+  category?: string;
+  archived?: boolean;
   repository_root: string;
   config_path: string;
   /** Default local Git branch; each workflow may select another branch. */

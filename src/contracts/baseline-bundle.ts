@@ -9,10 +9,15 @@ export interface RunnerBundleInspectionRequest {
   bundle_root: string;
   entry_path: string;
   files: BaselineBundleFile[];
+  /** Ordered, explicitly uploaded global dependencies, relative to bundle_root. */
+  preload_paths?: string[];
 }
 
 export interface RunnerBundleInspection {
   ok: boolean;
+  /** Static dependency resolution only; actual configured preloads are checked under Runner resources. */
+  preload_paths?: string[];
+  load_validation?: 'DEFERRED_TO_CONTROLLED_PROCESS';
   machine_identity_sha256: string;
   checked_at: string;
   entry_sha256: string;

@@ -4,6 +4,7 @@ import { contentText } from '@earendil-works/pi-ai';
 import type { Api, AssistantMessage, Context, Model } from '@earendil-works/pi-ai';
 import type { StreamFn } from '@earendil-works/pi-agent-core';
 import type { ModelCallResult, ModelProvider } from './provider.js';
+import { isOfficialDeepSeekEndpoint, supportsDeepSeekThinking, type RuntimeReasoningEffort } from './model-reasoning.js';
 import { newRequestId, withRetriesAndTimeout, DEFAULT_MODEL_CALL_OPTIONS } from './provider.js';
 
 /** Internal Pi provider id for every user-supplied OpenAI-compatible endpoint. */
@@ -13,7 +14,7 @@ export interface PiRuntimeModelConfig {
   modelId: string;
   endpoint: string;
   apiKey: string;
-  reasoningEffort?: 'minimal' | 'low' | 'medium' | 'high';
+  reasoningEffort?: RuntimeReasoningEffort;
   maxOutputTokens?: number;
 }
 
@@ -38,11 +39,6 @@ function isOfficialOpenAiEndpoint(endpoint: string): boolean {
   }
 }
 
-function isOfficialDeepSeekEndpoint(endpoint: string): boolean {
-  try { return new URL(endpoint).hostname.toLowerCase() === 'api.deepseek.com'; }
-  catch { return false; }
-}
-
 /**
  * Construct a Pi model for a user endpoint. The provider id is deliberately
  * internal: public YAML contains only endpoint and model_id.
@@ -59,6 +55,7 @@ export function createPiModel(config: PiRuntimeModelConfig): Model<'openai-compl
     provider: COREPILOT_PI_PROVIDER_ID,
     baseUrl: endpoint,
     reasoning: officialDeepSeek || config.reasoningEffort !== undefined,
+    ...(supportsDeepSeekThinking(endpoint, config.modelId) ? { thinkingLevelMap: { max: 'max' } } : {}),
     input: ['text'],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: 128_000,
@@ -111,10 +108,24 @@ export function createPiModels(config: PiRuntimeModelConfig): Models {
 }
 
 /** Tool-only drafting still uses Pi's loop; provider-specific output selection stays in this adapter. */
-export function createPiToolSubmissionStream(models: Models, fetcher: typeof fetch): StreamFn {
-  return (model, context, options) => models.streamSimple(model, context, { ...options, fetch: fetcher, maxTokens: model.maxTokens,
-    ...(model.api === 'openai-completions' && (!model.reasoning || !options?.reasoning)
-      ? { samplingParams: { ...options?.samplingParams, tool_choice: 'required' } } : {}) });
+export function createPiToolSubmissionStream(models: Models, fetcher: typeof fetch, submitTool?: string): StreamFn {
+  return (model, context, options) => {
+    // Pi's schema error echoes the whole submitted plan or program. The
+    // original tool call already contains it and remains in the transcript.
+    const messages = context.messages.map(message => {
+      if (message.role !== 'toolResult' || !message.isError) return message;
+      const prefix = `Validation failed for tool "${message.toolName}":\n`;
+      return { ...message, content: message.content.map(part => {
+        if (part.type !== 'text' || !part.text.startsWith(prefix)) return part;
+        const end = part.text.indexOf('\n\nReceived arguments:\n');
+        return end < 0 ? part : { ...part, text: part.text.slice(0, end) };
+      }) };
+    });
+    const singleSubmission = submitTool && context.tools?.length === 1 && context.tools[0].name === submitTool;
+    return models.streamSimple(model, { ...context, messages }, { ...options, fetch: fetcher, maxTokens: model.maxTokens,
+      ...(model.api === 'openai-completions' && (!model.reasoning || !options?.reasoning)
+        ? { samplingParams: { ...options?.samplingParams, tool_choice: singleSubmission ? { type: 'function', function: { name: submitTool } } : 'required' } } : {}) });
+  };
 }
 
 /** Pi-backed model provider retained for generic provider callers and tests. */

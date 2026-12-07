@@ -16,7 +16,8 @@ import { createCandidateWorkspace, checkpointCandidate } from '../src/workspace/
 import { runFixtureDelivery } from './delivery-git-fixture.js';
 
 test('browser session and CLI Bearer share projects, config, workflow IDs, reports, cancel and durable idempotency', async () => {
-  const f = await startWebFixture();
+  const webRoot = path.join(import.meta.dirname, '..', 'web');
+  const f = await startWebFixture({ webRoot });
   try {
     assert.equal((await fetch(f.url + '/')).status, 200);
     assert.equal((await fetch(f.url + '/v1/health')).status, 200);
@@ -28,7 +29,7 @@ test('browser session and CLI Bearer share projects, config, workflow IDs, repor
     const cookie = setCookie.split(';')[0];
     const browser = (p: string, method = 'GET', body?: unknown, headers: Record<string, string> = {}) => fetch(f.url + p, { method,
       headers: { cookie, origin: f.url, 'content-type': 'application/json', ...headers }, body: body === undefined ? undefined : JSON.stringify(body) });
-    const result = await browser('/v1/projects', 'POST', { name: 'Browser project', repository_root: f.repo, config_path: f.configPath });
+    const result = await browser('/v1/projects', 'POST', { name: 'Browser project', category: 'Test', repository_root: f.repo, config_path: f.configPath });
     assert.equal(result.status, 201); const { project } = await result.json();
     const cli = await runFixtureCli(f.url, f.token, ['project', 'list']);
     assert.equal(cli.code, 0, cli.stderr); assert.equal(JSON.parse(cli.stdout).projects[0].project_id, project.project_id);
@@ -78,8 +79,11 @@ test('browser session and CLI Bearer share projects, config, workflow IDs, repor
     assert.equal((await (await browser(`/v1/workflows/${encodeURIComponent(secondId)}`)).json()).workflow.config_path, f.configPath);
     const crossed = await browser('/v1/projects', 'POST', {}, { origin: 'http://different.invalid' }); assert.equal(crossed.status, 403);
     assert.equal((await fetch(f.url + '/v1/projects', { headers: { cookie: cookie + '-tamper' } })).status, 401);
-    const rootHtml = await (await fetch(f.url + '/')).text(); assert.match(rootHtml, /CorePilot/);
-    assert.equal((await fetch(f.url + '/unknown-page')).status, 200);
+    const indexHtml = fs.readFileSync(path.join(webRoot, 'index.html'), 'utf8');
+    assert.equal(await (await fetch(f.url + '/')).text(), indexHtml);
+    const fallback = await fetch(f.url + '/unknown-page');
+    assert.equal(fallback.status, 200);
+    assert.equal(await fallback.text(), indexHtml);
     assert.equal((await fetch(f.url + '/%2e%2e%2fpackage.json')).status, 404);
     assert.equal((await fetch(f.url + '/v1/unknown')).status, 401);
     assert.equal((await browser('/v1/unknown')).status, 404);
@@ -117,7 +121,7 @@ test('unfinished project configuration stays editable and requires a real testpa
   const f = await startWebFixture();
   try {
     const api = new ApiClient(f.url, { token: f.token });
-    const { project } = await api.addProject({ name: 'Setup', repository_root: f.repo, source_branch: 'main' });
+    const { project } = await api.addProject({ name: 'Setup', category: 'Test', repository_root: f.repo, source_branch: 'main' });
     const initial = f.projects.config(project.project_id);
     assert.equal(initial.validation.testpack, ''); assert.equal(initial.build.executable, '');
     assert.equal(fs.existsSync(path.join(f.repo, 'testpacks', 'domain.yaml')), false);
@@ -255,7 +259,7 @@ test('project preflight checks the submitted function, accepts repository-relati
   try {
     fs.copyFileSync(f.configPath, path.join(f.repo, 'imported.yaml'));
     const api = new ApiClient(f.url + '/', { token: f.token });
-    const { project } = await api.addProject({ name: 'Relative configuration', repository_root: f.repo, config_path: 'imported.yaml' });
+    const { project } = await api.addProject({ name: 'Relative configuration', category: 'Test', repository_root: f.repo, config_path: 'imported.yaml' });
     assert.equal(project.config_path, path.join(f.repo, 'imported.yaml'));
     await assert.rejects(api.projectAction(project.project_id, 'check', { function_name: 'wrong_function' }), /wrong_function.*kernel/);
     const valid = await api.projectAction(project.project_id, 'check', { function_name: 'kernel', candidate_scope: { include: ['kernel.c'], exclude: [] } }) as { function_name: string };
@@ -263,7 +267,7 @@ test('project preflight checks the submitted function, accepts repository-relati
     const invalid = await fetch(`${f.url}/v1/projects/${project.project_id}/check`, { method: 'POST', headers: { authorization: `Bearer ${f.token}`, 'content-type': 'application/json' }, body: JSON.stringify({ function_name: 123 }) });
     assert.equal(invalid.status, 400);
     assert.equal((await api.listOptimizationWorkflows()).workflows.length, 0);
-    await assert.rejects(api.addProject({ name: 'Missing source', repository_root: path.join(f.root, 'missing-source') }), /找不到源码目录/);
+    await assert.rejects(api.addProject({ name: 'Missing source', category: 'Test', repository_root: path.join(f.root, 'missing-source') }), /找不到源码目录/);
   } finally { await f.close(); }
 });
 
@@ -319,7 +323,7 @@ test('repository branches, project defaults and CLI branch overrides share froze
     const inspection = await api.inspectRepository(f.repo);
     assert.equal(inspection.current_branch, 'main');
     assert.equal(inspection.branches.find(branch => branch.name === 'feature/vector')?.commit, feature);
-    const { project } = await api.addProject({ name: 'Branches', repository_root: f.repo, config_path: f.configPath, source_branch: 'feature/vector' });
+    const { project } = await api.addProject({ name: 'Branches', category: 'Test', repository_root: f.repo, config_path: f.configPath, source_branch: 'feature/vector' });
     assert.equal(project.source_branch, 'feature/vector');
     const scope = { include: ['kernel.c'], exclude: [] };
     const checked = await api.projectAction(project.project_id, 'check', { candidate_scope: scope }) as { source_branch: string; baseline_commit: string };

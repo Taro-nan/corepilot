@@ -4,6 +4,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { SqliteTaskStore } from '../src/storage/sqlite-task-store.js';
 import { ControlIdentityGuard } from '../src/storage/control-identity.js';
@@ -22,7 +23,17 @@ export const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.met
 
 /** Offline integration fixture: real Git, Pi protocol, commands, SQLite, HTTP and reports.
  * The fixture model and sample timings are never product data or hardware evidence. */
-export async function startWebFixture(options: { execute?: boolean; validationTextFirst?: boolean; validationGate?: Promise<void>; validationProposal?: Record<string, unknown>; correctnessPlanProposal?: Record<string, unknown>; validationMissingImportFirst?: boolean; rpcTransport?: RemoteValidationTransport; candidateRewrite?: boolean; candidateRepair?: boolean; candidateOnlyArtifact?: boolean; testingService?: TestingService; precisionLocal?: () => PrecisionLocalService; webRoot?: string } = {}) {
+export interface ValidationFixtureRequest {
+  tools: Array<{ function: { name: string; parameters: { required?: string[] } } }>;
+  messages: Array<{ role: string; content: unknown }>;
+  tool_choice?: unknown;
+}
+
+export async function startWebFixture(options: { validationReply?: (request: ValidationFixtureRequest) => Promise<{ name: string; args: unknown } | undefined>;
+  planReply?: (request: ValidationFixtureRequest) => Promise<{ name: string; args: unknown } | undefined>;
+  precisionModelReply?: (stage: 'analysis' | 'report', request: ValidationFixtureRequest) => Promise<{ name: string; args: unknown } | undefined>;
+  repairHistoryRead?: { task_id: string; path: string; symbol: string };
+  analysisRequest?: (closed: Promise<void>) => Promise<void>; precisionRequest?: (stage: 'plan' | 'report', closed: Promise<void>) => Promise<void>; execute?: boolean; validationTextFirst?: boolean; validationGate?: Promise<void>; validationRequestGate?: (request: number) => Promise<void>; validationProposal?: Record<string, unknown>; correctnessPlanProposal?: Record<string, unknown> | Record<string, unknown>[]; buildPlanProposal?: Record<string, unknown>; precisionWorkPlan?: boolean; precisionWorkReport?: boolean; selectedHeaderFirst?: () => { asset_id: string; path: string }; validationMissingImportFirst?: boolean; validationSyntaxFix?: boolean; validationLineFix?: boolean; validationSourceDiscovery?: boolean; rpcTransport?: RemoteValidationTransport; candidateRewrite?: boolean; candidateRepair?: boolean; candidateOnlyArtifact?: boolean; testingService?: TestingService; precisionLocal?: () => PrecisionLocalService; webRoot?: string; leaseTtlMs?: number; heartbeatIntervalMs?: number } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-web-'));
   const repo = path.join(root, 'repo'); fs.mkdirSync(repo);
   const dataDir = path.join(root, 'data');
@@ -35,7 +46,9 @@ export async function startWebFixture(options: { execute?: boolean; validationTe
   fs.mkdirSync(path.join(repo, 'include')); fs.writeFileSync(path.join(repo, 'include', 'kernel.h'), 'int kernel(void);\n');
   git('add', '.'); git('commit', '-m', 'fixture baseline');
   let turn = 0;
-  const modelRequests = { lists: [] as Array<{ path: string; authorization: string | undefined }>, inference: 0, validationBodies: [] as unknown[], planBodies: [] as unknown[], agentBodies: [] as unknown[] };
+  let selectedHeaderRead = false;
+  let historyReadSent = false;
+  const modelRequests = { lists: [] as Array<{ path: string; authorization: string | undefined }>, inference: 0, validationBodies: [] as unknown[], planBodies: [] as unknown[], agentBodies: [] as unknown[], workPlanBodies: [] as unknown[], precisionBodies: [] as unknown[] };
   const model = http.createServer((request, response) => {
     if (request.method === 'GET' && ['/v1/models', '/alternate/models'].includes(request.url ?? '')) {
       modelRequests.lists.push({ path: request.url!, authorization: request.headers.authorization });
@@ -50,9 +63,23 @@ export async function startWebFixture(options: { execute?: boolean; validationTe
       const probe = body.tools?.some((t: { function?: { name: string } }) => t.function?.name === 'corepilot_probe');
       const validation = body.tools?.some((t: { function?: { name: string } }) => t.function?.name === 'submit_validation_draft');
       const planning = body.tools?.some((t: { function?: { name: string } }) => t.function?.name === 'submit_correctness_plan');
+      const buildPlanning = !!options.buildPlanProposal && body.tools?.some((t: { function?: { name: string } }) => t.function?.name === 'submit_build_plan');
+      const workPlanning = !!options.precisionWorkPlan && body.tools?.some((t: { function?: { name: string } }) => t.function?.name === 'submit_precision_work_plan');
+      const workReporting = !!options.precisionWorkReport && body.tools?.some((t: { function?: { name: string } }) => t.function?.name === 'submit_precision_work_report');
       if (validation) modelRequests.validationBodies.push(body);
       if (planning) modelRequests.planBodies.push(body);
+      if (workPlanning) modelRequests.workPlanBodies.push(body);
+      const analysis = !!options.analysisRequest && body.tools?.some((tool: { function?: { name: string } }) => tool.function?.name === 'submit_testing_analysis');
+      if (analysis) {
+        await options.analysisRequest!(new Promise(resolve => response.once('close', resolve)));
+        if (response.destroyed) return;
+      }
+      if ((workPlanning || workReporting) && options.precisionRequest) {
+        await options.precisionRequest(workPlanning ? 'plan' : 'report', new Promise(resolve => response.once('close', resolve)));
+        if (response.destroyed) return;
+      }
       if ((validation || planning) && options.validationGate) { await options.validationGate; if (response.destroyed) return; }
+      if (validation && options.validationRequestGate) { await options.validationRequestGate(modelRequests.validationBodies.length); if (response.destroyed) return; }
       if (validation && options.validationTextFirst && modelRequests.validationBodies.length === 1) {
         response.setHeader('content-type', 'text/event-stream');
         response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: 'assistant', content: 'I will prepare the requested verification code.' }, finish_reason: null }] })}\n\n`);
@@ -62,11 +89,18 @@ export async function startWebFixture(options: { execute?: boolean; validationTe
       if (probe) turn = 0;
       const canSubmit = body.tools?.some((t: { function?: { name: string } }) => t.function?.name === 'submit_candidate');
       const repairing = options.candidateRepair && body.tools?.some((t: { function?: { name: string } }) => t.function?.name === 'record_candidate_decision');
-      const name = probe ? 'corepilot_probe' : planning ? 'submit_correctness_plan' : validation ? 'submit_validation_draft' : ++turn === 1 ? 'record_hypothesis'
+      const name = probe ? 'corepilot_probe' : workPlanning ? 'submit_precision_work_plan' : workReporting ? 'submit_precision_work_report' : buildPlanning ? 'submit_build_plan' : planning ? 'submit_correctness_plan' : validation ? 'submit_validation_draft' : ++turn === 1 ? 'record_hypothesis'
         : options.candidateRewrite && turn === 2 ? 'delete_file' : options.candidateRewrite && turn === 3 ? 'create_file'
           : canSubmit && turn >= 3 ? 'submit_candidate' : 'replace_text';
       let repairName = repairing ? turn === 1 ? 'record_candidate_decision' : turn === 2 ? 'replace_text' : 'submit_candidate' : name;
-      let args = planning ? options.correctnessPlanProposal ?? { status: 'ready', summary: '核对常量函数的精确整数结果',
+      const userMessage = workPlanning || workReporting ? body.messages.findLast((message: { role: string }) => message.role === 'user') : null;
+      const workInput = workPlanning || workReporting ? JSON.parse(typeof userMessage.content === 'string' ? userMessage.content : userMessage.content.map((part: { text?: string }) => part.text ?? '').join('')) : null;
+      let args: unknown = workPlanning ? { comparison_method: '使用相同输入，分别核对独立整数参考。', pending_checks: ['核对接口返回类型。'],
+          groups: [{ title: '整数接口', rationale: '先验证可以手算的整数结果。', interfaces: workInput.selected_interfaces.toReversed().map((item: { mapping_id: string; function_name: string }) =>
+            ({ mapping_id: item.mapping_id, focus: `核对 ${item.function_name} 的返回值。` })) }] }
+        : workReporting ? { report: workInput.items.map((item: { function_name: string; phase: string }) => `${item.function_name} ${item.phase}`).join('\n') }
+        : analysis ? { interpretation: 'fixture analysis', possible_causes: 'fixture', next_checks: 'fixture' }
+        : buildPlanning ? options.buildPlanProposal : planning ? options.correctnessPlanProposal ?? { status: 'ready', summary: '核对常量函数的精确整数结果',
         cases: [{ case_id: 'constant-result', parameters: { expected: 2 } }], oracle_description: '独立数学参考：整数 1 + 1 = 2，逐次核对返回值。',
         tolerance_rule: 'exact integer equality', tolerance_absolute: 0, tolerance_relative: 0,
         rationale: '公开签名无输入参数；常量整数计算应精确相等，零误差。', assumptions: ['这是离线测试夹具方案，不是产品实验结果。'], evidence_files: ['kernel.c'] }
@@ -85,10 +119,70 @@ export async function startWebFixture(options: { execute?: boolean; validationTe
         : name === 'submit_candidate' ? { summary: 'Completed the constant-folding Candidate.' }
           : name === 'delete_file' ? { path: 'kernel.c' } : name === 'create_file' ? { path: 'kernel.c', content: 'int kernel(void) { return 2; }\n' }
             : { path: 'kernel.c', old_text: 'return 1 + 1', new_text: 'return 2' };
+      if (validation && (options.validationReply || options.repairHistoryRead)) {
+        const reply = await options.validationReply?.(body);
+        if (response.destroyed) return;
+        if (reply) { repairName = reply.name; args = reply.args; }
+        else if (options.repairHistoryRead && !historyReadSent) {
+          const names = (body as ValidationFixtureRequest).tools.map(t => t.function.name);
+          if (names.includes('read_repair_history_test')) {
+            repairName = 'read_repair_history_test'; args = options.repairHistoryRead; historyReadSent = true;
+          } else if (names.includes('request_repair_context')) {
+            repairName = 'request_repair_context'; args = { missing_fact: 'Inspect the earlier frozen helper in this repair.' };
+          }
+        }
+      }
+      if (analysis) repairName = 'submit_testing_analysis';
+      if (analysis || workReporting) {
+        modelRequests.precisionBodies.push(body);
+        const reply = await options.precisionModelReply?.(analysis ? 'analysis' : 'report', body);
+        if (reply) { repairName = reply.name; args = reply.args; }
+      }
+      if (!selectedHeaderRead && options.selectedHeaderFirst && body.tools?.some((t: { function?: { name: string } }) => t.function?.name === 'read_selected_header')) {
+        selectedHeaderRead = true;
+        repairName = 'read_selected_header';
+        args = options.selectedHeaderFirst();
+      }
+      if (planning && Array.isArray(options.correctnessPlanProposal)) {
+        args = options.correctnessPlanProposal[Math.min(modelRequests.planBodies.length, options.correctnessPlanProposal.length) - 1];
+      }
+      if (planning && options.planReply) {
+        const reply = await options.planReply(body);
+        if (reply) { repairName = reply.name; args = reply.args; }
+      }
       if (validation && options.validationMissingImportFirst && modelRequests.validationBodies.length === 1) {
         const files = (args as { supporting_files?: Array<{ path: string; content: string }> }).supporting_files;
         const source = files?.find(file => file.path === 'support/test-correctness.py');
         if (source) source.content = 'ctypes.c_int\n' + source.content;
+      }
+      if (validation && options.validationSyntaxFix) {
+        const step = modelRequests.validationBodies.length;
+        const old = 'ctx.emit_correctness(lib.kernel() == 2';
+        if (step === 1) {
+          const files = (args as { supporting_files?: Array<{ path: string; content: string }> }).supporting_files;
+          const source = files?.find(file => file.path === 'support/test-correctness.py');
+          if (source) source.content = `from corepilot_test import TestContext\nctx = TestContext.for_correctness(__file__)\nlib = ctx.load_library()\n${old}\n`;
+        } else if (step === 2) { repairName = 'read_generated_test_file'; args = { path: 'support/test-correctness.py', start_line: 1 }; }
+        else if (step === 3) { repairName = 'edit_generated_test_file'; args = { path: 'support/test-correctness.py', old_text: old, new_text: `${old})` }; }
+        else { repairName = 'submit_validation_draft'; args = { status: 'ready' }; }
+      }
+      if (validation && options.validationLineFix) {
+        const step = modelRequests.validationBodies.length;
+        const original = 'from corepilot_test import TestContext\nctx = TestContext.for_correctness(__file__)\nlib = ctx.load_library()\nctx.emit_correctness(lib.kernel() == 2\n';
+        if (step === 1) {
+          const files = (args as { supporting_files?: Array<{ path: string; content: string }> }).supporting_files;
+          const source = files?.find(file => file.path === 'support/test-correctness.py');
+          if (source) source.content = original;
+        } else if (step === 2) { repairName = 'search_generated_test_file'; args = { path: 'support/test-correctness.py', text: 'emit_correctness' }; }
+        else if (step === 3) { repairName = 'read_generated_test_file'; args = { path: 'support/test-correctness.py', start_line: 1 }; }
+        else if (step === 4) { repairName = 'replace_generated_test_lines'; args = { path: 'support/test-correctness.py', start_line: 4, end_line: 4, expected_sha256: createHash('sha256').update(original).digest('hex'), replacement: 'ctx.emit_correctness(lib.kernel() == 2)' }; }
+        else { repairName = 'submit_validation_draft'; args = { status: 'ready' }; }
+      }
+      if (validation && options.validationSourceDiscovery) {
+        const step = modelRequests.validationBodies.length;
+        if (step === 1) { repairName = 'read_source_file'; args = { path: 'missing/kernel.c' }; }
+        else if (step === 2) { repairName = 'list_source_files'; args = { contains: 'kernel' }; }
+        else if (step === 3) { repairName = 'read_source_file'; args = { path: 'kernel.c' }; }
       }
       if (repairing) {
         const record = service.list(1)[0];
@@ -126,7 +220,7 @@ export async function startWebFixture(options: { execute?: boolean; validationTe
     target: { ssh_alias: 'fixture', workspace_root: '/tmp/fixture' }, build: command("console.log('build fixture')"), validation: { testpack: testpackPath }, output_dir: path.join(root, 'reports') }));
   const store = new SqliteTaskStore(path.join(root, 'db.sqlite')); store.init();
   const controlIdentity = ControlIdentityGuard.initialize(store, dataDir);
-  const host = new TaskHost(store); await host.start();
+  const host = new TaskHost(store, { leaseTtlMs: options.leaseTtlMs, heartbeatIntervalMs: options.heartbeatIntervalMs }); await host.start();
   const service = new OptimizationWorkflowService({ store, evidenceRoot: path.join(root, 'evidence'), publicExecution: options.execute === true, publicMaxRounds: 1,
     ...(options.rpcTransport ? { publicValidationTransportFactory: () => options.rpcTransport! } : {}),
     transportFactory: () => ({ transport_type: 'mock', runRemote: () => { throw new Error('offline fixture must not SSH'); } }) });
@@ -134,7 +228,7 @@ export async function startWebFixture(options: { execute?: boolean; validationTe
   const testing = options.testingService ?? new TestingService({ dataDir, projects, catalog: projects.packageLoader, machines: projects.machines });
   const precisionAgent = new PrecisionAgentService(dataDir, projects, testing);
   const token = 'fixture-server-access';
-  const server = createHttpServer(host, { host: '127.0.0.1', port: 0, workflowService: service, projectService: projects, testingService: testing, precisionAgent, controlIdentity, accessToken: token,
+  const server = createHttpServer(host, { host: '127.0.0.1', port: 0, workflowService: service, projectService: projects, testingService: testing, precisionAgent, dataDir, controlIdentity, accessToken: token,
     ...(options.precisionLocal ? { precisionLocal: options.precisionLocal } : {}), webRoot: options.webRoot ?? path.join(repositoryRoot, 'web', 'dist') });
   await new Promise<void>(resolve => server.once('listening', resolve));
   const control = server.address(); assert.ok(control && typeof control === 'object');

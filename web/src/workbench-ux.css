@@ -154,6 +154,7 @@ dialog.form-dialog[open] { display:flex; flex-direction:column; max-height:calc(
 .form-dialog .modal-body { min-height:0; overflow:auto; overscroll-behavior:contain; padding:20px 24px; }
 .form-dialog .modal-footer { flex-shrink:0; padding:14px 24px; border-top:1px solid var(--border); background:#fff; }
 .form-dialog .composer-actions { padding:0; margin:0; border:0; }
+.precision-assets-manager td:first-child { overflow-wrap:anywhere; }
 .correctness-rule summary { color:#426daa; font-size:11px; margin-top:3px; }
 .correctness-rule p { margin:7px 0; line-height:1.7; }
 .result-conditions { padding:0 20px 16px; font-size:12px; }

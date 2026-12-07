@@ -1,5 +1,6 @@
 import { timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
+import fs from 'node:fs';
 import { ApiError } from '../core/api-error.js';
 import { RUNNER_PROTOCOL_VERSION, RUNNER_STORE_ROUTE, type RunnerHealth } from '../contracts/runner-rpc.js';
 import { DuplicateExperimentError, ExperimentExecutor, RunnerPlanError, RunnerResourceEnforcementError } from './experiment-executor.js';
@@ -11,6 +12,7 @@ import { inspectRunnerBaselineBundle } from './baseline-bundle-inspector.js';
 import { SqliteRunnerStore } from './sqlite-runner-store.js';
 import type { FormalResourceCommandRunner, ResourceEnforcementMode } from './resource-enforcement.js';
 import { stageRunnerSourceArchive } from './source-archive.js';
+import { stagePrecisionLibraryContent } from './precision-library-staging.js';
 
 const MAX_BODY_BYTES = 1024 * 1024;
 export const COREPILOT_RUNNER_VERSION = '0.4.0';
@@ -110,6 +112,7 @@ async function handle(
   const url = new URL(req.url ?? '/', 'http://runner.local');
   const method = req.method ?? 'GET';
   let pathname = url.pathname;
+  let storeGuarded = false;
   if (pathname.startsWith(RUNNER_STORE_ROUTE)) {
     const rest = pathname.slice(RUNNER_STORE_ROUTE.length);
     const slash = rest.indexOf('/');
@@ -117,6 +120,7 @@ async function handle(
       throw new ApiError(409, 'RUNNER_STORE_MISMATCH', 'Runner 数据库身份与原任务不一致；请恢复原 Runner 后核对。');
     }
     pathname = rest.slice(slash);
+    storeGuarded = true;
   }
   if (method === 'GET' && pathname === '/toolchain') {
     sendJson(res, 200, await (toolchainProbe ? toolchainProbe() : probeRunnerToolchain(executor.runnerId))); return;
@@ -131,7 +135,7 @@ async function handle(
       status: 'READY',
       resource_enforcement: executor.resourceEnforcementMode,
       ...(executor.machineCoordination ? { machine_coordination: executor.machineCoordination } : {}),
-      capabilities: { controlled_validation: 1, source_archive_upload: 1, execution_logs: 1, resource_matrix: 1, exclusive_queue: 1, store_identity_guard: 1, artifact_path_check: 1, revalidation_origin_check: 1, balanced_order_v1: 1 },
+      capabilities: { controlled_validation: 1, source_archive_upload: 1, execution_logs: 1, resource_matrix: 1, exclusive_queue: 1, store_identity_guard: 1, artifact_path_check: 1, revalidation_origin_check: 1, balanced_order_v1: 1, independent_correctness_v1: 1, precision_capture_files_v1: 1, precision_diagnostic_files_v1: 1, input_preflight_resources_v1: 1, bundle_preload_inspection_v1: 1, precision_library_staging_v1: 1, precision_library_prewarm_v1: 1 },
     };
     sendJson(res, 200, response);
     return;
@@ -143,6 +147,10 @@ async function handle(
   if (method === 'PUT' && pathname === '/source-archives') {
     sendJson(res, 201, await stageRunnerSourceArchive(req as AsyncIterable<Buffer>, workspaceRoot,
       url.searchParams.get('workspace_path') ?? '', url.searchParams.get('sha256') ?? '')); return;
+  }
+  if (method === 'POST' && pathname === '/precision-library-content') {
+    if (!storeGuarded) throw new ApiError(400, 'RUNNER_STORE_IDENTITY_REQUIRED', '库暂存需要 Runner 数据库身份保护。');
+    sendJson(res, 200, await stagePrecisionLibraryContent(await readJson(req), workspaceRoot, storeInstanceId)); return;
   }
   if (method === 'POST' && pathname === '/baseline-bundles/inspect') {
     sendJson(res, 200, await inspectRunnerBaselineBundle(await readJson(req) as RunnerBundleInspectionRequest, workspaceRoot));
@@ -195,6 +203,17 @@ async function handle(
     const experimentId = decodeId(outputMatch[1]);
     if (!executor.getExperiment(experimentId)) throw new ApiError(404, 'EXPERIMENT_NOT_FOUND', 'experiment not found');
     sendJson(res, 200, executor.getExecutionOutput(experimentId)); return;
+  }
+
+  const captureMatch = pathname.match(/^\/experiments\/([^/]+)\/precision-captures\/([a-f0-9]{64})$/);
+  if (method === 'GET' && captureMatch) {
+    const capture = executor.getPrecisionCapture(decodeId(captureMatch[1]), captureMatch[2]);
+    if (!capture) throw new ApiError(404, 'PRECISION_CAPTURE_NOT_FOUND', 'precision capture is unavailable');
+    res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': capture.bytes, 'cache-control': 'no-store' });
+    const stream = fs.createReadStream(capture.filename);
+    stream.on('error', () => res.destroy());
+    stream.pipe(res);
+    return;
   }
 
   throw new ApiError(404, 'NOT_FOUND', `no route for ${method} ${pathname}`);

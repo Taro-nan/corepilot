@@ -1,3 +1,4 @@
+import { modelReasoningEffort } from '../model/model-reasoning.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -6,7 +7,9 @@ import { promisify } from 'node:util';
 import { execFile } from 'node:child_process';
 import { parse as parseYaml } from 'yaml';
 import type { TaskStore } from '../storage/task-store.js';
-import type { ProjectRecord, RunnerConnectionCheck } from '../contracts/project.js';
+import { TestingStore } from '../storage/testing-store.js';
+import { categoryKey, type ProjectRecord, type RunnerConnectionCheck } from '../contracts/project.js';
+import { ApiError } from '../core/api-error.js';
 import type { ProjectValidationPlans } from '../contracts/project-setup.js';
 import type { PublicWorkflowRequest } from '../contracts/public-workflow.js';
 import { loadOptimizationConfig, parseOptimizationConfig, redactOptimizationConfig, resolveOptimizationApiKey, resolveOptimizationProxy, resolveRunnerConfig, stringifyOptimizationConfig, type OptimizationConfig, type RunnerConfig } from '../config/optimization-config.js';
@@ -67,7 +70,7 @@ export class ProjectService {
   constructor(private readonly store: TaskStore, readonly dataDir: string) {
     this.machines = new ExecutionMachineService(store);
     this.setup = new ProjectSetupService(dataDir);
-    this.buildPlanning = new BuildPlanningService(store, this.machines, this.setup);
+    this.buildPlanning = new BuildPlanningService(store, this.machines, this.setup, dataDir);
     this.validationAssets = new ValidationAssetsService(dataDir, this.machines);
     this.validationTrials = new ValidationTrialService(dataDir, this.machines);
     this.validationReview = new ValidationReviewService(dataDir, this.validationTrials);
@@ -96,19 +99,26 @@ export class ProjectService {
     }
   }
 
-  list(): ProjectRecord[] { return this.store.listProjects(); }
+  list(includeArchived = false): ProjectRecord[] { return this.store.listProjects().filter(project => includeArchived || !project.archived); }
   get(id: string): ProjectRecord {
     const project = this.store.getProject(id);
     if (!project) throw new Error('project not found');
     return project;
   }
 
-  add(input: { name: string; repository_root: string; config_path?: string; source_branch?: string }): ProjectRecord {
+  add(input: { name: string; repository_root: string; config_path?: string; source_branch?: string; category?: string }): ProjectRecord {
     if (!input.name?.trim()) throw new Error('请填写项目名称');
     const root = sourceDirectory(input.repository_root);
+    if (input.category !== undefined && !categoryKey(input.category)) throw new ApiError(400, 'INVALID_CATEGORY', '请填写有效的类别。');
+    const existing = this.list(true).find(p => p.repository_root === root);
+    if (existing) {
+      if (existing.archived) throw new ApiError(409, 'PROJECT_ARCHIVED', '该源码项目已删除，请在管理页面恢复。');
+      if (input.category !== undefined && categoryKey(existing.category) !== categoryKey(input.category)) {
+        throw new ApiError(409, 'PROJECT_CATEGORY_CONFLICT', '该源码目录已登记，请在管理页面修改已有项目的类别。');
+      }
+      return existing;
+    }
     const source = input.source_branch === undefined ? undefined : resolveSourceBranch(root, input.source_branch);
-    const existing = this.list().find(p => p.repository_root === root);
-    if (existing) return existing;
     const id = randomUUID();
     const configPath = input.config_path ? path.resolve(root, input.config_path) : path.join(this.dataDir, 'projects', id, 'corepilot.yaml');
     if (input.config_path) loadOptimizationConfig(configPath);
@@ -125,9 +135,34 @@ export class ProjectService {
     }
     const now = new Date().toISOString();
     const project: ProjectRecord = { project_id: id, name: input.name.trim(), repository_root: root, config_path: configPath,
-      ...(source ? { source_branch: source.branch } : {}), created_at: now, updated_at: now };
+      ...(source ? { source_branch: source.branch } : {}), ...(input.category === undefined ? {} : { category: input.category }), created_at: now, updated_at: now };
     this.store.saveProject(project);
     return project;
+  }
+
+  assignCategory(id: string, category: unknown): ProjectRecord {
+    if (!categoryKey(category)) throw new ApiError(400, 'INVALID_CATEGORY', '请填写有效的类别。');
+    const project = { ...this.get(id), category: category as string, updated_at: new Date().toISOString() };
+    this.store.saveProject(project); return project;
+  }
+
+  setArchived(id: string, archived: boolean): ProjectRecord {
+    const current = this.get(id);
+    if (!!current.archived === archived) return current;
+    const project = { ...current, archived, updated_at: new Date().toISOString() };
+    this.store.saveProject(project); return project;
+  }
+
+  delete(id: string): void {
+    const project = this.get(id);
+    new TestingStore(this.dataDir).withUnusedResource('project', id, () => {
+      const active = this.store.listRecoverableWorkflowJson().some(value => {
+        const workflow = JSON.parse(value) as { config_path?: string; repository_root?: string };
+        return workflow.config_path === project.config_path || workflow.repository_root === project.repository_root;
+      });
+      if (active) throw new ApiError(409, 'RESOURCE_IN_USE', '该项目关联正在运行或等待恢复的优化任务，请先核对任务。');
+      this.store.deleteProject(id);
+    });
   }
 
   config(id: string): OptimizationConfig { return redactOptimizationConfig(loadOptimizationConfig(this.get(id).config_path).config); }
@@ -273,7 +308,7 @@ export class ProjectService {
     const transport = createModelTransport(resolveOptimizationProxy(loaded.config)?.proxy);
     try {
       return await verifyToolCalling({ endpoint: loaded.config.model.endpoint, modelId: loaded.config.model.model_id, apiKey: key,
-          reasoningEffort: loaded.config.model.reasoning_effort, maxOutputTokens: loaded.config.model.max_output_tokens }, { fetch: transport.fetch, timeoutMs: loaded.config.model.timeout_ms });
+          reasoningEffort: modelReasoningEffort(loaded.config.model), maxOutputTokens: loaded.config.model.max_output_tokens }, { fetch: transport.fetch, timeoutMs: loaded.config.model.timeout_ms });
     } finally { await transport.close(); }
   }
 
@@ -326,11 +361,12 @@ export class ProjectService {
   async discover(id: string, symbol?: string, build?: { command: string; cwd: string }, symbols?: string[]) {
     const p = this.get(id);
     const catalog = path.join(this.dataDir, 'catalog');
+    const version = `0.1.${Date.now()}`;
     const result = await onboardLibraryRepository({ repositoryRoot: p.repository_root, packagesRoot: path.join(catalog, 'packages'), evaluatorsRoot: path.join(catalog, 'evaluators'),
-      packageId: `project-${id.slice(0, 8)}`, version: `0.1.${Date.now()}`,
+      packageId: `project-${id.slice(0, 8)}`, version,
       ...(symbols !== undefined ? { targetSymbols: symbols } : symbol?.trim() ? { targetSymbol: symbol.trim() } : {}),
       ...(build ? { buildDefinition: commandBuild(build.command, { executable: '', args: [], cwd: build.cwd, environment: {}, timeout_ms: 600000 }) } : {}) });
-    return { inspection: result.inspection, evidence: result.evidence, package_path: result.packagePath,
+    return { inspection: result.inspection, evidence: result.evidence, package_version: version, package_path: result.packagePath,
       evaluator_path: result.evaluatorPath, evaluator_paths: result.evaluatorPaths,
       targets: result.targets.map(target => ({ symbol: target.symbol, target_id: target.targetId, evaluator_path: target.evaluatorPath })),
       state: 'DRAFT' };

@@ -20,7 +20,9 @@ async function finished(f: Awaited<ReturnType<typeof startWebFixture>>, id: stri
 }
 
 test('public CLI/API rebuilds exact frozen source in a new Runner directory, appends evidence and never calls a model', async () => {
-  const f = await startWebFixture(); const r = await prepareReproductionFixture(f);
+  const f = await startWebFixture();
+  f.git('config', 'core.autocrlf', 'true');
+  const r = await prepareReproductionFixture(f);
   try {
     const original = JSON.stringify(f.store.getExperiment(r.experiment.experiment_id));
     const api = new ApiClient(f.url, { token: f.token });

@@ -10,6 +10,12 @@ import { EVALUATOR_EXECUTION_ENVIRONMENT } from './execution-environment.js';
 
 export interface FormalEvaluatorStepInput {
   bundle: LoadedFormalEvaluatorBundle;
+  /**
+   * The execution plan may be completed from the selected Runner's machine
+   * facts immediately before submission. Keep that effective plan separate
+   * from the immutable evaluator bundle so the bundle digest remains stable.
+   */
+  testPlan?: ValidationTestPlan;
   stagedEvaluatorRoot: string;
   runtimeRoot: string;
   candidateArtifact: FormalArtifactInput;
@@ -31,7 +37,11 @@ export interface FormalArtifactInput {
 
 /** Expands the immutable inventories into one command per case/warmup/raw sample. */
 export function createFormalEvaluatorSteps(input: FormalEvaluatorStepInput): ExperimentExecutionStep[] {
-  const testPlan = readValidationTestPlan(input.bundle.root, input.bundle.manifest);
+  const testPlan = input.testPlan ?? readValidationTestPlan(input.bundle.root, input.bundle.manifest);
+  const resourceManifest = input.testPlan && testPlan.resources.cpu_set
+    ? { ...input.bundle.manifest,
+      resource_requirements: { ...input.bundle.manifest.resource_requirements, cpu_set: testPlan.resources.cpu_set, numa_node: testPlan.resources.numa_node } }
+    : input.bundle.manifest;
   const setupScript = targetJoin(input.stagedEvaluatorRoot, 'scripts/build-evaluator.sh');
   const correctnessScript = targetJoin(input.stagedEvaluatorRoot, input.bundle.manifest.correctness.command.script);
   const performanceScript = targetJoin(input.stagedEvaluatorRoot, input.bundle.manifest.performance.command.script);
@@ -56,8 +66,8 @@ export function createFormalEvaluatorSteps(input: FormalEvaluatorStepInput): Exp
       ], input.stagedEvaluatorRoot, input.correctnessTimeoutMs),
         ...(input.candidateLibraryPaths?.length ? { environment: { LD_LIBRARY_PATH: input.candidateLibraryPaths.join(':') } } : {}) },
       measurements_from_stdout: true,
-      formal_context: { ...context('CORRECTNESS_CASE', testCase.case_id, 'EVALUATOR', null, formalCaseParameters(testCase), testCase.threads, input.candidateArtifact, input.bundle),
-        resources: entryResources(testCase, testPlan, input.bundle.manifest) },
+      formal_context: { ...context('CORRECTNESS_CASE', testCase.case_id, 'EVALUATOR', null, formalCaseParameters(testCase), testCase.threads, input.candidateArtifact, input.bundle, resourceManifest),
+        resources: entryResources(testCase, testPlan, resourceManifest) },
     });
   }
 
@@ -67,14 +77,14 @@ export function createFormalEvaluatorSteps(input: FormalEvaluatorStepInput): Exp
       for (const role of performanceRoles(testPlan.sampling.order, index,
         { seed: testPlan.sampling.order_seed ?? -1, workloadId: workload.workload_id, phase: 'warmup' })) {
         const artifact = role === 'BASELINE' ? input.baselineArtifact : input.candidateArtifact;
-        steps.push(performanceStep(input, testPlan, performanceScript, workload, 'PERFORMANCE_WARMUP', 'warmup', role, artifact, index));
+        steps.push(performanceStep(input, testPlan, resourceManifest, performanceScript, workload, 'PERFORMANCE_WARMUP', 'warmup', role, artifact, index));
       }
     }
     for (let index = 0; index < input.bundle.manifest.performance.sampling.sample_count; index += 1) {
       for (const role of performanceRoles(testPlan.sampling.order, index,
         { seed: testPlan.sampling.order_seed ?? -1, workloadId: workload.workload_id, phase: 'sample' })) {
         const artifact = role === 'BASELINE' ? input.baselineArtifact : input.candidateArtifact;
-        steps.push(performanceStep(input, testPlan, performanceScript, workload, 'PERFORMANCE_SAMPLE', 'sample', role, artifact, index));
+        steps.push(performanceStep(input, testPlan, resourceManifest, performanceScript, workload, 'PERFORMANCE_SAMPLE', 'sample', role, artifact, index));
       }
     }
   }
@@ -82,8 +92,8 @@ export function createFormalEvaluatorSteps(input: FormalEvaluatorStepInput): Exp
 }
 
 function applyTestEnvironment(input: FormalEvaluatorStepInput, steps: ExperimentExecutionStep[]): ExperimentExecutionStep[] {
-  if (fs.existsSync(path.join(input.bundle.root, TEST_PLAN_FILE))) {
-    const testPlan = readValidationTestPlan(input.bundle.root, input.bundle.manifest);
+  if (input.testPlan || fs.existsSync(path.join(input.bundle.root, TEST_PLAN_FILE))) {
+    const testPlan = input.testPlan ?? readValidationTestPlan(input.bundle.root, input.bundle.manifest);
     for (const step of steps) step.command.environment = { ...step.command.environment,
       ...testPlanEnvironment(testPlan), COREPILOT_TEST_ASSETS_ROOT: input.stagedEvaluatorRoot };
     for (const step of steps) step.command.environment = { ...step.command.environment,
@@ -99,6 +109,7 @@ function applyTestEnvironment(input: FormalEvaluatorStepInput, steps: Experiment
 function performanceStep(
   input: FormalEvaluatorStepInput,
   testPlan: ValidationTestPlan,
+  resourceManifest: LoadedFormalEvaluatorBundle['manifest'],
   script: string,
   workload: FormalWorkloadDefinition,
   phase: 'PERFORMANCE_WARMUP' | 'PERFORMANCE_SAMPLE',
@@ -125,8 +136,8 @@ function performanceStep(
     ...((role === 'BASELINE' ? input.baselineLibraryPaths : input.candidateLibraryPaths)?.length
       ? { environment: { LD_LIBRARY_PATH: (role === 'BASELINE' ? input.baselineLibraryPaths! : input.candidateLibraryPaths!).join(':') } } : {}) },
     ...(phase === 'PERFORMANCE_SAMPLE' ? { measurements_from_stdout: true } : {}),
-    formal_context: { ...context(phase, workload.workload_id, role, index, formalWorkloadParameters(workload), workload.threads, artifact, input.bundle),
-      resources: entryResources(workload, testPlan, input.bundle.manifest) },
+    formal_context: { ...context(phase, workload.workload_id, role, index, formalWorkloadParameters(workload), workload.threads, artifact, input.bundle, resourceManifest),
+      resources: entryResources(workload, testPlan, resourceManifest) },
   };
 }
 
@@ -143,6 +154,7 @@ function context(
   threads: number,
   artifact: FormalArtifactInput,
   bundle: LoadedFormalEvaluatorBundle,
+  resourceManifest: LoadedFormalEvaluatorBundle['manifest'] = bundle.manifest,
 ): FormalExecutionContext {
   return {
     phase,
@@ -154,8 +166,8 @@ function context(
       ...(artifact.dependencies ? { dependencies: artifact.dependencies.map(item => ({ ...item })) } : {}) },
     resources: {
       threads,
-      cpu_set: bundle.manifest.resource_requirements.cpu_set,
-      numa_node: bundle.manifest.resource_requirements.numa_node,
+      cpu_set: resourceManifest.resource_requirements.cpu_set,
+      numa_node: resourceManifest.resource_requirements.numa_node,
     },
   };
 }

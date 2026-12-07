@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import type { ValidationGenerationOutcome, ValidationGenerationRecord } from '../contracts/validation-assets.js';
 import { ApiError } from '../core/api-error.js';
@@ -7,34 +8,60 @@ import { ApiError } from '../core/api-error.js';
 export class ValidationGenerationNeedsInput extends Error {
   constructor(readonly blockers: string[]) { super(blockers.join('；')); }
 }
+export class ValidationGenerationExternalStateUnknown extends Error {}
 export interface ValidationGenerationControl {
   signal: AbortSignal;
   progress(phase: string, message: string): void;
   observation(patch: Partial<ValidationGenerationRecord['model']>): void;
+  checkpoint(value: NonNullable<ValidationGenerationRecord['checkpoint']>): void;
 }
-const active = (status: string) => status === 'RUNNING' || status === 'CANCELLING';
+const active = (status: string) => status === 'RUNNING' || status === 'CANCELLING' || status === 'UNKNOWN';
 
 /** Durable receipts for code drafting; Pi remains the only model/tool runtime. */
 export class ValidationGenerationRuns {
   private readonly controllers = new Map<string, AbortController>();
   private readonly pending = new Map<string, Promise<ValidationGenerationOutcome>>();
   private readonly records = new Map<string, ValidationGenerationRecord>();
+  private readonly precisionQueue = new Map<string, Promise<void>>();
   constructor(private readonly dataDir: string) {}
 
   start(input: Omit<ValidationGenerationRecord, 'generation_id' | 'status' | 'phase' | 'message' | 'created_at' | 'updated_at' | 'ended_at'>,
-    execute: (control: ValidationGenerationControl) => Promise<ValidationGenerationOutcome>, redact: (text: string) => string): ValidationGenerationRecord {
-    if (this.list(input.project_id).some(item => active(item.status) && item.package_id === input.package_id && item.package_version === input.package_version && item.target_id === input.target_id)) {
+    execute: (control: ValidationGenerationControl) => Promise<ValidationGenerationOutcome>, redact: (text: string) => string,
+    reuse = false, serializePrecision = false): ValidationGenerationRecord {
+    const existing = this.list(input.project_id);
+    if (reuse && input.reuse_key) {
+      const prior = existing.find(item => item.status === 'SUCCEEDED' && item.reuse_key === input.reuse_key &&
+        (item.purpose === 'CORRECTNESS_PLAN' ? !!item.proposal : !!item.result));
+      if (prior) return { ...prior, reused: true };
+    }
+    const running = existing.find(item => active(item.status) && item.package_id === input.package_id && item.package_version === input.package_version && item.target_id === input.target_id);
+    if (running && reuse && input.reuse_key && running.reuse_key === input.reuse_key) return running;
+    if (running) {
       throw new ApiError(409, 'GENERATION_IN_PROGRESS', '当前函数已有测试代码正在生成，请查看进度或取消后重试');
     }
     const now = new Date().toISOString(), id = randomUUID();
-    const record: ValidationGenerationRecord = { ...input, generation_id: id, status: 'RUNNING', phase: 'PREPARING',
-      message: '正在检查测试条件并准备源码上下文', created_at: now, updated_at: now, ended_at: null };
+    const previous = serializePrecision ? this.precisionQueue.get(input.project_id) : undefined;
+    const record: ValidationGenerationRecord = { ...input, generation_id: id, status: 'RUNNING', phase: previous ? 'QUEUED' : 'PREPARING', owner_pid: process.pid, owner_host: os.hostname(),
+      message: previous ? '等待本项目上一项精度模型工作结束' : '正在检查测试条件并准备源码上下文', created_at: now, updated_at: now, ended_at: null };
     const controller = new AbortController(); this.controllers.set(id, controller); this.records.set(id, record); this.write(record);
     const save = () => { record.updated_at = new Date().toISOString(); this.write(record); };
-    const promise = Promise.resolve().then(() => execute({ signal: controller.signal,
-      progress: (phase, message) => { if (record.status === 'RUNNING') { record.phase = phase; record.message = message; save(); } },
+    const progress: ValidationGenerationControl['progress'] = (phase, message) => { if (record.status === 'RUNNING') { record.phase = phase; record.message = message; save(); } };
+    const ready = previous ? new Promise<void>((resolve, reject) => {
+      const cancelled = () => reject(controller.signal.reason);
+      controller.signal.addEventListener('abort', cancelled, { once: true });
+      void previous.then(() => { controller.signal.removeEventListener('abort', cancelled); resolve(); });
+    }) : Promise.resolve();
+    const promise = ready.then(() => {
+      controller.signal.throwIfAborted();
+      if (previous) progress('PREPARING', '正在检查测试条件并准备源码上下文');
+      return execute({ signal: controller.signal, progress,
       observation: patch => { Object.assign(record.model, patch); save(); },
-    })).then(result => {
+      // A tool may finish its local edit or read while cancellation is being
+      // delivered. Retain its completed checkpoint until this run settles so a
+      // retry can continue, but never change a settled receipt afterward.
+      checkpoint: value => { if (record.status === 'RUNNING' || record.status === 'CANCELLING') { record.checkpoint = structuredClone(value); save(); } },
+      });
+    }).then(result => {
       controller.signal.throwIfAborted();
       if ('kind' in result) {
         result.generation_id = id; record.proposal = result; record.message = '正确性方案已起草，请查看输入、独立参考和误差建议后采用';
@@ -44,11 +71,21 @@ export class ValidationGenerationRuns {
     }).catch(error => {
       if (controller.signal.aborted) { record.status = 'CANCELLED'; record.message = '已取消生成'; }
       else if (error instanceof ValidationGenerationNeedsInput) { record.status = 'NEEDS_INPUT'; record.blockers = error.blockers; record.message = error.message; }
+      else if (error instanceof ValidationGenerationExternalStateUnknown) { record.status = 'UNKNOWN'; record.message = redact(error.message).slice(0, 4000); }
       else { record.status = 'FAILED'; record.message = redact((error as Error).message).slice(0, 4000); }
       record.phase = record.status;
       throw error;
     }).finally(() => { record.ended_at = new Date().toISOString(); save(); this.controllers.delete(id); this.records.delete(id); this.pending.delete(id); });
     this.pending.set(id, promise);
+    if (serializePrecision) {
+      const finished = promise.then(() => {}, () => {});
+      // A cancelled queued draft cannot release the slot held by its predecessor.
+      const tail = previous ? previous.then(() => finished) : finished;
+      this.precisionQueue.set(input.project_id, tail);
+      void tail.then(() => {
+        if (this.precisionQueue.get(input.project_id) === tail) this.precisionQueue.delete(input.project_id);
+      });
+    }
     // Background browser requests observe the receipt; synchronous CLI requests await the same promise.
     void promise.catch(() => {});
     return structuredClone(record);
@@ -77,13 +114,22 @@ export class ValidationGenerationRuns {
     if (!fs.existsSync(filename)) throw new ApiError(404, 'GENERATION_NOT_FOUND', '未找到生成记录');
     const record = JSON.parse(fs.readFileSync(filename, 'utf8')) as ValidationGenerationRecord;
     if (active(record.status) && !this.controllers.has(id)) {
-      record.status = 'INTERRUPTED'; record.phase = 'INTERRUPTED'; record.message = '服务已重启，未取得完整生成结果；可重新生成';
-      record.ended_at = new Date().toISOString(); this.write(record);
+      if (record.owner_host === os.hostname() && Number.isInteger(record.owner_pid) && record.owner_pid! > 0) {
+        try { process.kill(record.owner_pid!, 0); return record; }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ESRCH') {
+            record.status = 'INTERRUPTED'; record.phase = 'INTERRUPTED'; record.message = '原生成进程已退出，未取得完整结果，可以重新生成。';
+            record.ended_at = new Date().toISOString(); this.write(record); return record;
+          }
+        }
+      }
+      return { ...record, status: 'UNKNOWN', phase: 'UNKNOWN', message: '无法确认原模型请求是否仍在运行，请核对原进程；系统不会自动重复调用。' };
     }
     return record;
   }
   cancel(projectId: string, id: string): ValidationGenerationRecord {
     const record = this.records.get(id) ?? this.get(projectId, id), controller = this.controllers.get(id);
+    if (active(record.status) && !controller) throw new ApiError(409, 'GENERATION_OWNER_UNAVAILABLE', '原生成请求由另一进程持有或状态未知，请核对原进程后取消。');
     if (active(record.status) && controller) { controller.abort(new Error('用户取消生成')); record.status = 'CANCELLING'; record.message = '正在停止模型请求'; this.write(record); }
     return record;
   }

@@ -19,6 +19,7 @@ import type { ExecutionMachineSummary } from '../../src/contracts/execution-mach
 import { TestingWorkspace } from './testing/TestingWorkspace';
 import type { CandidateTestingContext } from './SourceOptimizationWorkbench';
 import { PrecisionLocal } from './PrecisionLocal';
+import { PrecisionWorkView } from './testing/PrecisionWorkView';
 
 const menus = [{ id: 'overview', title: '项目概览', icon: 'home' }, { id: 'tasks', title: '优化任务', icon: 'tasks' }, { id: 'testing', title: '测试任务', icon: 'check' }, { id: 'precision', title: '精度对比', icon: 'check' }, { id: 'analysis', title: '实验分析', icon: 'chart' }, { id: 'reports', title: '优化报告', icon: 'report' }, { id: 'settings', title: '模型与机器', icon: 'server' }, { id: 'machines', title: '执行机器', icon: 'server' }];
 const statusFilters: WorkflowStatusFilter[] = ['all', 'running', 'review', 'success', 'delivered', 'failed', 'blocked', 'cancelled', 'unverified'];
@@ -31,7 +32,7 @@ const route = () => {
   const preparation: TaskPreparationContext | null = page === 'task-setup' ? { projectId: params.get('project') ?? '', functionName: params.get('function') ?? '',
     sourceBranch: params.get('source_branch') ?? '', machineId: params.get('machine') ?? '', returnTo: params.get('return') === 'testing' ? 'testing' : params.get('return') === 'task' ? 'task' : 'overview',
     ...(params.get('test_return')?.startsWith('/testing/new') ? { returnPath: params.get('test_return')! } : {}) } : null;
-  return { page, preparation, testingTask: page === 'testing' ? decodeURIComponent(segment) : '', testingAssetId: page === 'testing' ? params.get('asset') ?? '' : '', workflow: ['tasks', 'analysis', 'reports'].includes(page) ? decodeURIComponent(segment) : '', status: requestedStatus && statusFilters.includes(requestedStatus) ? requestedStatus : 'all' as WorkflowStatusFilter };
+  return { page, preparation, precisionWork: page === 'precision' ? segment : '', testingTask: page === 'testing' ? decodeURIComponent(segment) : '', testingAssetId: page === 'testing' ? params.get('asset') ?? '' : '', workflow: ['tasks', 'analysis', 'reports'].includes(page) ? decodeURIComponent(segment) : '', status: requestedStatus && statusFilters.includes(requestedStatus) ? requestedStatus : 'all' as WorkflowStatusFilter };
 };
 
 export function App() {
@@ -131,9 +132,10 @@ export function App() {
       try { await api.health(AbortSignal.timeout(3000)); if (active) setOwnershipProblem(''); }
       catch (error) {
         const code = (error as { code?: string }).code;
-        if (active) setOwnershipProblem(code === 'CONTROL_LEASE_LOST'
-          ? '当前后台已失去执行权，新请求受阻止；在途 Agent 或 Runner 可能继续。请维护者停止旧后台继续写入，并按原任务 ID 核对。'
-          : '暂时无法确认后台执行权。请维护者检查数据库与后台进程；在途 Agent 或 Runner 可能仍在运行，需核对原任务。');
+        if (!active) return;
+        if (code === 'CONTROL_LEASE_LOST') setOwnershipProblem('当前后台已失去执行权，新请求受阻止；在途 Agent 或 Runner 可能继续。请维护者停止旧后台继续写入，并按原任务 ID 核对。');
+        else if (code === 'CONTROL_LEASE_UNKNOWN') setOwnershipProblem('暂时无法确认后台执行权。请维护者检查数据库与后台进程；在途 Agent 或 Runner 可能仍在运行，需核对原任务。');
+        else setOwnershipProblem('');
       } finally { checking = false; }
     };
     void inspect(); const timer = setInterval(() => void inspect(), 2500);
@@ -218,7 +220,9 @@ export function App() {
       <main id="main-content" tabIndex={-1}>
         {!online && <div className="connection-banner" role="alert"><Icon name="server" size={18} /><span>与服务器的连接已中断，正在自动重连。下方保留上次同步的记录。</span><button onClick={() => void refresh()}>立即重连</button></div>}
         {online && ownershipProblem && <div className="connection-banner" role="alert"><Icon name="server" size={18} /><span>{ownershipProblem}</span></div>}
-        {!hasLoaded ? <div className="loading" role="status">{online ? '正在读取项目与任务…' : '未能读取工作台数据，请检查服务并重新连接。'}</div> : active === 'precision' ? <PrecisionLocal projects={projects} projectId={project?.project_id} /> : active === 'testing' ? <TestingWorkspace taskId={currentRoute.testingTask} initialAssetId={currentRoute.testingAssetId} projects={projects} projectId={project?.project_id}
+        {!hasLoaded ? <div className="loading" role="status">{online ? '正在读取项目与任务…' : '未能读取工作台数据，请检查服务并重新连接。'}</div> : active === 'precision' && currentRoute.precisionWork ? <PrecisionWorkView key={currentRoute.precisionWork} id={currentRoute.precisionWork} baselineOnly /> : active === 'precision' ? <PrecisionLocal projects={projects} projectId={project?.project_id}
+          projectsChanged={async () => { const result = await api.listProjects(); setProjects(result.projects); return result.projects; }}
+          projectSelected={id => { setProjectId(id); localStorage.setItem('corepilot-project', id); setResponse(null); }} /> : active === 'testing' ? <TestingWorkspace taskId={currentRoute.testingTask} initialAssetId={currentRoute.testingAssetId} projects={projects} projectId={project?.project_id}
           navigate={(id, query) => { location.hash = '/testing' + (id ? '/' + encodeURIComponent(id) : '') + (query ? '?' + query : ''); }} notify={notify} prepare={(id, functionName) => {
             const target = projects.find(item => item.project_id === id); if (!target) return;
             setProjectId(id); localStorage.setItem('corepilot-project', id);
@@ -229,7 +233,7 @@ export function App() {
           currentRoute.workflow && !selected ? <Empty title={reportError ? '任务暂时无法打开' : '正在读取任务…'} description={reportError || '正在从服务器读取任务与实验记录。'} action={reportError ? <button onClick={() => setReportRetry(n => n + 1)}>重新读取任务</button> : undefined} /> :
           selected && currentRoute.workflow ? <>{reportError && <div className="report-retry"><Feedback text={`实验报告暂时无法读取：${reportError}`} bad /><button onClick={() => setReportRetry(n => n + 1)}>重新读取报告</button></div>}<Workbench key={selected.workflow_id} projectId={projects.find(item => item.config_path === selected.config_path)?.project_id} workflow={selected} response={matchingResponse} page={active} attached={activeIds === null ? undefined : activeIds.includes(selected.workflow_id)} notify={notify} refresh={() => void refresh()} navigatePage={page => navigate(page, selected.workflow_id, currentRoute.status)} backToList={() => navigate(active, '', currentRoute.status)} testCandidate={openCandidateTest} /></> :
           active === 'overview' ? project ? <ProjectOverview key={project.project_id} project={project} workflows={visible} activeIds={activeIds} navigate={navigate} create={() => void startRun()} check={() => void checkProject()} discover={() => void discover()} busy={busy} checkResult={check} checkError={checkError} catalog={catalog} hasUnsavedConfig={hasUnsavedProjectConfig} contextSaved={contextSaved} prepare={openTaskPreparation} /> : <Empty title="从一个项目开始" description="添加源码项目，选择模型和机器，再准备构建与测试方案。已有 CLI 配置可以直接复用。" action={<button className="primary" onClick={() => setModal('project')}><Icon name="plus" size={17} />添加第一个项目</button>} /> : <>
-            <PageHeading title={title} subtitle={active === 'analysis' ? '按任务查看候选、正确性、性能和原始样本。' : active === 'reports' ? '打开任务报告，核对适用范围并下载 Markdown 或 JSON。' : '按状态、函数和分支筛选任务，查看每一步的真实记录。'} action={<button className="primary" onClick={() => void startRun()}><Icon name="plus" size={17} />创建优化任务</button>} />
+            <PageHeading title={title} subtitle={active === 'analysis' ? '按任务查看候选、正确性、性能和原始样本。' : active === 'reports' ? '打开任务报告，核对适用范围并下载 Markdown 或 JSON。' : undefined} action={<button className="primary" onClick={() => void startRun()}><Icon name="plus" size={17} />创建优化任务</button>} />
             {active === 'analysis' && <div className="metrics section-metrics"><Metric title="已有首轮实验" value={visible.filter(w => !!w.experiment_id).length} /><Metric title="已有独立复验" value={visible.filter(w => !!w.revalidation_experiment_id).length} /><Metric title="验证受阻" value={visible.filter(w => w.status === 'VALIDATION_BLOCKED').length} /></div>}
             {active === 'reports' && <div className="metrics section-metrics"><Metric title="可查看任务报告" value={visible.length} /><Metric title="已生成报告文件" value={visible.filter(w => !!w.report_files).length} /><Metric title="待人工审阅" value={visible.filter(w => w.status === 'WAITING_APPROVAL').length} /></div>}
             <WorkflowList key={project?.project_id + active} workflows={visible} mode={active === 'analysis' ? 'analysis' : active === 'reports' ? 'reports' : 'tasks'} status={currentRoute.status} activeIds={activeIds} onStatusChange={status => navigate(active, '', status)} open={id => { setResponse(null); navigate(active, id, currentRoute.status); }} />
@@ -249,4 +253,4 @@ export function App() {
   </div>;
 }
 
-function PageHeading({ title, subtitle, action }: { title: string; subtitle: string; action?: React.ReactNode }) { return <div className="page-heading"><div><h1>{title}</h1><p>{subtitle}</p></div>{action}</div>; }
+function PageHeading({ title, subtitle, action }: { title: string; subtitle?: string; action?: React.ReactNode }) { return <div className="page-heading"><div><h1>{title}</h1>{subtitle && <p>{subtitle}</p>}</div>{action}</div>; }

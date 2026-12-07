@@ -166,7 +166,8 @@ test('AI returns an editable validation proposal without saving or granting qual
     assert.equal(editable.candidate_artifact, before.candidate_artifact);
     assert.equal(editable.supporting_files[0].path, 'support/reference.c');
     const prompt = JSON.stringify(fixture.modelRequests.validationBodies[0]);
-    assert.match(prompt, /USER-OWNED/);
+    assert.match(prompt, /Existing cases/);
+    assert.match(prompt, /do not weaken them/);
     assert.match(prompt, /inner_iterations/);
     assert.equal((fixture.modelRequests.validationBodies[0] as { tool_choice: string }).tool_choice, 'required');
     await assert.rejects(api.projectAction(project.project_id, endpoint + '/generate', { scope: 'performance' }), /先准备并保存比较基线/);

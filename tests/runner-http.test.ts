@@ -18,14 +18,196 @@ import { evaluatorBundleSha256, loadFormalEvaluatorBundle } from '../src/evaluat
 import { createFormalEvaluatorSteps } from '../src/evaluator/formal-plan.js';
 import { parseValidationQuality, validationQualityResult } from '../src/evaluator/validation-quality.js';
 import { createFormalEvaluatorFixture } from './formal-evaluator-fixture.js';
-import { fakeEnforcedResourceRunner } from './formal-resource-fixture.js';
+import { fakeEnforcedResourceRunner, fixtureResourceContext } from './formal-resource-fixture.js';
 import { buildSshCommandArgs, serializeRemoteArgv } from '../src/testpack/remote-transport.js';
 import { runValidationCommand } from '../src/workspace/validation-runner.js';
 import { exportGitSourceArchive } from '../src/workspace/git-source-archive.js';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { sourceTreeSha256Async } from '../src/core/source-identity.js';
+import { VALIDATION_PYTHON_HARNESS } from '../src/application/validation-python-harness.js';
+import { stageContentTreeViaRunner } from '../src/workspace/runner-content-staging.js';
 
 const TOKEN = 'runner-test-token-not-a-secret';
+
+test('testing assets and pinned library files stage through Runner RPC without SSH', async () => {
+  const item = await harness();
+  try {
+    const local = path.join(item.root, 'local-assets');
+    fs.mkdirSync(path.join(local, 'include'), { recursive: true });
+    fs.writeFileSync(path.join(local, 'manifest.json'), '{"version":1}\n');
+    fs.writeFileSync(path.join(local, 'include', 'api.h'), 'int api(void);\n');
+    const remote = path.join(item.root, 'run', 'development', 'assets', 'source').replaceAll('\\', '/');
+    const staged = await stageContentTreeViaRunner({ localRoot: local, remoteRoot: remote, runner: item.client });
+    assert.equal(staged.content_sha256, sourceTreeSha256(local));
+    assert.equal(fs.readFileSync(path.join(staged.remote_root, 'include', 'api.h'), 'utf8'), 'int api(void);\n');
+
+    const pinned = path.join(item.root, 'local-bundle');
+    fs.mkdirSync(path.join(pinned, 'lib'), { recursive: true });
+    const library = Buffer.from('library and dependency bytes');
+    fs.writeFileSync(path.join(pinned, 'lib', 'libfixture.so'), library);
+    const file = { path: 'lib/libfixture.so', bytes: library.length, sha256: createHash('sha256').update(library).digest('hex') };
+    const bundleRoot = path.join(item.root, 'run', 'subjects', 'baseline', 'source').replaceAll('\\', '/');
+    await stageContentTreeViaRunner({ localRoot: pinned, remoteRoot: bundleRoot, runner: item.client, files: [file] });
+    assert.deepEqual(fs.readFileSync(path.join(bundleRoot, 'lib', 'libfixture.so')), library);
+    await assert.rejects(stageContentTreeViaRunner({ localRoot: pinned,
+      remoteRoot: path.join(item.root, 'run', 'subjects', 'changed', 'source').replaceAll('\\', '/'),
+      runner: item.client, files: [{ ...file, sha256: '0'.repeat(64) }] }), /内容已变化/);
+  } finally { await item.server.close(); fs.rmSync(item.root, { recursive: true, force: true }); }
+});
+
+test('Runner serves only recorded precision files and the client verifies their complete bytes', async () => {
+  const item = await harness();
+  try {
+    const raw = Buffer.alloc(200_000, 7), digest = createHash('sha256').update(raw).digest('hex');
+    const diagnosticBytes = Buffer.from(JSON.stringify({ actual_values: [1, 2], reference_values: [1, 2] }));
+    const diagnosticDigest = createHash('sha256').update(diagnosticBytes).digest('hex');
+    const runRoot = path.join(item.root, 'run'), directory = path.join(runRoot, 'development', 'runtime', 'precision-captures');
+    fs.mkdirSync(directory, { recursive: true }); fs.writeFileSync(path.join(directory, `${digest}.bin`), raw);
+    fs.writeFileSync(path.join(directory, `${diagnosticDigest}.bin`), diagnosticBytes);
+    const capture = { name: 'y', dtype: 'f32', byte_order: 'little', size: raw.length, sha256: digest, file_sha256: digest };
+    const observation = { kind: 'CORRECTNESS_CASE', role: 'CANDIDATE', subject_id: 'case', sample_index: null, value: 'PASS', unit: null, validity: 'VALID',
+      domain_payload: { precision_call: { input_buffers: [], output_buffers: [capture] }, diagnostics: { full_record_file:
+        { sha256: diagnosticDigest, file_sha256: diagnosticDigest, size: diagnosticBytes.length, format: 'json-utf8' } } } };
+    const run = plan(item.root, 'capture:recorded', `console.log(${JSON.stringify('COREPILOT_MEASUREMENT ' + JSON.stringify(observation))})`, { measurements: true });
+    run.output_directory = path.join(runRoot, 'logs'); run.experiment.declared_context = { classification: 'INDEPENDENT_TEST' };
+    const capabilities = (await item.client.probe()).health.capabilities;
+    assert.equal(capabilities?.precision_capture_files_v1, 1);
+    assert.equal(capabilities?.input_preflight_resources_v1, 1);
+    await item.client.submitExperiment(run); await waitForStatus(item.client, run.experiment.experiment_id, ['SUCCEEDED']);
+    const target = path.join(item.root, 'download', 'capture.bin');
+    await item.client.downloadPrecisionCapture(run.experiment.experiment_id, digest, raw.length, target);
+    assert.deepEqual(fs.readFileSync(target), raw);
+    const diagnosticsTarget = path.join(item.root, 'download', 'diagnostics.json');
+    await item.client.downloadPrecisionCapture(run.experiment.experiment_id, diagnosticDigest, diagnosticBytes.length, diagnosticsTarget);
+    assert.deepEqual(fs.readFileSync(diagnosticsTarget), diagnosticBytes);
+    await assert.rejects(item.client.downloadPrecisionCapture(run.experiment.experiment_id, '0'.repeat(64), raw.length, path.join(item.root, 'missing.bin')));
+    fs.writeFileSync(path.join(directory, `${digest}.bin`), Buffer.alloc(raw.length, 8));
+    await assert.rejects(item.client.downloadPrecisionCapture(run.experiment.experiment_id, digest, raw.length, path.join(item.root, 'changed.bin')), /SHA-256 mismatch/);
+    assert.equal(fs.existsSync(path.join(item.root, 'changed.bin')), false);
+  } finally { await item.server.close(); fs.rmSync(item.root, { recursive: true, force: true }); }
+});
+
+test('Runner executes both real fixture libraries through the generated adapter', async t => {
+  const python = process.platform === 'win32' ? 'python' : 'python3';
+  if (spawnSync(python, ['--version'], { windowsHide: true }).status !== 0 || spawnSync('gcc', ['--version'], { windowsHide: true }).status !== 0) return t.skip('Python or C compiler unavailable');
+  const item = await harness();
+  try {
+    const root = item.root, support = path.join(root, 'support');
+    fs.mkdirSync(support); fs.mkdirSync(path.join(root, 'correctness'));
+    fs.writeFileSync(path.join(support, 'corepilot_test.py'), VALIDATION_PYTHON_HARNESS);
+    fs.writeFileSync(path.join(root, 'test-plan.json'), JSON.stringify({ candidate_api: 'unused', baseline_api: 'unused' }));
+    fs.writeFileSync(path.join(root, 'manifest.json'), JSON.stringify({ correctness: { tolerance: {} } }));
+    fs.writeFileSync(path.join(root, 'correctness', 'cases.json'), JSON.stringify({ cases: [{ case_id: 'fixed', parameters: { n: 4 } }] }));
+    const script = path.join(support, 'test.py');
+    fs.writeFileSync(script, `import os\nfrom corepilot_test import TestContext\nc=TestContext.for_correctness(__file__)\nl=c.load_library()\na=c.plan['baseline_api'] if c.role=='BASELINE' else c.plan['candidate_api']\nv=l[a]()\nc.emit_correctness(v==9, {'actual':v,'pid':os.getpid()})\n`);
+    const run = plan(root, 'independent:loaded-pair', '');
+    run.experiment.declared_context = { classification: 'INDEPENDENT_TEST' };
+    run.steps = (['CANDIDATE', 'BASELINE'] as const).map((role, index) => {
+      const api = index ? 'other_symbol' : 'candidate_symbol', source = path.join(root, role + '.c');
+      const artifact = path.join(root, role + (process.platform === 'win32' ? '.dll' : '.so'));
+      fs.writeFileSync(source, `#if defined(_WIN32)\n__declspec(dllexport)\n#endif\nint ${api}(void){return ${index ? 9 : 7};}\n`);
+      const compiled = spawnSync('gcc', ['-shared', '-fPIC', '-o', artifact, source], { encoding: 'utf8', windowsHide: true });
+      assert.equal(compiled.status, 0, compiled.stderr);
+      return { step: 'CORRECTNESS' as const, independent_correctness: true as const,
+        command: { executable: python, args: [script, 'fixed', artifact, '1', root], cwd: root, timeout_ms: 5000,
+          environment: { COREPILOT_TEST_ASSETS_ROOT: root, COREPILOT_TEST_SEED: '5', COREPILOT_INNER_ITERATIONS: '1', COREPILOT_TIMING_SCOPE: 'kernel',
+            COREPILOT_CORRECTNESS_ROLE: role, COREPILOT_CANDIDATE_API: 'candidate_symbol', COREPILOT_BASELINE_API: 'other_symbol' } },
+        formal_context: { phase: 'CORRECTNESS_CASE' as const, subject_id: 'fixed', role, iteration_index: null, parameters: { n: 4 },
+          artifact: { artifact_id: role, path: artifact, sha256: createHash('sha256').update(fs.readFileSync(artifact)).digest('hex') }, resources: { threads: 1, cpu_set: '0', numa_node: 0 } } };
+    });
+    await item.client.submitExperiment(run);
+    assert.equal((await waitForStatus(item.client, run.experiment.experiment_id, ['FAILED'])).failure_category, 'CORRECTNESS_FAILURE');
+    const rows = (await item.client.getMeasurements(run.experiment.experiment_id)).measurements;
+    assert.equal(rows.length, 2);
+    for (const row of rows) {
+      const baseline = row.role === 'BASELINE';
+      assert.equal((row.domain_payload.diagnostics as { actual: number }).actual, baseline ? 9 : 7);
+      assert.equal(row.value, baseline ? 'PASS' : 'FAIL');
+      assert.equal((row.domain_payload.symbol_resolution as { api: string }).api, baseline ? 'other_symbol' : 'candidate_symbol');
+      assert.ok(row.domain_payload.runner_artifact_path_check);
+    }
+    assert.notEqual((rows[0].domain_payload.diagnostics as { pid: number }).pid, (rows[1].domain_payload.diagnostics as { pid: number }).pid);
+  } finally { await item.server.close(); fs.rmSync(item.root, { recursive: true, force: true }); }
+});
+
+for (const affected of ['CANDIDATE', 'BASELINE'] as const) test(`SIGILL on ${affected} preserves healthy cases and stops later commands for the affected side`, async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-sigill-'));
+  const store = new SqliteRunnerStore(path.join(root, 'runner.sqlite'));
+  const executor = new ExperimentExecutor(store, { workspaceRoot: root, resourceEnforcement: 'REQUIRED',
+    formalResourceCommandRunner: async (command, resources) => {
+      const [role, caseId, artifact, digest] = command.args;
+      const crashed = role === affected;
+      const observation = { kind: 'CORRECTNESS_CASE', role, subject_id: caseId, sample_index: null, value: 'PASS', unit: null,
+        validity: 'VALID', domain_payload: { parameters: {}, artifact_identity: { sha256: digest, input_path: artifact, resolved_symbol_path: artifact },
+          evaluator_binary_identity: { sha256: 'a'.repeat(64) }, diagnostics: { fixture: true } } };
+      const resourceContext = fixtureResourceContext(resources);
+      if (crashed) resourceContext.observed.child_cpu_set = null;
+      return { result: { command: command.executable, args: command.args, cwd: root, timeout_ms: 1000,
+        start_time: '', end_time: '', duration_ms: 1, ok: !crashed, timed_out: false, cancelled: false,
+        // The crashed command even printed a plausible measurement.
+        stdout: 'COREPILOT_MEASUREMENT ' + JSON.stringify(observation), stderr: '',
+        exit_code: !crashed ? 0 : affected === 'BASELINE' ? 132 : null,
+        ...(crashed && affected === 'CANDIDATE' ? { signal: 'SIGILL' } : {}) }, resourceContext };
+    } });
+  executor.initialize();
+  try {
+    const id = 'independent:sigill', run = plan(root, id, '');
+    run.experiment.declared_context = { classification: 'INDEPENDENT_TEST' };
+    run.steps = ['first', 'second'].flatMap(caseId => (['CANDIDATE', 'BASELINE'] as const).map(role => {
+      const artifact = path.join(root, role), digest = createHash('sha256').update(role).digest('hex');
+      fs.writeFileSync(artifact, role);
+      return { step: 'CORRECTNESS' as const, independent_correctness: true as const,
+        command: { executable: 'fixture-command', args: [role, caseId, artifact, digest], cwd: root, timeout_ms: 1000, environment: {} },
+        formal_context: { phase: 'CORRECTNESS_CASE' as const, subject_id: caseId, role, iteration_index: null, parameters: {},
+          artifact: { artifact_id: role, path: artifact, sha256: digest }, resources: { threads: 1, cpu_set: '0', numa_node: 0 } } };
+    }));
+    run.steps.push({ step: 'PERFORMANCE', command: run.steps[0].command });
+    executor.submit(run);
+    for (let i = 0; i < 200 && executor.getExperiment(id)?.status !== 'FAILED'; i++) await new Promise(resolve => setTimeout(resolve, 10));
+    const commands = executor.getCommandExecutions(id)!.command_executions;
+    const crashed = commands.filter(command => command.correctness_subject?.role === affected);
+    assert.equal(commands.length, 3);
+    assert.equal(crashed.length, 1);
+    assert.equal(crashed[0].correctness_subject?.case_id, 'first');
+    assert.equal(crashed[0].signal, affected === 'CANDIDATE' ? 'SIGILL' : undefined);
+    assert.equal(crashed[0].exit_code, affected === 'CANDIDATE' ? null : 132);
+    const failure = executor.getExperiment(id)?.failure;
+    assert.equal(failure?.code, affected === 'CANDIDATE' ? 'ILLEGAL_INSTRUCTION' : 'SUSPECTED_ILLEGAL_INSTRUCTION');
+    assert.equal(failure.command_execution_id, crashed[0].command_execution_id);
+    assert.deepEqual(executor.getMeasurements(id)!.measurements.map(m => [m.role, m.subject_id]).sort(),
+      ['first', 'second'].map(caseId => [affected === 'CANDIDATE' ? 'BASELINE' : 'CANDIDATE', caseId]));
+  } finally { await executor.shutdown(); executor.closeStore(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('independent correctness retains both roles after a reported FAIL and skips performance', async () => {
+  const item = await harness();
+  try {
+    const run = plan(item.root, 'independent:pair', '');
+    run.experiment.declared_context = { classification: 'INDEPENDENT_TEST' };
+    run.steps = (['CANDIDATE', 'BASELINE'] as const).map((role, index) => {
+      const artifact = path.join(item.root, `${role}.bin`);
+      fs.writeFileSync(artifact, role);
+      const digest = createHash('sha256').update(role).digest('hex');
+      const observation = { kind: 'CORRECTNESS_CASE', role, subject_id: 'case', sample_index: null, value: index ? 'PASS' : 'FAIL', unit: null, validity: 'VALID',
+        domain_payload: { parameters: { n: 3 }, artifact_identity: { sha256: digest, input_path: artifact, resolved_symbol_path: artifact },
+          evaluator_binary_identity: { sha256: 'a'.repeat(64) }, diagnostics: { output: index ? 9 : 7 } } };
+      return { step: 'CORRECTNESS' as const, independent_correctness: true as const,
+        command: { executable: process.execPath, args: ['-e', `console.log(${JSON.stringify('COREPILOT_MEASUREMENT ' + JSON.stringify(observation))});${index ? '' : 'process.exit(1)'}`], cwd: item.root, environment: {}, timeout_ms: 5000 },
+        formal_context: { phase: 'CORRECTNESS_CASE' as const, subject_id: 'case', role, iteration_index: null, parameters: { n: 3 },
+          artifact: { artifact_id: role, path: artifact, sha256: digest }, resources: { threads: 1, cpu_set: '0', numa_node: 0 } } };
+    });
+    run.steps.push({ step: 'PERFORMANCE', command: { executable: process.execPath, args: ['-e', "console.log('must not run')"], cwd: item.root, environment: {}, timeout_ms: 5000 } });
+    assert.equal((await item.client.health()).capabilities?.independent_correctness_v1, 1);
+    await item.client.submitExperiment(run);
+    const status = await waitForStatus(item.client, run.experiment.experiment_id, ['FAILED']);
+    assert.equal(status.failure_category, 'CORRECTNESS_FAILURE');
+    const observations = (await item.client.getMeasurements(run.experiment.experiment_id)).measurements;
+    assert.deepEqual(observations.map(row => [row.role, row.value, row.domain_payload.diagnostics]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))), [['BASELINE', 'PASS', { output: 9 }], ['CANDIDATE', 'FAIL', { output: 7 }]]);
+    assert.ok(observations.every(row => row.domain_payload.runner_artifact_path_check));
+    const commands = (await item.client.getCommandExecutions(run.experiment.experiment_id)).command_executions;
+    assert.deepEqual(commands.map(row => row.exit_code).sort(), [0, 1]);
+  } finally { await item.server.close(); fs.rmSync(item.root, { recursive: true, force: true }); }
+});
 
 test('unchanged correctness code executes known-bad implementations; valid FAIL detects a defect, crashes and self-passing tests do not', async () => {
   const item = await harness();

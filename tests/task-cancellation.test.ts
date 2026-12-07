@@ -44,3 +44,26 @@ test('repeated task cancellation remains requested until the runner confirms the
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('lease heartbeat continues while a Runner call is still awaiting completion', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-task-lease-heartbeat-'));
+  const store = new SqliteTaskStore(path.join(root, 'control.sqlite'));
+  let release!: (result: RunResult) => void;
+  const running = new Promise<RunResult>(resolve => { release = resolve; });
+  const host = new TaskHost(store, { tickMs: 5, leaseTtlMs: 200, heartbeatIntervalMs: 30, runnerFactory: () => ({
+    checkAvailability: () => ({ available: true, reason: null }), run: () => running,
+  }) });
+  await host.start();
+  try {
+    const { task } = host.createTask('lease-heartbeat', 'slow', makeTarget('fixture'));
+    for (let i = 0; i < 200 && host.getTask(task.task_id)?.status !== 'RUNNING'; i++) await delay(5);
+    assert.equal(host.getTask(task.task_id)?.status, 'RUNNING');
+    await delay(600);
+    assert.equal(host.executionOwnership(), 'HELD');
+    release({ ok: false, cancelled: true, error: 'cleanup' });
+  } finally {
+    release({ ok: false, cancelled: true, error: 'cleanup' });
+    await host.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

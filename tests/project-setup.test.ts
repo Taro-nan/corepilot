@@ -14,6 +14,144 @@ import { initialOptimizationWorkflowRecord, SqliteOptimizationWorkflowStore } fr
 import { hypothesisProposal } from './hypothesis-fixture.js';
 import { commandBuild } from '../src/config/build-command.js';
 import { startWebFixture, runFixtureCli } from './web-fixture.js';
+import { validationSourceCommit } from '../src/application/validation-generation.js';
+import { precisionBuildToolchainFingerprint } from '../src/application/build-planning-service.js';
+
+test('concurrent matching build planning requests share the active activity', async () => {
+  const f = await startWebFixture();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  try {
+    const project = f.projects.add({ name: 'Concurrent build plans', repository_root: f.repo, config_path: f.configPath, source_branch: 'main' });
+    const machine = f.projects.machines.save({ name: 'fixture machine', runner: { mode: 'rpc', endpoint: 'http://127.0.0.1:9', token: 'fixture-token' },
+      target: { ssh_alias: 'fixture', workspace_root: '/tmp/fixture' } });
+    f.projects.bindMachine(project.project_id, machine.machine_id);
+    let calls = 0;
+    f.projects.buildPlanning.modelOptions = async () => { calls++; await gate; return { recent: null, recommended: null, message: 'fixture' }; };
+    const first = f.projects.buildPlanning.startModelOptions(project, machine.machine_id, 'same', true);
+    const second = f.projects.buildPlanning.startModelOptions(project, machine.machine_id, 'same', true);
+    assert.equal(first.activity_id, second.activity_id);
+    assert.equal(calls, 1);
+    release();
+  } finally { release(); await f.close(); }
+});
+
+test('build planning reuses a matching draft only after checking current toolchain facts', async () => {
+  const f = await startWebFixture({ buildPlanProposal: {
+    command: 'make -j2', cwd: '.', artifact: 'libkernel.so', rationale: 'Fixture build plan.',
+  } });
+  try {
+    const project = f.projects.add({ name: 'Build cache fixture', repository_root: f.repo, config_path: f.configPath, source_branch: 'main' });
+    const build = commandBuild('make -j2', { executable: '', args: [], cwd: '.', environment: {}, timeout_ms: 600000 });
+    const toolchain: RunnerToolchain = { runner_id: 'fixture-runner', checked_at: new Date().toISOString(), architecture: 'aarch64',
+      platform: 'linux', available_parallelism: 2, cpu_count: 2, memory_total_bytes: 8 * 1024 ** 3,
+      tools: { make: { status: 'AVAILABLE', version: '4.0' } } };
+    const base: ProjectBuildOptions = { recent: null, message: null, recommended: {
+      command: 'make -j2', build, machine_id: 'fixture-machine', machine_revision: 1, machine_name: 'fixture',
+      toolchain, inspected_at: new Date().toISOString(), source_commit: null, reasons: [], evidence: [], status: 'NOT_BUILT',
+    } };
+    f.projects.buildPlanning.options = async () => base;
+    assert.equal(f.projects.setup.discovery(project), null);
+    const run = (reuse: boolean) => f.projects.buildPlanning.modelOptions(project, 'fixture-machine', 'same', undefined, undefined, undefined, reuse, 'shared');
+    const first = await run(true);
+    assert.equal(first.recommended?.command, 'make -j2');
+    assert.ok(f.projects.setup.discovery(project)?.build_requirements);
+    const calls = f.modelRequests.inference;
+    const second = await run(true);
+    assert.equal(second.ai?.reused, true);
+    assert.equal(f.modelRequests.inference, calls);
+    toolchain.tools.make.version = '4.1';
+    const changed = await run(true);
+    assert.equal(changed.ai?.reused, undefined);
+    assert.equal(f.modelRequests.inference, calls + 1);
+    const id = '11111111-1111-4111-8111-111111111111';
+    const taskRoot = path.join(f.dataDir, 'testing', 'tasks', id);
+    fs.mkdirSync(taskRoot, { recursive: true });
+    fs.writeFileSync(path.join(taskRoot, 'task.json'), JSON.stringify({
+      task_id: `testing:${id}`, created_at: new Date().toISOString(),
+      input: { candidate: { kind: 'source', project_id: project.project_id } },
+      subjects: { candidate: { source: { commit: validationSourceCommit(project) } } },
+      machine: { machine_id: 'fixture-machine' }, execution: { status: 'FAILED', failure: { message: 'build failed' } },
+    }));
+    fs.writeFileSync(path.join(taskRoot, 'result.json'), JSON.stringify({ commands: [
+      { step: 'BUILD', command: 'make', args: ['-j2'], exit_code: 1, timed_out: false },
+    ], output: { stdout: '', stderr: 'fixture build failure' } }));
+    const afterFailure = await run(true);
+    assert.equal(afterFailure.ai?.reused, undefined);
+    assert.equal(f.modelRequests.inference, calls + 2);
+    await run(false);
+    assert.equal(f.modelRequests.inference, calls + 3);
+    const controller = new AbortController();
+    const phases: string[] = [], observedRequests = new Set<number>();
+    await assert.rejects(f.projects.buildPlanning.modelOptions(project, 'fixture-machine', 'cancel active request',
+      phase => phases.push(phase), undefined, usage => {
+        if (usage.request_count) {
+          observedRequests.add(usage.request_count);
+          controller.abort(new Error('batch paused'));
+        }
+      }, false, 'shared', undefined, controller.signal), /batch paused/);
+    assert.deepEqual([...observedRequests], [1]);
+    assert.ok(!phases.includes('MODEL_SYNTHESIS') && !phases.includes('REVIEW'));
+  } finally { await f.close(); }
+});
+
+test('planning rebuilds from checked preflights, distinguishes historical suggestions and rejects conflicting evidence', async () => {
+  const proposal = { command: 'make new', cwd: '.', artifact: 'libnew.so', rationale: 'New plan' };
+  const f = await startWebFixture({ buildPlanProposal: proposal });
+  try {
+    const project = f.projects.add({ name: 'Build history', repository_root: f.repo, config_path: f.configPath, source_branch: 'main' });
+    const commit = validationSourceCommit(project)!;
+    const build = { command: 'make libs && make netlib && make -C exports so', artifact: 'libexample.so', cwd: '.', timeout_ms: 1800000 };
+    const recommended: NonNullable<ProjectBuildOptions['recommended']> = {
+      command: 'cmake -S . -B build', build: commandBuild('cmake -S . -B build', { executable: '', args: [], cwd: '.', environment: {}, timeout_ms: 60000 }),
+      machine_id: 'fixture-machine', machine_revision: 1, machine_name: 'fixture', source_commit: commit, reasons: [], evidence: [], status: 'NOT_BUILT',
+      inspected_at: '', toolchain: { runner_id: 'runner', checked_at: '', platform: 'linux', architecture: 'arm64', available_parallelism: 4, cpu_count: 4, memory_total_bytes: 4e9, tools: {} },
+    };
+    f.projects.buildPlanning.options = async () => ({ recent: null, message: null, recommended });
+    const id = '11111111-1111-4111-8111-111111111111', taskId = 'testing:' + id, hash = 'a'.repeat(64);
+    const task = { task_id: taskId, created_at: '', execution: { status: 'SUCCEEDED' }, machine: { machine_id: 'fixture-machine', revision: 1, runner_id: 'runner' },
+      input: { mode: 'build', candidate: { kind: 'source', project_id: project.project_id, commit, artifact: build.artifact, build: { command: build.command, cwd: '.', timeout_ms: build.timeout_ms } } },
+      subjects: { candidate: { artifact_sha256: null, artifact_path: '/src/libexample.so', source: { project_id: project.project_id, commit, workspace: '/src', build_root: '/build' } } } };
+    const cmd = { experiment_id: taskId, exit_code: 0, timed_out: false, cancelled: false, stdout_truncated: false };
+    const check = { ...cmd, step: 'EVALUATOR_SETUP', args: ['-e', '-o', 'pipefail', '-c', 'check', 'artifact-check', '/src/libexample.so'],
+      stdout: `Found selected API\n${hash}  /src/libexample.so.1\n` };
+    const result = { task, commands: [{ ...cmd, step: 'BUILD', command: 'make', args: [] }, check] };
+    const root = path.join(f.dataDir, 'testing', 'tasks', id);
+    fs.mkdirSync(root, { recursive: true });
+    fs.writeFileSync(path.join(root, 'task.json'), JSON.stringify(task));
+    const saveResult = () => fs.writeFileSync(path.join(root, 'result.json'), JSON.stringify(result));
+    saveResult();
+    const plan = (attempted: typeof build[] = []) => f.projects.buildPlanning.modelOptions(project, 'fixture-machine', '', undefined, undefined, undefined, false, 'shared', 'configuration', undefined, attempted);
+    const suggested = (await plan()).recommended!;
+    assert.match(suggested.reasons.at(-1)!, /Suggested recipe.*historical/);
+    assert.equal(suggested.build.args.at(-1), build.command);
+    assert.equal(suggested.status, 'NOT_BUILT');
+    const prepId = 'c'.repeat(64), preps = path.join(f.dataDir, 'testing', 'precision-preparations');
+    fs.mkdirSync(preps, { recursive: true });
+    const attempt = { build, task_id: taskId, status: 'SUCCEEDED', toolchain_fingerprint: precisionBuildToolchainFingerprint(recommended) };
+    const prep = { preparation_id: prepId, phase: 'SUCCEEDED', project_id: project.project_id, machine_id: 'fixture-machine', source_commit: commit, configuration_digest: 'configuration', artifact_sha256: hash, attempts: [attempt] };
+    const savePrep = () => fs.writeFileSync(path.join(preps, prepId + '.json'), JSON.stringify(prep));
+    savePrep();
+    assert.match((await plan()).recommended!.reasons.at(-1)!, /Verified build recipe.*matching configuration and toolchain/);
+    assert.equal(f.modelRequests.inference, 0);
+    assert.equal((await plan([build])).recommended?.command, 'make new');
+    recommended.toolchain.cpu_count++;
+    assert.equal((await plan()).recommended?.command, 'make new');
+    recommended.toolchain.cpu_count--;
+    prep.artifact_sha256 = 'f'.repeat(64);
+    savePrep();
+    assert.equal((await plan()).recommended?.command, 'make new');
+    prep.artifact_sha256 = hash;
+    savePrep();
+    check.args[6] = '/src/different.so';
+    saveResult();
+    assert.equal((await plan()).recommended?.command, 'make new');
+    assert.equal(f.modelRequests.inference, 4);
+    proposal.command = 'cmake -S . -B "$COREPILOT_BUILD_ROOT" && cmake --build "$COREPILOT_BUILD_ROOT" && ls -l .corepilot-build/lib';
+    await assert.rejects(plan(), /original CMake build path \.corepilot-build\/lib/);
+    assert.ok(f.modelRequests.inference <= 10, 'repeated invalid proposals should finish without a second planning loop');
+  } finally { await f.close(); }
+});
 
 test('a new library is inspected through the shared API and CLI, persists evidence and generates its own unqualified draft', async () => {
   const f = await startWebFixture();

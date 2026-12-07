@@ -6,6 +6,53 @@ export interface ModelTransport {
   close(): Promise<void>;
 }
 
+/** Also gate SDK retries and tool follow-ups at the actual provider request boundary. */
+export function withModelAbortSignal(fetcher: typeof fetch, owner?: AbortSignal): typeof fetch {
+  if (!owner) return fetcher;
+  return (input, init) => {
+    owner.throwIfAborted();
+    const requestSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    return fetcher(input, { ...init, signal: requestSignal ? AbortSignal.any([owner, requestSignal]) : owner });
+  };
+}
+
+/** Bound silence both before response headers and between streaming response chunks. */
+export function withModelInactivityTimeout(fetcher: typeof fetch, timeoutMs?: number): typeof fetch {
+  if (timeoutMs === undefined || timeoutMs === 0) return fetcher;
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1) throw new Error('model inactivity timeout must be a positive integer');
+  return async (input, init) => {
+    const abort = new AbortController();
+    const signal = init?.signal ? AbortSignal.any([init.signal, abort.signal]) : abort.signal;
+    let timedOut = false, timer: ReturnType<typeof setTimeout> | undefined, reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    const failure = () => new Error(`model response inactive for ${timeoutMs}ms`);
+    const reset = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => { timedOut = true; abort.abort(failure()); void reader?.cancel().catch(() => {}); }, timeoutMs);
+      timer.unref?.();
+    };
+    const clear = () => { if (timer) clearTimeout(timer); timer = undefined; };
+    reset();
+    let response: Response;
+    try { response = await fetcher(input, { ...init, signal }); }
+    catch (error) { clear(); throw timedOut ? failure() : error; }
+    if (!response.body) { clear(); return response; }
+    reader = response.body.getReader();
+    const stream = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        try {
+          if (timedOut) throw failure();
+          const item = await reader!.read();
+          if (timedOut) throw failure();
+          if (item.done) { clear(); controller.close(); return; }
+          reset(); controller.enqueue(item.value);
+        } catch (error) { clear(); controller.error(timedOut ? failure() : error); }
+      },
+      async cancel(reason) { clear(); abort.abort(reason); await reader?.cancel(reason); },
+    });
+    return new Response(stream, { status: response.status, statusText: response.statusText, headers: response.headers });
+  };
+}
+
 /**
  * Create a fetch implementation scoped to model requests.
  *

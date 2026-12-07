@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import { illegalInstructionEvidence } from '../contracts/experiment-failure.js';
 import { observeMeasurementEnvironment } from './measurement-environment.js';
 import { MachineCoordinator } from './machine-coordinator.js';
 import path from 'node:path';
@@ -55,6 +56,7 @@ import {
 } from './resource-enforcement.js';
 
 import { MEASUREMENT_PREFIX, evaluatorCommandEnvironment } from '../evaluator/measurement-protocol.js';
+import { precisionCaptureReferences } from '../contracts/precision-capture.js';
 const TERMINAL_STATUSES = new Set<Experiment['status']>(['SUCCEEDED', 'FAILED', 'CANCELLED']);
 const EXPERIMENT_TYPES = new Set<Experiment['type']>(['FORMAL_EVALUATION', 'REVALIDATION', 'DEVELOPMENT_FEEDBACK']);
 const EXPERIMENT_STEPS = new Set<ExperimentStep>(['BUILD', 'EVALUATOR_SETUP', 'CORRECTNESS', 'PERFORMANCE', 'REVALIDATION']);
@@ -284,6 +286,27 @@ export class ExperimentExecutor {
     this.requireInitialized();
     if (!this.store.getExecution(experimentId)) return null;
     return { experiment_id: experimentId, measurements: this.store.listMeasurements(experimentId) };
+  }
+
+  /** Expose only content referenced by this completed independent test, never arbitrary workspace paths. */
+  getPrecisionCapture(experimentId: string, sha256: string): { filename: string; bytes: number } | null {
+    this.requireInitialized();
+    const record = this.store.getExecution(experimentId);
+    if (!record || !TERMINAL_STATUSES.has(record.experiment.status) || !record.output_directory ||
+        record.experiment.declared_context?.classification !== 'INDEPENDENT_TEST' || !/^[a-f0-9]{64}$/.test(sha256)) return null;
+    const matching = this.store.listMeasurements(experimentId).flatMap(row => precisionCaptureReferences(row.domain_payload)).filter(item => item.sha256 === sha256);
+    if (!matching.length || matching.some(value => value.size !== matching[0].size)) return null;
+    try {
+      const root = fs.realpathSync(this.workspaceRoot);
+      const directory = path.join(path.dirname(record.output_directory), 'development', 'runtime', 'precision-captures');
+      const filename = path.join(directory, `${sha256}.bin`), actual = fs.realpathSync(filename);
+      const relative = path.relative(root, actual);
+      const directoryRelative = path.relative(fs.realpathSync(directory), actual);
+      const stat = fs.lstatSync(filename);
+      if (!relative || relative.startsWith(`..${path.sep}`) || relative === '..' || path.isAbsolute(relative) ||
+          directoryRelative !== `${sha256}.bin` || stat.isSymbolicLink() || !stat.isFile() || stat.size !== matching[0].size) return null;
+      return { filename: actual, bytes: stat.size };
+    } catch { return null; }
   }
 
   getCommandExecutions(experimentId: string): ExperimentCommandsResponse | null {
@@ -549,6 +572,8 @@ export class ExperimentExecutor {
     };
     this.saveExecution(record);
 
+    let independentFailure: RunnerFailure | null = null;
+    const stoppedRoles = new Set<string>();
     try {
       for (const step of record.steps) {
         if (this.shuttingDown) return;
@@ -559,6 +584,9 @@ export class ExperimentExecutor {
           this.confirmCancelled(record);
           return;
         }
+        // Do not start performance measurements after a reported correctness failure.
+        if (independentFailure && step.step === 'PERFORMANCE') break;
+        if (step.independent_correctness && stoppedRoles.has(step.formal_context!.role)) continue;
 
         record.current_step = step.step;
         record.experiment.updated_at = this.timestamp();
@@ -588,16 +616,21 @@ export class ExperimentExecutor {
         if (step.step === 'BUILD') for (const root of roots) if (root.exported) fs.mkdirSync(root.root, { recursive: true });
         const beforeBuild = step.step === 'BUILD' && record.output_directory && record.candidate ? inventoryBuildRoots(roots) : null;
         const output = record.output_directory ? openExecutionOutput(record.output_directory, `${new Date().toISOString()} ${step.step} · ${command.executable} ${command.args.join(' ')}`) : null;
-        try { if (step.formal_context && this.resourceEnforcement === 'REQUIRED') {
-          const constrained = await this.formalResourceCommandRunner(command, step.formal_context.resources, signal);
+        const declaredResources = step.formal_context?.resources ?? step.input_preflight_resources;
+        try { if (declaredResources && this.resourceEnforcement === 'REQUIRED') {
+          const constrained = await this.formalResourceCommandRunner(command, declaredResources, signal);
           result = constrained.result;
           resourceContext = constrained.resourceContext;
           output?.onStdout(result.stdout); output?.onStderr(result.stderr);
         } else {
           result = await runValidationCommand(command, command.cwd, { signal, ...(output ? { onStdout: output.onStdout, onStderr: output.onStderr } : {}) });
-          if (step.formal_context) resourceContext = unenforcedResourceContext(step.formal_context.resources);
+          if (declaredResources) resourceContext = unenforcedResourceContext(declaredResources);
         } } finally { output?.close(); }
-        const execution = this.persistCommand(experimentId, step.step, result, resourceContext, step.diagnostic_probe);
+        const ctx = step.formal_context;
+        const independent = record.experiment.type === 'DEVELOPMENT_FEEDBACK' && record.experiment.declared_context.classification === 'INDEPENDENT_TEST';
+        const subject = independent && !step.diagnostic_probe && ctx?.phase === 'CORRECTNESS_CASE' && formalArtifactDigest
+          ? { role: ctx.role === 'EVALUATOR' ? 'CANDIDATE' as const : ctx.role, case_id: ctx.subject_id, artifact_path: ctx.artifact.path, artifact_sha256: formalArtifactDigest } : undefined;
+        const execution = this.persistCommand(experimentId, step.step, result, resourceContext, step.diagnostic_probe, subject);
         this.requireMachineClaim(experimentId);
         if (result.ok && beforeBuild && record.output_directory && record.candidate) {
           await captureBuildArtifacts(roots, record.output_directory, beforeBuild);
@@ -623,7 +656,20 @@ export class ExperimentExecutor {
           });
           return;
         }
-        if (step.formal_context && this.resourceEnforcement === 'REQUIRED') {
+        const signalEvidence = illegalInstructionEvidence(result);
+        if (subject && signalEvidence) {
+          // A fast crash can precede the resource sampler. Retain its raw context
+          // on the command; only normally completed commands can contribute measurements.
+          stoppedRoles.add(subject.role);
+          const suspected = signalEvidence === 'SHELL_EXIT_132';
+          if (independentFailure?.code !== 'ILLEGAL_INSTRUCTION') independentFailure = {
+            code: suspected ? 'SUSPECTED_ILLEGAL_INSTRUCTION' : 'ILLEGAL_INSTRUCTION', step: step.step, command_execution_id: execution.command_execution_id,
+            message: `${suspected ? 'Possible SIGILL (exit 132)' : 'SIGILL'} · ${subject.role} · ${subject.case_id} · ${commandFailureMessage(result)}`,
+          };
+          if (!step.independent_correctness) { this.fail(record, 'UNKNOWN', independentFailure); return; }
+          continue;
+        }
+        if (declaredResources && this.resourceEnforcement === 'REQUIRED') {
           const missingFields = missingResourceContextFields(resourceContext);
           if (missingFields.length > 0) {
             this.fail(record, 'RESOURCE_UNAVAILABLE', {
@@ -638,8 +684,10 @@ export class ExperimentExecutor {
           }
         }
         if (resourceContext) {
-          mergeResourceContext(record, resourceContext);
-          this.saveExecution(record);
+          if (step.formal_context) {
+            mergeResourceContext(record, resourceContext);
+            this.saveExecution(record);
+          }
           if (this.resourceEnforcement === 'REQUIRED' && resourceContext.validity !== 'VALID') {
             this.fail(record, 'RESOURCE_UNAVAILABLE', {
               code: 'RESOURCE_CONSTRAINT_UNSATISFIED',
@@ -691,6 +739,7 @@ export class ExperimentExecutor {
           });
           return;
         }
+        let independentReportedFail = false;
         if (step.measurements_from_stdout || step.formal_context) {
           try {
             const observations = parseMeasurementOutput(result.stdout, measurementPrefix + ' ');
@@ -706,13 +755,15 @@ export class ExperimentExecutor {
                   command_execution_id: execution.command_execution_id } } : observation));
             }
             if (!step.diagnostic_probe && step.formal_context?.phase === 'CORRECTNESS_CASE' && formalObservations.some((item) => item.value === 'FAIL')) {
-              this.fail(record, 'CORRECTNESS_FAILURE', {
+              const failure: RunnerFailure = {
                 code: 'CANDIDATE_CORRECTNESS_FAILED',
                 message: `formal correctness case '${step.formal_context.subject_id}' reported FAIL`,
                 step: step.step,
                 command_execution_id: execution.command_execution_id,
-              });
-              return;
+              };
+              if (!step.independent_correctness) { this.fail(record, 'CORRECTNESS_FAILURE', failure); return; }
+              independentFailure ??= failure;
+              independentReportedFail = true;
             }
           } catch (error) {
             const contractError = error instanceof MeasurementContractError ? error : null;
@@ -726,7 +777,7 @@ export class ExperimentExecutor {
             return;
           }
         }
-        if (!result.ok) {
+        if (!result.ok && !independentReportedFail) {
           this.fail(record, step.formal_context ? 'EVALUATOR_FAILURE' : failureCategory(step.step, result), {
             code: 'COMMAND_FAILED',
             message: commandFailureMessage(result),
@@ -740,6 +791,7 @@ export class ExperimentExecutor {
       record = this.store.getExecution(experimentId);
       if (!record || record.experiment.status !== 'RUNNING' || this.shuttingDown) return;
       this.requireMachineClaim(experimentId);
+      if (independentFailure) { this.fail(record, independentFailure.code === 'CANDIDATE_CORRECTNESS_FAILED' ? 'CORRECTNESS_FAILURE' : 'UNKNOWN', independentFailure); return; }
       if (record.evaluator) {
         try {
           formalBundle = verifyPinnedEvaluator(record.evaluator);
@@ -790,6 +842,7 @@ export class ExperimentExecutor {
     result: CommandRunResult,
     resourceContext: FormalResourceContext | null = null,
     diagnosticProbe?: ExperimentExecutionStep['diagnostic_probe'],
+    subject?: CommandExecution['correctness_subject'],
   ): CommandExecution {
     const record = this.store.getExecution(experimentId);
     const execution: CommandExecution = {
@@ -811,6 +864,8 @@ export class ExperimentExecutor {
       end_time: result.end_time,
       duration_ms: result.duration_ms,
       exit_code: result.exit_code,
+      ...(result.signal ? { signal: result.signal } : {}),
+      ...(subject ? { correctness_subject: subject } : {}),
       stdout: result.stdout,
       ...(result.stdout_truncated !== undefined ? { stdout_truncated: result.stdout_truncated } : {}),
       stderr: result.stderr,
@@ -1209,6 +1264,19 @@ function parseStep(
     throw new RunnerPlanError(`steps[${index}].measurements_from_stdout must be boolean`);
   }
   const formalContext = input.formal_context === undefined ? undefined : parseFormalContext(input.formal_context, index, workspaceRoot);
+  const preflightResources = input.input_preflight_resources === undefined ? undefined
+    : parseDeclaredResources(input.input_preflight_resources, `steps[${index}].input_preflight_resources`);
+  if (preflightResources && (experiment.type !== 'DEVELOPMENT_FEEDBACK' ||
+      experiment.declared_context.classification !== 'INDEPENDENT_TEST' || input.step !== 'EVALUATOR_SETUP' ||
+      formalContext || input.measurements_from_stdout === true || input.diagnostic_probe !== undefined || input.independent_correctness !== undefined)) {
+    throw new RunnerPlanError('input preflight resources are only allowed on independent setup steps without measurements');
+  }
+  if (input.independent_correctness !== undefined && (input.independent_correctness !== true ||
+      experiment.type !== 'DEVELOPMENT_FEEDBACK' || experiment.declared_context.classification !== 'INDEPENDENT_TEST' ||
+      input.step !== 'CORRECTNESS' || formalContext?.phase !== 'CORRECTNESS_CASE' ||
+      !['CANDIDATE', 'BASELINE'].includes(formalContext.role))) {
+    throw new RunnerPlanError('independent_correctness is only allowed for role-specific independent correctness steps');
+  }
   let probe: ExperimentExecutionStep['diagnostic_probe'];
   if (input.diagnostic_probe !== undefined) {
     const data = requireRecord(input.diagnostic_probe, 'diagnostic_probe');
@@ -1223,6 +1291,8 @@ function parseStep(
     ...(executionDomain ? { execution_domain: executionDomain } : {}),
     ...(input.measurements_from_stdout === true ? { measurements_from_stdout: true } : {}),
     ...(formalContext ? { formal_context: formalContext } : {}),
+    ...(preflightResources ? { input_preflight_resources: preflightResources } : {}),
+    ...(input.independent_correctness === true ? { independent_correctness: true } : {}),
     ...(probe ? { diagnostic_probe: probe } : {}),
   };
 }
@@ -1241,7 +1311,7 @@ function parseFormalContext(value: unknown, index: number, workspaceRoot: string
   if (!Object.values(parameters).every((item) => ['string', 'number', 'boolean'].includes(typeof item) && (typeof item !== 'number' || Number.isFinite(item)))) {
     throw new RunnerPlanError(`steps[${index}].formal_context.parameters values must be finite scalars`);
   }
-  const resources = requireRecord(raw.resources, `steps[${index}].formal_context.resources`);
+  const resources = parseDeclaredResources(raw.resources, `steps[${index}].formal_context.resources`);
   const artifact = requireRecord(raw.artifact, `steps[${index}].formal_context.artifact`);
   if (typeof artifact.artifact_id !== 'string' || artifact.artifact_id.trim() === '') throw new RunnerPlanError(`steps[${index}].formal_context.artifact.artifact_id must be non-empty`);
   if (typeof artifact.path !== 'string' || !path.isAbsolute(artifact.path)) throw new RunnerPlanError(`steps[${index}].formal_context.artifact.path must be absolute`);
@@ -1259,10 +1329,6 @@ function parseFormalContext(value: unknown, index: number, workspaceRoot: string
   if (dependencies && new Set(dependencies.map(item => path.resolve(item.path))).size !== dependencies.length) {
     throw new RunnerPlanError(`steps[${index}].formal_context.artifact.dependencies contains duplicate paths`);
   }
-  if (!Number.isInteger(resources.threads) || (resources.threads as number) < 1) throw new RunnerPlanError(`steps[${index}].formal_context.resources.threads must be positive`);
-  if (typeof resources.cpu_set !== 'string' || resources.cpu_set.trim() === '') throw new RunnerPlanError(`steps[${index}].formal_context.resources.cpu_set must be non-empty`);
-  if (!Number.isInteger(resources.numa_node) || (resources.numa_node as number) < 0) throw new RunnerPlanError(`steps[${index}].formal_context.resources.numa_node must be non-negative`);
-  if (resources.omp_proc_bind !== undefined && !['close', 'spread'].includes(String(resources.omp_proc_bind))) throw new RunnerPlanError('invalid OpenMP thread placement');
   return {
     phase: raw.phase,
     subject_id: raw.subject_id,
@@ -1275,13 +1341,18 @@ function parseFormalContext(value: unknown, index: number, workspaceRoot: string
       sha256: typeof artifact.sha256 === 'string' ? artifact.sha256.toLowerCase() : null,
       ...(dependencies ? { dependencies: dependencies.map(item => ({ path: path.resolve(item.path), sha256: item.sha256.toLowerCase() })) } : {}),
     },
-    resources: {
-      threads: resources.threads as number,
-      cpu_set: resources.cpu_set,
-      numa_node: resources.numa_node as number,
-      ...(resources.omp_proc_bind ? { omp_proc_bind: resources.omp_proc_bind as 'close' | 'spread' } : {}),
-    },
+    resources,
   };
+}
+
+function parseDeclaredResources(value: unknown, label: string): FormalExecutionContext['resources'] {
+  const resources = requireRecord(value, label);
+  if (!Number.isInteger(resources.threads) || (resources.threads as number) < 1) throw new RunnerPlanError(`${label}.threads must be positive`);
+  if (typeof resources.cpu_set !== 'string' || resources.cpu_set.trim() === '') throw new RunnerPlanError(`${label}.cpu_set must be non-empty`);
+  if (!Number.isInteger(resources.numa_node) || (resources.numa_node as number) < 0) throw new RunnerPlanError(`${label}.numa_node must be non-negative`);
+  if (resources.omp_proc_bind !== undefined && !['close', 'spread'].includes(String(resources.omp_proc_bind))) throw new RunnerPlanError('invalid OpenMP thread placement');
+  return { threads: resources.threads as number, cpu_set: resources.cpu_set, numa_node: resources.numa_node as number,
+    ...(resources.omp_proc_bind ? { omp_proc_bind: resources.omp_proc_bind as 'close' | 'spread' } : {}) };
 }
 
 function validateRevalidationSteps(steps: readonly ExperimentExecutionStep[], evaluator: StagedEvaluatorIdentity, bundle: LoadedFormalEvaluatorBundle): void {
@@ -1525,20 +1596,20 @@ function parseObservation(value: unknown): MeasurementObservation {
 }
 
 function applyDeclaredResources(step: ExperimentExecutionStep, mode: ResourceEnforcementMode): ValidationCommand {
-  const context = step.formal_context;
-  if (!context) return step.command;
+  const resources = step.formal_context?.resources ?? step.input_preflight_resources;
+  if (!resources) return step.command;
   return {
     ...step.command,
     environment: {
       ...step.command.environment,
-      OMP_NUM_THREADS: String(context.resources.threads),
-      OPENBLAS_NUM_THREADS: String(context.resources.threads),
-      GOTO_NUM_THREADS: String(context.resources.threads),
+      OMP_NUM_THREADS: String(resources.threads),
+      OPENBLAS_NUM_THREADS: String(resources.threads),
+      GOTO_NUM_THREADS: String(resources.threads),
       OMP_DYNAMIC: 'FALSE',
       OMP_PLACES: step.command.environment.OMP_PLACES ?? 'cores',
-      OMP_PROC_BIND: context.resources.omp_proc_bind ?? step.command.environment.OMP_PROC_BIND ?? 'spread',
-      COREPILOT_DECLARED_CPU_SET: context.resources.cpu_set,
-      COREPILOT_DECLARED_NUMA_NODE: String(context.resources.numa_node),
+      OMP_PROC_BIND: resources.omp_proc_bind ?? step.command.environment.OMP_PROC_BIND ?? 'spread',
+      COREPILOT_DECLARED_CPU_SET: resources.cpu_set,
+      COREPILOT_DECLARED_NUMA_NODE: String(resources.numa_node),
       COREPILOT_RESOURCE_ENFORCEMENT: mode === 'REQUIRED' ? 'ENFORCED' : 'NOT_ENFORCED',
     },
   };
@@ -1890,7 +1961,9 @@ function failureCategory(step: ExperimentStep, result: CommandRunResult): Failur
 
 function commandFailureMessage(result: CommandRunResult): string {
   if (result.timed_out) return `command timed out after ${result.timeout_ms}ms`;
-  return boundedMessage(result.stderr.trim() || result.stdout.trim() || `command exited with ${result.exit_code ?? 'unknown status'}`);
+  const status = result.signal ? `command terminated by ${result.signal}` : `command exited with ${result.exit_code ?? 'unknown status'}`;
+  const detail = result.stderr.trim() || result.stdout.trim();
+  return detail ? `${status}\n${detail.slice(-(4096 - status.length - 1))}` : status;
 }
 
 function boundedMessage(value: string): string {

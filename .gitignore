@@ -30,3 +30,8 @@ source-archives/**/*.tar.gz
 /.tmp-model-test/
 __pycache__/
 *.pyc
+
+# Local scratch and captured page snapshots
+/.tmp/
+/precision-*.yml
+/prep-*.yml

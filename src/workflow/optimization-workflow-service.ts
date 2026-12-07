@@ -1,3 +1,4 @@
+import { modelReasoningEffort } from '../model/model-reasoning.js';
 import { createHash, randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -364,7 +365,7 @@ export class OptimizationWorkflowService {
         modelId: preflight.config.config.model.model_id,
         endpoint: preflight.config.config.model.endpoint,
         apiKey: preflight.credential?.apiKey ?? '',
-        reasoningEffort: preflight.config.config.model.reasoning_effort,
+        reasoningEffort: modelReasoningEffort(preflight.config.config.model),
         maxOutputTokens: preflight.config.config.model.max_output_tokens,
       };
       const models = createPiModels(modelConfig);
@@ -393,7 +394,7 @@ export class OptimizationWorkflowService {
       session = await PiOptimizationSession.open({
         id: previousSession?.id ?? runId, directory: previousSession?.directory ?? path.join(snapshotDir, 'agent'), models, model: baseModel,
         systemPrompt: '你是 CorePilot 性能工程 Agent。持续调查当前库、目标机器和历史实验，提出有依据的优化假设，完成所有相关源码编辑后调用 submit_candidate。系统会在同一会话返回构建、正确性、性能和复验结果；失败时读取诊断并自行修复或换一个方向。按需使用机器、二进制、反汇编、开发 benchmark 和 perf 工具，修改前保存结构化假设和调查结论。开发测量只用于调查。测试方案、比较基线、正式资源条件与验收规则由系统管理。没有可信优化方向时可以解释原因并停止，无需制造改动。用户可能在执行中补充要求。',
-        thinkingLevel: preflight.config.config.model.reasoning_effort ?? 'off', fetch: modelFetch, timeoutMs: preflight.config.config.model.timeout_ms,
+        thinkingLevel: modelReasoningEffort(preflight.config.config.model) ?? 'off', fetch: modelFetch, timeoutMs: preflight.config.config.model.timeout_ms,
         onEvent: async event => {
           if (event.type === 'tool_end' && event.isError && session && await session.readRecord('development-job')) {
             this.controllers.get(workflowId)?.abort(RUNNER_UNKNOWN_ABORT);

@@ -15,6 +15,16 @@ export interface ExperimentFailureClassification {
   failure_origin: FailureOrigin;
 }
 
+/** A POSIX shell may encode SIGILL (4) in its exit status instead of propagating it. */
+export function illegalInstructionEvidence(command: { signal?: string; exit_code: number | null; timed_out: boolean; cancelled: boolean; stderr?: string }) {
+  if (command.timed_out || command.cancelled) return null;
+  if (command.signal) return command.signal === 'SIGILL' ? 'SIGNAL' : null;
+  if (command.exit_code !== 132) return null;
+  // Require a shell/OS diagnostic line, not an arbitrary mention in a traceback.
+  const diagnostic = /^(?:(?:[^\r\n]+?: (?:line \d+: )?)?\s*\d+\s+(?:Illegal instruction|非法指令)(?=\s|$)[^\r\n]*|(?:Fatal Python error: )?(?:Illegal instruction|非法指令)(?:\s*\((?:core dumped|核心已转储)\))?)\s*$/im;
+  return diagnostic.test(command.stderr ?? '') ? 'SHELL_DIAGNOSTIC' : 'SHELL_EXIT_132';
+}
+
 export function classifyExperimentFailure(input: {
   status: ExperimentStatus;
   failure_category: FailureCategory | null;

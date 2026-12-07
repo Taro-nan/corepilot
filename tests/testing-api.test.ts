@@ -17,7 +17,7 @@ test('independent testing assets are available without a source project through 
     assert.deepEqual(await api.testing.list(), { tasks: [] });
     const unauthenticated = await fetch(fixture.url + '/v1/testing-assets');
     assert.equal(unauthenticated.status, 401);
-    const { asset } = await api.testing.createAsset({ name: 'Test library', version: '1' });
+    const { asset } = await api.testing.createAsset({ name: 'Test library', version: '1', category: 'Test' });
     await api.testing.uploadAssetFile(asset.asset_id, 'include/example.h', new TextEncoder().encode('int example(void);\n'));
     await assert.rejects(() => api.testing.uploadAssetFile(asset.asset_id, '../outside.so', new Uint8Array([1])), /path|路径|relative/i);
     assert.equal((await api.testing.listAssets()).assets[0].files.length, 1);
@@ -39,7 +39,7 @@ test('project submission preserves source-only mode and produces an explicitly u
     config.build = { executable: '', args: [], cwd: '.', environment: {}, timeout_ms: 10000 };
     fs.writeFileSync(fixture.configPath, JSON.stringify(config));
     const api = new ApiClient(fixture.url, { token: fixture.token });
-    const { project } = await api.addProject({ name: 'Source only', repository_root: fixture.repo, config_path: fixture.configPath });
+    const { project } = await api.addProject({ name: 'Source only', category: 'Test', repository_root: fixture.repo, config_path: fixture.configPath });
     const candidate_scope = { include: ['kernel.c'], exclude: [] };
     const preflight = await api.projectAction(project.project_id, 'check', { function_name: 'kernel', verification_mode: 'source_only', source_branch: 'main', candidate_scope }) as { message: string };
     assert.match(preflight.message, /未验证|未测量|不.*测试|source.only/i);

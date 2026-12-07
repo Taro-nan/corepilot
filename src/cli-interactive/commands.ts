@@ -7,6 +7,7 @@ import { parseSourceScope } from '../contracts/source-scope.js';
 import type { WorkbenchContext } from './context.js';
 import { parseOptimizeCliInput } from '../config/optimize-cli-input.js';
 import { isBuildConfigured, loadOptimizationConfig, resolveConfiguredApiKey, resolveOptimizationApiKey, resolveOptimizationProxy, stringifyOptimizationConfig, REASONING_EFFORTS, type OptimizationConfig, type ReasoningEffort, type ResolvedModelCredential } from '../config/optimization-config.js';
+import { DEEPSEEK_EFFORTS, deepSeekThinking, supportsDeepSeekThinking, type DeepSeekThinking } from '../model/model-reasoning.js';
 import { buildCommandDisplay, buildTimeoutMinutes, DEFAULT_BUILD_CWD, DEFAULT_BUILD_TIMEOUT_MS, parseBuildCommand, validateBuildCwd, validateEnvironmentName } from '../config/build-config.js';
 import { MODEL_SOURCES, type ModelSource, type ModelSourceId } from '../model/model-sources.js';
 import { discoverOpenAIModels, ModelDiscoveryError } from '../model/model-discovery.js';
@@ -292,11 +293,28 @@ async function configureModel(ctx: WorkbenchContext, io: CommandIO): Promise<Com
       : undefined;
     if (source.id === 'openai' && selectedReasoningEffort === null) continue;
     const reasoningEffort = selectedReasoningEffort && selectedReasoningEffort !== 'default' ? selectedReasoningEffort : undefined;
+    const oldModel = loaded?.config.model;
+    const profiles = { ...oldModel?.deepseek_thinking };
+    if (oldModel?.reasoning_effort && supportsDeepSeekThinking(oldModel.endpoint, oldModel.model_id) && !profiles[oldModel.model_id]) {
+      profiles[oldModel.model_id] = deepSeekThinking(oldModel);
+    }
+    let activeEffort: ReasoningEffort | 'max' | undefined = reasoningEffort;
+    if (supportsDeepSeekThinking(endpoint, selected.id)) {
+      const previous = profiles[selected.id] ?? { enabled: false, effort: 'high' };
+      const choice = await io.select<DeepSeekThinking['effort'] | 'off'>('选择 DeepSeek 思考模式和推理强度', [
+        { label: '关闭思考', value: 'off' },
+        ...DEEPSEEK_EFFORTS.map(value => ({ label: `开启思考（${value}）`, value })),
+      ]);
+      if (choice === null || choice === undefined) continue;
+      activeEffort = choice === 'off' ? undefined : choice;
+      profiles[selected.id] = { enabled: choice !== 'off', effort: choice === 'off' ? previous.effort : choice };
+    }
+    const profileSettings = Object.keys(profiles).length ? { deepseek_thinking: profiles } : {};
 
     const verificationTransport = ctx.modelTransportFactory(modelProxy);
     try {
       const verification = await verifyToolCalling(
-        { endpoint, modelId: selected.id, apiKey: credential.apiKey, reasoningEffort },
+        { endpoint, modelId: selected.id, apiKey: credential.apiKey, reasoningEffort: activeEffort },
         { timeoutMs: loaded?.config.model.timeout_ms ?? 1_200_000, fetch: verificationTransport.fetch },
       );
       if (!verification.ok) return { ok: false, message: `模型未通过 tool call 能力验证：${verification.error ?? '未知错误'}` };
@@ -312,6 +330,7 @@ async function configureModel(ctx: WorkbenchContext, io: CommandIO): Promise<Com
             endpoint: endpoint.replace(/\/+$/, ''),
             ...(modelProxy ? { proxy: modelProxy.replace(/\/+$/, '') } : {}),
             ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+            ...profileSettings,
             ...(loaded.config.model.max_output_tokens === undefined ? {} : { max_output_tokens: loaded.config.model.max_output_tokens }),
             timeout_ms: loaded.config.model.timeout_ms,
             ...(loaded.config.model.inactivity_timeout_ms === undefined ? {} : { inactivity_timeout_ms: loaded.config.model.inactivity_timeout_ms }),
@@ -323,6 +342,7 @@ async function configureModel(ctx: WorkbenchContext, io: CommandIO): Promise<Com
             endpoint: endpoint.replace(/\/+$/, ''),
             ...(modelProxy ? { proxy: modelProxy.replace(/\/+$/, '') } : {}),
             ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+            ...profileSettings,
             max_output_tokens: 16_384,
             timeout_ms: 1_200_000,
             inactivity_timeout_ms: 120_000,

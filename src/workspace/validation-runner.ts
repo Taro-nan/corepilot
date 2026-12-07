@@ -25,6 +25,7 @@ export interface CommandRunResult {
   timeout_ms: number;
   ok: boolean;
   exit_code: number | null;
+  signal?: string;
   timed_out: boolean;
   cancelled: boolean;
   stdout: string;
@@ -272,8 +273,8 @@ export function runValidationCommand(command: ValidationCommand, workspace: stri
       stderr = appendBounded(stderr, error.message);
       finish(commandResult(command, cwd, startedAt, started, { ok: false, exit_code: null, timed_out: timedOut, cancelled, stdout, stdout_truncated: stdoutTruncated, stderr }));
     });
-    child.on('close', (code) => {
-      finish(commandResult(command, cwd, startedAt, started, { ok: !timedOut && !cancelled && code === 0, exit_code: code, timed_out: timedOut, cancelled, stdout, stdout_truncated: stdoutTruncated, stderr }));
+    child.on('close', (code, signal) => {
+      finish(commandResult(command, cwd, startedAt, started, { ok: !timedOut && !cancelled && code === 0, exit_code: code, ...(signal ? { signal } : {}), timed_out: timedOut, cancelled, stdout, stdout_truncated: stdoutTruncated, stderr }));
     });
   });
 }
@@ -548,6 +549,7 @@ export function commandExecutionResult(execution: CommandExecution): CommandRunR
     timeout_ms: execution.timeout_ms,
     ok: !execution.timed_out && !execution.cancelled && execution.exit_code === 0,
     exit_code: execution.exit_code,
+    ...(execution.signal ? { signal: execution.signal } : {}),
     timed_out: execution.timed_out,
     cancelled: execution.cancelled,
     stdout: execution.stdout,

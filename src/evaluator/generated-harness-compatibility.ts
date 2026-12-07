@@ -40,12 +40,27 @@ export function assertGeneratedHarnessResolution(bundle: LoadedFormalEvaluatorBu
 }
 
 /** Generated Python resolves the API declared for each role at measurement time. */
-export function assertGeneratedHarnessApis(bundle: LoadedFormalEvaluatorBundle, options: { correctness: boolean; performance: boolean; baseline: boolean }): void {
+export function assertGeneratedHarnessApis(bundle: LoadedFormalEvaluatorBundle, options: { correctness: boolean; performance: boolean; baseline: boolean; apiSelection?: { candidate: string; baseline: string } }): void {
   const uses = generatedHarnessUsage(bundle);
   const correctness = uses.correctness && options.correctness, performance = uses.performance && options.performance;
   if (!correctness && !performance) return;
   if (!fs.existsSync(path.join(bundle.root, 'test-plan.json'))) throw new Error('生成的测试脚本需要已保存的测试条件，请先保存测试方案。');
   const plan = readValidationTestPlan(bundle.root, bundle.manifest);
-  if (!plan.candidate_api.trim()) throw new Error('请填写候选库实际导出的测试 API；内部函数可以通过公开包装 API 测试。');
-  if (performance && options.baseline && !plan.baseline_api.trim()) throw new Error('请填写比较基线库实际导出的测试 API；内部函数可以通过公开包装 API 测试。');
+  if (!(options.apiSelection?.candidate ?? plan.candidate_api).trim()) throw new Error('请填写候选库实际导出的测试 API；内部函数可以通过公开包装 API 测试。');
+  if (performance && options.baseline && !(options.apiSelection?.baseline ?? plan.baseline_api).trim()) throw new Error('请填写比较基线库实际导出的测试 API；内部函数可以通过公开包装 API 测试。');
+}
+
+/** Dual-role independent execution never changes the frozen evaluator in place. */
+export function assertGeneratedHarnessIndependent(bundle: LoadedFormalEvaluatorBundle, correctness: boolean, apiSelection: boolean): void {
+  const uses = generatedHarnessUsage(bundle);
+  const harness = read(bundle, 'support/corepilot_test.py');
+  if (correctness && uses.correctness && !harness.includes('COREPILOT_CORRECTNESS_ROLE')) {
+    throw new Error('此测试方案的生成适配器不支持双库正确性执行；请新建或更新草稿并重新生成测试代码，确认两端 API 后再运行。');
+  }
+  if (correctness && uses.correctness && !apiSelection && !readValidationTestPlan(bundle.root, bundle.manifest).baseline_api.trim()) {
+    throw new Error('请填写比较基线库实际导出的测试 API；内部函数可以通过公开包装 API 测试。');
+  }
+  if ((uses.correctness || uses.performance) && apiSelection && !harness.includes('role.lower() + "_api"')) {
+    throw new Error('此测试方案的生成适配器不支持本次选择的两端接口；请重新生成测试代码后再运行。');
+  }
 }

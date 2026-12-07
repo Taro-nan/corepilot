@@ -69,6 +69,7 @@ export class TaskHost {
   private schedulerPromise: Promise<void> | null = null;
   private lastLeaseRenew = 0;
   private leaseAcquired = false;
+  private leaseHeartbeat: ReturnType<typeof setInterval> | null = null;
   private storeClosed = false;
   private stopPromise: Promise<void> | null = null;
 
@@ -122,12 +123,14 @@ export class TaskHost {
       }
       this.leaseAcquired = true;
       this.lastLeaseRenew = Date.now();
+      this.startLeaseHeartbeat();
       await this.recover();
       this.schedulerPromise = this.schedulerLoop();
     } catch (err) {
       // Startup owns its cleanup. In particular, preserve LEASE_HELD instead
       // of letting a caller's second DatabaseSync.close() mask it with
       // "database is not open".
+      this.stopLeaseHeartbeat();
       this.releaseLeaseOnce(true);
       this.closeStoreOnce(true);
       throw err;
@@ -142,6 +145,7 @@ export class TaskHost {
 
   private async stopOnce(): Promise<void> {
     this.stopping = true;
+    this.stopLeaseHeartbeat();
     this.stopController.abort();
     let failure: unknown;
     try {
@@ -187,6 +191,7 @@ export class TaskHost {
    */
   async crash(): Promise<void> {
     this.stopping = true;
+    this.stopLeaseHeartbeat();
     this.stopController.abort();
     for (const controller of this.activeRuns.values()) {
       controller.abort();
@@ -207,6 +212,19 @@ export class TaskHost {
     } catch (err) {
       if (!ignoreErrors) throw err;
     }
+  }
+
+  /** Keep the control lease alive while a Runner call is awaiting network or process I/O. */
+  private startLeaseHeartbeat(): void {
+    this.stopLeaseHeartbeat();
+    this.leaseHeartbeat = setInterval(() => this.renewLeaseIfDue(), this.options.heartbeatIntervalMs);
+    this.leaseHeartbeat.unref?.();
+  }
+
+  private stopLeaseHeartbeat(): void {
+    if (!this.leaseHeartbeat) return;
+    clearInterval(this.leaseHeartbeat);
+    this.leaseHeartbeat = null;
   }
 
   private closeStoreOnce(ignoreErrors: boolean): void {

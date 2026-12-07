@@ -3,6 +3,7 @@ import type { RunnerHealth, RunnerMachineInfo } from './runner-rpc.js';
 import type { RunnerToolchain } from './build-planning.js';
 import type { ValidationCommand } from './validation-testpack.js';
 import type { ValidationQualityPlan } from './validation-quality.js';
+import type { ModelUsageObservation } from './model-usage.js';
 
 /** User-owned experiment conditions. AI generation may only read this contract. */
 export interface ValidationTestPlan {
@@ -47,8 +48,11 @@ export interface CorrectnessPlanProposal {
   rationale: string;
   assumptions: string[];
   evidence_files: string[];
+  /** Ranges actually inspected in the pinned candidate source, for the next drafting stage. */
+  source_reads?: Array<{ path: string; start_line: number }>;
 }
 export type ValidationGenerationOutcome = ValidationAssetEdit | CorrectnessPlanProposal;
+export type FixedDraftStage = 'open' | 'prompt' | 'focused' | 'submit' | 'editing';
 
 export interface ValidationGenerationRecord {
   generation_id: string;
@@ -59,16 +63,24 @@ export interface ValidationGenerationRecord {
   scope: ValidationGenerationScope;
   purpose?: 'TEST_CODE' | 'CORRECTNESS_PLAN';
   instructions?: string;
+  /** Present only for generations whose complete request identity was captured. */
+  reuse_key?: string;
+  /** Response-only marker for an already completed draft; older records omit it. */
+  reused?: boolean;
   evaluator_digest: string;
-  status: 'RUNNING' | 'CANCELLING' | 'SUCCEEDED' | 'NEEDS_INPUT' | 'FAILED' | 'CANCELLED' | 'INTERRUPTED';
+  status: 'RUNNING' | 'CANCELLING' | 'SUCCEEDED' | 'NEEDS_INPUT' | 'FAILED' | 'CANCELLED' | 'INTERRUPTED' | 'UNKNOWN';
+  owner_pid?: number;
+  owner_host?: string;
   phase: string;
   message: string;
   created_at: string;
   updated_at: string;
   ended_at: string | null;
-  model: { endpoint: string; requested_model: string; request_count: number; sent_model?: string; response_model?: string; request_id?: string;
-    usage?: { input_tokens: number | null; output_tokens: number | null; total_tokens: number | null } };
+  model: { endpoint: string; requested_model: string } & ModelUsageObservation;
   blockers?: string[];
+  /** Unsaved generated draft, resumable only under the same complete request identity. */
+  checkpoint?: { files: ValidationSourceFile[]; proposal: Record<string, unknown>; last_error?: string;
+    fixed_draft_stage?: FixedDraftStage; inspected_evidence?: Array<{ file: string; content: string }> };
   result?: ValidationAssetEdit;
   proposal?: CorrectnessPlanProposal;
 }

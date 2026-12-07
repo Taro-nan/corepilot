@@ -4,6 +4,7 @@ import { summarizeTestingTask } from '../src/application/testing-results.js';
 import { DEFAULT_STATISTICS } from '../src/contracts/performance-statistics.js';
 import type { Measurement } from '../src/contracts/optimization-domain.js';
 import type { TestingTaskRecord } from '../src/contracts/testing.js';
+import { createHash } from 'node:crypto';
 
 const task = { task_id: 'testing:fixture', input: { mode: 'both' }, subjects: {
   candidate: { artifact_path: '/fixture/CANDIDATE.so' }, baseline: { artifact_path: '/fixture/BASELINE.so' } }, plan: { function_name: 'kernel',
@@ -40,6 +41,53 @@ test('independent testing does not claim a pass or improvement for historical un
   assert.equal(result.comparisons[0].baseline_samples.length, 9);
   assert.match(result.provenance_issues?.[0] ?? '', /原始记录已保留/);
   assert.deepEqual(historical, before);
+});
+
+test('input preflight planning and unavailable Runner facts remain distinct in the summary', () => {
+  assert.equal(summarizeTestingTask({ ...task, input_preflight: 'PLANNED' }, []).input_preflight, 'PLANNED');
+  assert.equal(summarizeTestingTask({ ...task, input_preflight: 'UNAVAILABLE_RUNNER' }, []).input_preflight, 'UNAVAILABLE_RUNNER');
+  assert.equal(summarizeTestingTask(task, []).input_preflight, undefined);
+});
+
+test('cross-library result requires captured calls, matching inputs and verified identities for both roles', () => {
+  const dual = { ...task, correctness_execution: 'DUAL_V1', input: { ...task.input, mode: 'correctness', baseline: { kind: 'binary', asset_id: 'baseline' }, api_selection: { candidate: 'kernel', baseline: 'kernel' } },
+    plan: { ...task.plan, correctness: { tolerance: { absolute: 0, relative: 0, rule: 'exact' } }, test_plan: { ...task.plan.test_plan, candidate_api: 'kernel', baseline_api: 'kernel' } } } as unknown as TestingTaskRecord;
+  const capture = (name: string, value: number) => { const bytes = Buffer.alloc(4); bytes.writeFloatLE(value); return { name, dtype: 'f32', byte_order: 'little', size: 4, sha256: createHash('sha256').update(bytes).digest('hex'), base64: bytes.toString('base64') }; };
+  const rows = (['CANDIDATE', 'BASELINE'] as const).map(role => { const row = observation('CORRECTNESS_CASE', role, null); row.domain_payload.evaluator_binary_identity = { sha256: 'f'.repeat(64) };
+    row.domain_payload.precision_call = { schema_version: 1, api: 'kernel', arguments: [{ ctype: 'int', value: '1' }], input_buffers: [capture('input:x', 1)], output_buffers: [capture('y', 1)], return_value: null }; return row; });
+  const equal = summarizeTestingTask(dual, rows);
+  assert.equal(equal.cross_library_correctness?.status, 'MATCH');
+  assert.deepEqual(equal.cross_library_correctness?.cases?.[0].ulp, { status: 'AVAILABLE', max_distance: '0', compared_elements: 1,
+    buffers: [{ name: 'y', dtype: 'f32', max_distance: '0', compared_elements: 1 }] });
+  const changedInput = structuredClone(rows); (changedInput[0].domain_payload.precision_call as { input_buffers: unknown[] }).input_buffers = [capture('input:x', 2)];
+  assert.equal(summarizeTestingTask(dual, changedInput).cross_library_correctness?.status, 'UNVERIFIED');
+  const changedOutput = structuredClone(rows); (changedOutput[0].domain_payload.precision_call as { output_buffers: unknown[] }).output_buffers = [capture('y', 2)];
+  const different = summarizeTestingTask(dual, changedOutput).cross_library_correctness;
+  assert.equal(different?.status, 'DIFFERENT');
+  assert.equal((different?.cases?.[0].ulp as { max_distance: string }).max_distance, '8388608');
+  const statusRows = structuredClone(rows);
+  for (const row of statusRows) {
+    const code = row.role === 'CANDIDATE' ? 5 : 0, bytes = Buffer.alloc(4); bytes.writeInt32LE(code);
+    const call = row.domain_payload.precision_call as { return_kind: string; return_status_codes: Record<string, string>; output_buffers: unknown[] };
+    call.return_kind = 'status'; call.return_status_codes = { [String(code)]: code ? 'FAILURE' : 'SUCCESS' };
+    call.output_buffers.push({ name: '$return', dtype: 'i32', byte_order: 'little', size: 4,
+      sha256: createHash('sha256').update(bytes).digest('hex'), base64: bytes.toString('base64') });
+  }
+  const statusDifference = summarizeTestingTask(dual, statusRows).cross_library_correctness;
+  assert.equal(statusDifference?.status, 'DIFFERENT');
+  assert.equal(statusDifference?.cases?.[0].mismatched_elements, 0);
+  assert.equal(statusDifference?.cases?.[0].evidence?.return_comparison?.status, 'DIFFERENT');
+  assert.doesNotMatch(statusDifference?.reason ?? '', /超过.*容差/);
+  const missingIdentity = structuredClone(rows); delete missingIdentity[0].domain_payload.runner_artifact_path_check;
+  assert.equal(summarizeTestingTask(dual, missingIdentity).cross_library_correctness?.status, 'UNVERIFIED');
+  assert.equal(summarizeTestingTask(dual, missingIdentity).cross_library_correctness?.cases?.[0].ulp, undefined);
+  const planned = { ...dual, plan: { ...dual.plan, cases: [{ ...dual.plan.cases[0], parameters: { coefficient_r: 0, coefficient_i: 0 } }] } };
+  const mismatchedInput = structuredClone(rows);
+  const coefficient = Buffer.alloc(8); coefficient.writeFloatLE(1, 0); coefficient.writeFloatLE(1, 4);
+  for (const row of mismatchedInput) (row.domain_payload.precision_call as { input_buffers: unknown[] }).input_buffers.push({ ...capture('input:coefficient', 1), size: 8, base64: coefficient.toString('base64'), sha256: createHash('sha256').update(coefficient).digest('hex') });
+  const invalid = summarizeTestingTask(planned, mismatchedInput);
+  assert.equal(invalid.correctness.status, 'INVALID'); assert.equal(invalid.baseline_correctness?.status, 'INVALID');
+  assert.equal(invalid.cross_library_correctness?.status, 'UNVERIFIED'); assert.match(invalid.provenance_issues?.[0] ?? '', /实际输入参数与已保存的测试方案不一致/);
 });
 
 test('conflicting identity checks suppress conclusions even if the values themselves are valid', () => {

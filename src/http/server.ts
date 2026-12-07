@@ -36,6 +36,8 @@ export interface HttpServerOptions {
   projectService?: ProjectService;
   testingService?: TestingService;
   precisionAgent?: PrecisionAgentService;
+  /** Data directory the precision work records live in; the usage view reads it. */
+  dataDir?: string;
   precisionLocal?: () => PrecisionLocalService;
   controlIdentity?: ControlIdentityGuard;
   webRoot?: string;
@@ -95,6 +97,7 @@ function requireControlIdentity(options: HttpServerOptions, databaseId: string, 
 /** 同时承载通用任务 API 和新的 public optimize workflow API。 */
 export function createHttpServer(host: TaskHost, options: HttpServerOptions): http.Server {
   const access = new ServerAccess(options.accessToken);
+  options.precisionAgent?.startBackground(() => { host.assertExecutionOwnership(); return currentControlIdentity(options); });
   const server = http.createServer((req, res) => {
     void (async () => {
       const pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
@@ -108,6 +111,7 @@ export function createHttpServer(host: TaskHost, options: HttpServerOptions): ht
     });
   });
   server.listen(options.port, options.host);
+  server.once('close', () => options.precisionAgent?.stopBackground());
   return server;
 }
 
@@ -134,6 +138,8 @@ async function handle(host: TaskHost, req: http.IncomingMessage, res: http.Serve
       || method === 'GET' && (suffix === '/testing-requests' || /^\/testing-tasks\/[^/]+$/.test(suffix))
       || method === 'POST' && (suffix === '/precision/local' || /^\/precision\/local\/[^/]+\/analyze$/.test(suffix) || /^\/testing-tasks\/[^/]+\/analyze$/.test(suffix))
       || method === 'POST' && /^\/precision\/local\/[^/]+\/arm$/.test(suffix)
+      || method === 'POST' && (suffix === '/precision-agent/work' || suffix === '/precision-agent/library-prewarm' || /^\/precision-agent\/work\/[a-f0-9]{64}\/(?:approve|retry|stop|replan|continue-analysis|regenerate-report|samples|formal-plan|correctness-script|testing-target)$/.test(suffix))
+      || method === 'GET' && (suffix === '/precision-agent/work' || /^\/precision-agent\/work\/[a-f0-9]{64}(?:\/usage)?$/.test(suffix))
       || method === 'GET' && (/^\/precision\/local\/[^/]+$/.test(suffix) || /^\/precision\/local\/[^/]+\/arm$/.test(suffix) || /^\/precision\/local\/[^/]+\/raw$/.test(suffix));
     if (!allowed) throw new ApiError(404, 'NOT_FOUND', '此身份保护路径不可用。');
     expectedControl = { databaseId, dataRootId };
@@ -266,7 +272,7 @@ async function handle(host: TaskHost, req: http.IncomingMessage, res: http.Serve
   if (options.testingService && await testingRoutes(req, res, url, options.testingService, () => host.assertExecutionOwnership(), testingControl,
     () => { if (expectedControl) requireControlIdentity(options, expectedControl.databaseId, expectedControl.dataRootId); },
     () => currentControlIdentity(options), options.projectService)) return;
-  if (options.precisionAgent && await precisionAgentRoutes(req, res, url, options.precisionAgent, () => host.assertExecutionOwnership(), currentControlIdentity(options))) return;
+  if (options.precisionAgent && await precisionAgentRoutes(req, res, url, options.precisionAgent, () => host.assertExecutionOwnership(), currentControlIdentity(options), options.dataDir)) return;
   if (options.projectService) {
     try {
       if (await machineRoutes(req, res, url, options.projectService.machines)) return;

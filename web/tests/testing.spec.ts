@@ -3,12 +3,13 @@ import path from 'node:path';
 import { test, expect, type Page, type Request } from '@playwright/test';
 import { startWebFixture, repositoryRoot } from '../../tests/web-fixture.js';
 import type { CreateTestingTask, TestingAsset, TestingPlanPreview, TestingTaskDetails, TestingTaskRecord } from '../../src/contracts/testing.js';
+import type { PrecisionWork } from '../../src/contracts/precision-agent.js';
 import { ApiClient } from '../../src/client/api-client.js';
 import { loadSourceOptimizationPreflight, sourceOptimizationContractDigest } from '../../src/workflow/source-optimization.js';
 import { createTestingFixture, testingPlanRef } from '../../tests/testing-fixture.js';
 
 let fixture: Awaited<ReturnType<typeof startWebFixture>>;
-test.beforeEach(async () => { fixture = await startWebFixture({ execute: true }); });
+test.beforeEach(async () => { fixture = await startWebFixture({ execute: true, webRoot: process.env.COREPILOT_TEST_WEB_ROOT }); });
 test.afterEach(async () => { await fixture.close(); });
 const digest = 'a'.repeat(64);
 const ref = { package_id: 'fixture-tests', package_version: '1', target_id: 'kernel' };
@@ -310,6 +311,186 @@ test('historical testing results show unchecked library identity without claimin
   await page.screenshot({ path: path.join(repositoryRoot, 'build/ux-review/testing-unverified.png'), fullPage: true });
 });
 
+test('SIGILL results identify the affected library, retain the healthy verdict and link skipped smoke comparisons', async ({ page }) => {
+  const task = record({ analysis_project_id: 'fixture', machine_id: 'machine-fixture', plan: ref, mode: 'correctness',
+    candidate: { kind: 'binary', asset_id: 'library-b' }, baseline: { kind: 'binary', asset_id: 'library-a' }, case_ids: ['check'] });
+  task.execution.status = 'FAILED'; task.correctness_execution = 'DUAL_V1';
+  const result = details(task);
+  result.summary.correctness = { status: 'PASSED', planned: 1, passed: 1, failed: 0, invalid: [], missing: [] };
+  result.summary.baseline_correctness = { ...result.summary.correctness, status: 'SUSPECTED_SIGILL', passed: 0, missing: ['check'] };
+  const signal = { signal: 'SIGILL', confidence: 'SUSPECTED', role: 'BASELINE', library_name: '对照库', api: 'kernel', asset_id: 'library-a',
+    case_id: 'check', machine_id: task.machine.machine_id, command_execution_id: 'crash-command', artifact_sha256: digest, evidence: 'SHELL_EXIT_132' } as const;
+  result.summary.library_signals = [signal];
+  result.summary.cross_library_correctness = { status: 'UNVERIFIED', reason: '缺少比较库输出' };
+  await page.route('**/testing-tasks/**', route => route.fulfill({ json: result }));
+  await login(page);
+  await page.goto(fixture.url + '/#/testing/' + encodeURIComponent(task.task_id));
+  const panel = page.locator('section.panel').filter({ has: page.getByRole('heading', { name: '非法指令诊断' }) });
+  await expect(panel).toContainText('比较库 · 对照库');
+  await expect(panel).toContainText('疑似 SIGILL');
+  await expect(panel).toContainText('Shell 退出码 132');
+  await expect(panel).toContainText('crash-command');
+  await expect(page.getByLabel('测试结果')).toContainText('1 / 1 通过');
+  const workId = '1'.repeat(64);
+  await page.route(`**/precision-agent/work/${workId}`, route => route.fulfill({ json: { work: {
+    work_id: workId, phase: 'PARTIAL', message: '', model: 'fixture', updated_at: task.updated_at, events: [], items: [
+      { mapping_id: 'next', function_name: 'next', phase: 'FAILED', message: '', results: {}, task_ids: {},
+        skipped_comparisons: { 'library-a': { task_id: task.task_id, signal } } },
+    ] } } }));
+  await page.goto(fixture.url + '/#/testing/new?precision_work=' + workId);
+  const row = page.getByRole('row').filter({ hasText: 'next' });
+  await expect(row).toContainText('已跳过（对照库 · 疑似 SIGILL）');
+  await expect(row.getByRole('link', { name: '查看原始信号记录' })).toHaveAttribute('href', '#/testing/' + encodeURIComponent(task.task_id));
+});
+
+
+
+
+
+test('batch precision results distinguish bitwise equality from reference failure and link attempts', async ({ page }) => {
+  const task = record({ machine_id: 'machine-fixture', plan: ref, mode: 'correctness',
+    candidate: { kind: 'binary', asset_id: 'library-b' }, baseline: { kind: 'binary', asset_id: 'library-a' } });
+  const summary = details(task).summary;
+  summary.baseline_correctness = summary.correctness;
+  summary.cross_library_correctness = { status: 'MATCH', reason: 'recorded', cases: [{ case_id: 'check', status: 'MATCH',
+    reason: 'bitwise equal', identical_input: true, bitwise_equal: true, max_abs_error: 0 }] };
+  const workId = 'a'.repeat(64), now = new Date().toISOString();
+  const work: PrecisionWork = { schema_version: 1, work_id: workId, request_id: 'browser-fixture', input_digest: digest,
+    control_identity: fixture.controlIdentity.current(), project_id: 'fixture', machine_id: 'machine-fixture', branch: 'main',
+    source_commit: null, configuration_digest: digest, inventory_id: 'inventory', inventory_digest: digest,
+    asset_ids: ['library-a'], asset_digests: { 'library-a': digest }, baseline_asset_ids: ['library-a'], model: 'fixture-model',
+    phase: 'PARTIAL', message: '报告已整理', created_at: now, updated_at: now, events: [{ at: now, message: '记录双库结果' }],
+    items: [{ mapping_id: 'kernel', function_name: 'kernel', phase: 'FAILED', message: '参考检查失败', analysis: {}, repair_ids: {},
+      task_ids: { 'library-a': 'testing:original' }, results: { 'library-a': { task_id: task.task_id, repair_status: 'FAILED',
+        execution_status: 'FAILED', summary, attempt_ids: ['testing:original', task.task_id] } } }] };
+  await page.route(`**/precision-agent/work/${workId}`, route => route.fulfill({ json: { work } }));
+  await page.route(`**/precision-agent/work/${workId}/usage`, route => route.fulfill({ json: { usage: { rows: [{ mapping_id: 'kernel', stage: '结果分析', requests: 2,
+    total: { known: 12, unknown_requests: 1 }, input: { known: 8, unknown_requests: 1 }, output: { known: 4, unknown_requests: 1 },
+    cache_hit: { known: 0, unknown_requests: 2 }, cache_miss: { known: 0, unknown_requests: 2 } }], missing_records: 0, limitations: ['历史记录可能不完整'] } } }));
+  await page.route('**/testing-assets?include_archived=true', route => route.fulfill({ json: { assets: [asset('library-a', '对照库')] } }));
+  await login(page);
+  await page.goto(fixture.url + '/#/testing/new?precision_work=' + workId);
+  await expect(page.getByRole('status').filter({ hasText: 'fixture-model' })).toContainText('最近更新');
+  const row = page.getByRole('row').filter({ hasText: 'kernel' });
+  await expect(row).toContainText('执行失败 · 逐位一致');
+  await row.getByText('对照库 · 执行失败 · 逐位一致').click();
+  await expect(row).toContainText('待测库参考判定 · 未通过');
+  await expect(row).toContainText('比较库参考判定 · 未通过');
+  await expect(row.getByRole('link', { name: '查看原始结果' })).toHaveAttribute('href', '#/testing/' + encodeURIComponent(task.task_id));
+  await row.getByText('查看先前轮次').click();
+  await expect(row.getByRole('link', { name: '第 1 轮' })).toBeVisible();
+  const usage = page.locator('section.precision-card').filter({ has: page.getByRole('heading', { name: '模型用量' }) });
+  await expect(usage).toContainText('已知 Token 12（1 次未知）');
+  await usage.getByText('按接口和阶段查看').click();
+  await expect(usage).toContainText('kernel 合计');
+  await expect(usage).toContainText('结果分析合计');
+});
+
+test('precision action errors remain visible through background refresh and clear on a successful retry', async ({ page }) => {
+  const workId = 'b'.repeat(64), now = new Date().toISOString();
+  const work: PrecisionWork = { schema_version: 1, work_id: workId, request_id: 'browser-fixture', input_digest: digest,
+    control_identity: fixture.controlIdentity.current(), project_id: 'fixture', machine_id: 'machine-fixture', branch: 'main',
+    source_commit: null, configuration_digest: digest, inventory_id: 'inventory', inventory_digest: digest,
+    asset_ids: ['library-a'], asset_digests: { 'library-a': digest }, baseline_asset_ids: ['library-a'], model: 'fixture-model',
+    phase: 'STOPPED', message: '已暂停', created_at: now, updated_at: now, events: [],
+    items: [{ mapping_id: 'kernel', function_name: 'kernel', phase: 'FAILED', message: '失败', analysis: {}, repair_ids: {}, task_ids: {}, results: {} }] };
+  let refreshes = 0, attempts = 0;
+  await page.route(`**/precision-agent/work/${workId}`, route => { refreshes++; return route.fulfill({ json: { work } }); });
+  await page.route(`**/precision-agent/work/${workId}/replan`, route => {
+    attempts++;
+    return attempts === 1 ? route.fulfill({ status: 400, json: { error: { message: '配置已变化，请核对原任务。' } } })
+      : route.fulfill({ json: { work } });
+  });
+  await page.route(`**/precision-agent/work/${workId}/usage`, route => route.fulfill({ json: { usage: { rows: [], missing_records: 0, limitations: [] } } }));
+  await login(page);
+  await page.goto(fixture.url + '/#/testing/new?precision_work=' + workId);
+  await page.getByRole('button', { name: '重新制定方案' }).click();
+  await page.getByLabel('重新制定原因').fill('修复测试方案');
+  await page.getByRole('button', { name: '保存并重新制定' }).click();
+  await expect(page.getByText('配置已变化，请核对原任务。')).toBeVisible();
+  await expect.poll(() => refreshes, { timeout: 10_000 }).toBeGreaterThan(1);
+  await expect(page.getByText('配置已变化，请核对原任务。')).toBeVisible();
+  await page.getByRole('button', { name: '保存并重新制定' }).click();
+  await expect(page.getByText('配置已变化，请核对原任务。')).toHaveCount(0);
+  await expect(page.getByLabel('重新制定原因')).toHaveCount(0);
+});
+
+test('a paused precision work continues existing results with the selected reasoning effort', async ({ page }) => {
+  const workId = 'c'.repeat(64), continuedId = 'd'.repeat(64), now = new Date().toISOString();
+  const original: PrecisionWork = { schema_version: 1, work_id: workId, request_id: 'browser-original', input_digest: digest,
+    control_identity: fixture.controlIdentity.current(), project_id: 'fixture', machine_id: 'machine-fixture', branch: 'main',
+    source_commit: null, configuration_digest: digest, inventory_id: 'inventory', inventory_digest: digest,
+    asset_ids: ['library-a'], asset_digests: { 'library-a': digest }, baseline_asset_ids: ['library-a'], model: 'fixture-model',
+    phase: 'STOPPED', stop_requested: true, message: '已暂停', created_at: now, updated_at: now, events: [],
+    items: [{ mapping_id: 'kernel', function_name: 'kernel', phase: 'ANALYZING', message: '', analysis: {}, repair_ids: {},
+      task_ids: { 'library-a': 'testing:original' }, results: {} }] };
+  const continued: PrecisionWork = { ...original, work_id: continuedId, phase: 'RUNNING', stop_requested: false,
+    analysis_continuation: { source_work_id: workId, reasoning_effort: 'low' } };
+  let submitted: unknown, key = '';
+  await page.route(`**/precision-agent/work/${workId}`, route => route.fulfill({ json: { work: original } }));
+  await page.route(`**/precision-agent/work/${continuedId}`, route => route.fulfill({ json: { work: continued } }));
+  await page.route('**/precision-agent/work/*/usage', route => route.fulfill({ json: { usage: { rows: [], missing_records: 0, limitations: [] } } }));
+  await page.route(`**/precision-agent/work/${workId}/continue-analysis`, route => {
+    submitted = route.request().postDataJSON(); key = route.request().headers()['idempotency-key'];
+    return route.fulfill({ status: 202, json: { work: continued } });
+  });
+  await login(page);
+  await page.goto(fixture.url + '/#/testing/new?precision_work=' + workId);
+  await page.getByLabel('后续分析推理强度').selectOption('low');
+  await page.getByRole('button', { name: '使用已有结果继续分析' }).click();
+  await expect.poll(() => submitted).toEqual({ reasoning_effort: 'low' });
+  expect(key).toBeTruthy();
+  await expect(page).toHaveURL(new RegExp(continuedId));
+  await expect(page.getByText('复用已有测试和已完成的分析', { exact: false })).toBeVisible();
+});
+
+test('viewing recorded results does not silently invoke the project model', async ({ page }) => {
+  const task = record({ analysis_project_id: 'fixture', machine_id: 'machine-fixture', plan: ref, mode: 'correctness',
+    candidate: { kind: 'binary', asset_id: 'library-b' }, baseline: { kind: 'binary', asset_id: 'library-a' } });
+  let calls = 0;
+  await page.route('**/testing-tasks/**/analyze', route => {
+    calls++;
+    return route.fulfill({ json: { analysis: { model: 'fixture', interpretation: 'recorded', possible_causes: 'unknown', next_checks: 'review' } } });
+  });
+  await page.route(`**/v1/testing-tasks/${encodeURIComponent(task.task_id)}`, route => route.fulfill({ json: details(task) }));
+  await login(page);
+  await page.goto(fixture.url + '/#/testing/' + encodeURIComponent(task.task_id));
+  await expect(page.getByText('查看原始结果不会调用模型。')).toBeVisible();
+  expect(calls).toBe(0);
+  await page.getByRole('button', { name: '生成模型分析' }).click();
+  await expect.poll(() => calls).toBe(1);
+});
+
+test('a report can be revised with feedback without rerunning tests', async ({ page }) => {
+  const workId = 'e'.repeat(64), now = new Date().toISOString();
+  let work: PrecisionWork = { schema_version: 1, work_id: workId, request_id: 'fixture', input_digest: digest,
+    control_identity: fixture.controlIdentity.current(), project_id: 'fixture', machine_id: 'machine-fixture', branch: 'main', source_commit: null,
+    configuration_digest: digest, inventory_id: 'inventory', inventory_digest: digest, asset_ids: [], asset_digests: {}, baseline_asset_ids: [],
+    model: 'fixture-model', phase: 'COMPLETED', message: '报告已生成', created_at: now, updated_at: now, events: [],
+    report: { text: '模型原报告', model: 'fixture-model', created_at: now }, report_warning: '报告的指标解释需要核对。',
+    items: [{ mapping_id: 'm', function_name: 'kernel', phase: 'COMPLETED', message: 'done', analysis: {}, repair_ids: {}, task_ids: {}, results: {} }] };
+  let feedback: unknown, key = '', reads = 0;
+  await page.route(`**/precision-agent/work/${workId}`, route => { reads++; return route.fulfill({ json: { work } }); });
+  await page.route(`**/precision-agent/work/${workId}/usage`, route => route.fulfill({ json: { usage: { rows: [], missing_records: 0, limitations: [] } } }));
+  await page.route(`**/precision-agent/work/${workId}/regenerate-report`, route => {
+    feedback = route.request().postDataJSON(); key = route.request().headers()['idempotency-key'];
+    work = { ...work, phase: 'REPORTING', report: undefined };
+    return route.fulfill({ status: 202, json: { work } });
+  });
+  await login(page);
+  await page.goto(fixture.url + '/#/testing/new?precision_work=' + workId);
+  await expect(page.getByRole('alert')).toContainText('指标解释需要核对');
+  await expect.poll(() => reads).toBeGreaterThanOrEqual(2);
+  const settledReads = reads;
+  await page.waitForTimeout(3000);
+  expect(reads).toBe(settledReads);
+  await page.getByRole('button', { name: '按意见修改报告' }).click();
+  await page.getByLabel('报告修改意见').fill('请根据原始记录核对误差口径');
+  await page.getByRole('button', { name: '重新生成报告' }).click();
+  await expect.poll(() => feedback).toEqual({ feedback: '请根据原始记录核对误差口径' });
+  expect(key).toBeTruthy();
+});
+
 test('standalone library comparison preserves conditions and separates execution from correctness and performance', async ({ page }) => {
   await page.addInitScript(() => { Object.defineProperty(window.crypto, 'randomUUID', { value: undefined, configurable: true }); });
   const data = await mockTesting(page); await login(page);
@@ -426,11 +607,60 @@ test('library upload keeps dependencies and explicitly selects the dynamic-libra
   await page.getByRole('group', { name: '待测对象 B' }).getByRole('button', { name: '上传新的库包' }).click();
   const upload = page.getByRole('dialog', { name: '上传测试库包' });
   await upload.getByLabel('选择库包文件', { exact: true }).setInputFiles([{ name: 'libkernel.so', mimeType: 'application/octet-stream', buffer: Buffer.from('fixture ELF') }, { name: 'kernel.h', mimeType: 'text/plain', buffer: Buffer.from('int kernel(void);') }]);
-  await upload.getByLabel('库包名称').fill('新库'); await expect(upload.getByLabel('动态库入口')).toHaveValue('libkernel.so');
+  await upload.getByLabel('库包名称').fill('新库'); await upload.getByLabel('类别').fill('Test'); await expect(upload.getByLabel('动态库入口')).toHaveValue('libkernel.so');
   await upload.getByRole('button', { name: '上传并固定版本' }).click();
   await expect(page.getByRole('dialog', { name: '上传测试库包' })).toHaveCount(0);
   await expect(page.getByRole('group', { name: '待测对象 B' }).getByLabel('测试库包')).toHaveValue('library-upload');
   expect(data.uploads.map(item => item.name)).toEqual(['libkernel.so', 'kernel.h']); expect(fixture.modelRequests.inference).toBe(0);
+});
+
+test('library upload reaches the real asset service and saves the chosen entry and dependency', async ({ page }) => {
+  await mockTesting(page);
+  // Keep the UI fixtures for machine and plan choices, but exercise the real
+  // control HTTP routes and storage for every asset create/upload/finalize call.
+  await page.unroute('**/v1/testing-assets**');
+  await login(page); await page.goto(fixture.url + '/#/testing/new');
+  await page.getByRole('group', { name: '待测对象 B' }).getByRole('button', { name: '上传新的库包' }).click();
+  const upload = page.getByRole('dialog', { name: '上传测试库包' });
+  await upload.getByLabel('选择库包文件', { exact: true }).setInputFiles([
+    { name: 'libkernel.so', mimeType: 'application/octet-stream', buffer: Buffer.from('fixture ELF') },
+    { name: 'libdependency.so.1', mimeType: 'application/octet-stream', buffer: Buffer.from('fixture dependency') },
+    { name: 'kernel.h', mimeType: 'text/plain', buffer: Buffer.from('int kernel(void);') },
+  ]);
+  await upload.getByLabel('库包名称').fill('真实上传回归库');
+  await upload.getByLabel('类别').fill('Test');
+  await upload.getByLabel('动态库入口').selectOption('libkernel.so');
+  await upload.getByRole('button', { name: '上传并固定版本' }).click();
+  await expect(upload).toHaveCount(0);
+  const api = new ApiClient(fixture.url, { token: fixture.token });
+  const saved = (await api.testing.listAssets()).assets.find(item => item.name === '真实上传回归库');
+  expect(saved?.state).toBe('READY');
+  expect(saved?.entry_path).toBe('libkernel.so');
+  expect(saved?.files.map(file => file.path).sort()).toEqual(['kernel.h', 'libdependency.so.1', 'libkernel.so']);
+});
+
+test('an explicitly supplied library directory uploads through the real asset service', async ({ page }) => {
+  const directory = process.env.COREPILOT_TEST_UPLOAD_DIR;
+  test.skip(!directory, 'Set COREPILOT_TEST_UPLOAD_DIR for a real local package');
+  await mockTesting(page); await page.unroute('**/v1/testing-assets**');
+  await login(page); await page.goto(fixture.url + '/#/testing/new');
+  await page.getByRole('group', { name: '待测对象 B' }).getByRole('button', { name: '上传新的库包' }).click();
+  const upload = page.getByRole('dialog', { name: '上传测试库包' });
+  await upload.getByLabel('库包名称').fill('目录上传回归库');
+  await upload.getByLabel('类别').fill('Test');
+  await upload.getByLabel('或选择已解压的库目录').setInputFiles(directory!);
+  const selector = upload.getByLabel('动态库入口');
+  const entries = await selector.locator('option').allTextContents();
+  const entry = entries.find(value => /libHMPP_image\.so\.2\.5\.2$/.test(value));
+  expect(entry).toBeTruthy();
+  await selector.selectOption(entry!);
+  await upload.getByRole('button', { name: '上传并固定版本' }).click();
+  await expect(upload).toHaveCount(0, { timeout: 120_000 });
+  const api = new ApiClient(fixture.url, { token: fixture.token });
+  const saved = (await api.testing.listAssets()).assets.find(item => item.name === '目录上传回归库');
+  expect(saved?.state).toBe('READY'); expect(saved?.entry_path).toBe(entry);
+  expect(saved?.files.some(file => file.path.endsWith('/hmppi.h'))).toBeTruthy();
+  expect(saved?.files.some(file => file.path.endsWith('/libHMPP_core.so.2.5.2'))).toBeTruthy();
 });
 
 test('without a test plan users can explicitly produce unverified source and preflight sends the selected mode', async ({ page }) => {

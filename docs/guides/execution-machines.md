@@ -4,6 +4,18 @@ CorePilot 的日常操作分为：维护者部署并注册 Runner；项目选择
 
 ## 维护者：部署与注册一次
 
+Linux 安装包可由 `scripts/package-runner-runtime.mjs` 生成。解压后，在执行机器的交互式终端运行：
+
+```bash
+bash corepilot-runner/install.sh --port 4327
+```
+
+安装程序询问 CorePilot 控制端可访问的 Runner RPC 地址，创建 `~/corepilot-runner` 并生成该机器独立的 Token。安装成功后终端显示地址和 Token，复制到网页“执行机器”注册表单。远程服务器没有图形桌面时，可以在 SSH 终端中完成安装。通过 SSH 隧道访问时，填写控制端隧道入口地址，并先建立隧道。
+
+安装后的 `config/runner.conf` 保存展示用的地址及端口，`config/runner.env` 保存 Token，文件权限为 600；systemd 用户服务读取该凭据。`state/runner-current.sqlite` 保存 Runner 任务状态，`workspace/` 保存任务工作文件。管理服务可运行 `systemctl --user status corepilot-runner` 和 `systemctl --user restart corepilot-runner`。用户退出后仍需运行服务的机器应配置 systemd linger。
+
+同一安装包重复运行会保留现有配置与数据库。非交互安装可指定 `--rpc-address <地址> --non-interactive`，Token 写入配置文件，不会输出到安装日志。更新版本时，当前安装程序会保护已有配置并停止操作；升级流程尚需单独完成。任务结果及 Runner 状态不能通过直接清空 `state/` 来清理。
+
 在目标 Linux 机器安装 Runner，使用真实的工作目录、独立数据库与访问凭据启动。例如：
 
 ```bash
@@ -16,7 +28,7 @@ corepilot-runner --host 0.0.0.0 --port 4327 \
 
 在网页左侧“维护者 → 执行机器”点击“注册执行机器”，填写易于识别的名称、Control 服务器能访问的 RPC 地址，以及 Runner Token。Token 可直接填写，也可使用 `${COREPILOT_RUNNER_TOKEN}`，由 **Control 服务环境**解析；它需要与 Runner 启动时的凭据一致。
 
-展开“部署环境（维护者配置）”，登记源码传输所用的 SSH Alias，或主机、用户、端口和服务端私钥路径，再填写 Runner 工作目录。该目录必须在 Runner 启动时授权的 workspace 内，SSH 与 RPC 必须对应同一台执行机。当前版本仍用 SSH/scp 暂存候选、evaluator 和 baseline；这一配置由维护者准备一次，各项目复用。
+展开“部署环境（维护者配置）”并填写 Runner 工作目录，该目录必须在 Runner 启动时授权的 workspace 内。独立测试（含精度对比）的源码、测试文件和库包通过 Runner RPC 上传，运行这些测试不再使用 SSH/SCP。现有机器登记格式仍包含 SSH 信息，其他尚未迁移的优化和维护流程仍可能使用它；如填写，SSH 与 RPC 应对应同一台执行机。
 
 “保存并检测”会保存注册信息，并通过真实 `/health`、`/machine` 请求检测连接。系统展示在线、离线、待检测、状态待刷新或停用，以及架构、CPU 数、NUMA、系统和检测时间。列表每 10 秒刷新，服务器复用 30 秒内的检测结果；“检测连接”可立即重测。离线时保留最近成功识别的硬件，并标出时间，不将旧硬件信息当作当前在线证明。
 

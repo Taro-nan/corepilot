@@ -101,7 +101,9 @@ test('ambiguous historical keys cannot be queried or closed as a single task', a
 });
 
 test('exclusive database contention reports unknown and retains the request', async () => {
-  const f = await startWebFixture();
+  // Keep the lease valid throughout this deliberate lock. Renewal failure is
+  // covered separately and must remain a persistent UNKNOWN state.
+  const f = await startWebFixture({ leaseTtlMs: 120_000, heartbeatIntervalMs: 60_000 });
   const blocker = new DatabaseSync(path.join(f.root, 'db.sqlite'));
   try {
     const api = new ApiClient(f.url, { token: f.token });

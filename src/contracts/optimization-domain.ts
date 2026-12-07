@@ -186,6 +186,10 @@ export interface CommandExecution {
   end_time: string;
   duration_ms: number;
   exit_code: number | null;
+  /** Direct child termination signal when reported by the OS. */
+  signal?: string;
+  /** Runner-owned identity of an independent correctness command, even if it emitted no measurement. */
+  correctness_subject?: { role: 'CANDIDATE' | 'BASELINE'; case_id: string; artifact_path: string; artifact_sha256: string };
   stdout: string;
   /** Absent on older records and remote transports that cannot report truncation. */
   stdout_truncated?: boolean;

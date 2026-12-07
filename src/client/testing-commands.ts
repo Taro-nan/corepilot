@@ -9,7 +9,7 @@ const usage = [
   'corepilot test start --file <测试请求.json> [--request-id <幂等标识>]',
   'corepilot test request|close-request --request-id <幂等标识>',
   'corepilot test plan --file <测试方案引用.json>',
-  'corepilot test assets | import --directory <解压目录> --entry <相对入口> --name <库名> [--version <版本>]',
+  'corepilot test assets | import --directory <解压目录> --entry <相对入口> --name <库名> --category <类别> [--version <版本>]',
   '测试请求固定两端、机器和方案；测试不创建优化候选、批准或交付。',
 ].join('\n');
 
@@ -23,7 +23,7 @@ export async function executeTestingCommand(args: string[], options: { baseUrl: 
   const [action, ...rest] = args;
   if (!action || action === '--help' || action === '-h') return { value: usage, exitCode: 0 };
   const parsed = parseArgs({ args: rest, options: { file: { type: 'string' }, 'request-id': { type: 'string' },
-    directory: { type: 'string' }, entry: { type: 'string' }, name: { type: 'string' }, version: { type: 'string' }, json: { type: 'boolean' } },
+    directory: { type: 'string' }, entry: { type: 'string' }, name: { type: 'string' }, category: { type: 'string' }, version: { type: 'string' }, json: { type: 'boolean' } },
     strict: true, allowPositionals: true });
   const api = new ApiClient(options.baseUrl, { token: options.token });
   const requestId = parsed.values['request-id'];
@@ -42,7 +42,7 @@ export async function executeTestingCommand(args: string[], options: { baseUrl: 
   noArguments();
   if (action === 'import') {
     return { value: { asset: await uploadTestingAsset(options.baseUrl, { directory: requireText(parsed.values.directory, 'directory'),
-      entry: requireText(parsed.values.entry, 'entry'), name: requireText(parsed.values.name, 'name'),
+      entry: requireText(parsed.values.entry, 'entry'), name: requireText(parsed.values.name, 'name'), category: requireText(parsed.values.category, 'category'),
       ...(typeof parsed.values.version === 'string' ? { version: parsed.values.version } : {}) }, options.token) }, exitCode: 0 };
   }
   if (action === 'start' || action === 'plan') {

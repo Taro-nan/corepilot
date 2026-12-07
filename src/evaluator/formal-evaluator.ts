@@ -75,18 +75,22 @@ export interface EvaluatorQualificationInspection {
  * attestation over this digest and is intentionally excluded. The manifest is
  * canonically serialized with only its digest field zeroed to avoid self-hash.
  */
-export function evaluatorContentSha256(root: string): string {
+export function evaluatorContentSha256(root: string, inspect?: { maxBytes: number; asset(relative: string, bytes: Buffer): void }): string {
   const absoluteRoot = path.resolve(root);
   const hash = createHash('sha256');
+  let remaining = inspect?.maxBytes ?? Infinity;
   for (const relative of bundleFiles(absoluteRoot).filter((item) => item !== 'qualification.json')) {
     hash.update(relative);
     hash.update('\0');
     const absolute = path.join(absoluteRoot, ...relative.split('/'));
+    if (inspect && (remaining -= fs.statSync(absolute).size) < 0) throw new Error('Evaluator snapshot exceeds the read limit.');
     if (relative === 'manifest.json') {
       const manifest = readJsonFile(absolute, 'manifest.json') as Record<string, unknown>;
       hash.update(stableJson({ ...manifest, digest: DIGEST_PLACEHOLDER }));
     } else {
-      hash.update(fs.readFileSync(absolute));
+      const bytes = fs.readFileSync(absolute);
+      hash.update(bytes);
+      inspect?.asset(relative, bytes);
     }
     hash.update('\0');
   }

@@ -31,8 +31,10 @@ export async function stageRunnerSourceArchive(body: AsyncIterable<Buffer>, root
   let lockFd: number;
   try { lockFd = fs.openSync(lock, 'wx'); }
   catch { throw new ApiError(409, 'SOURCE_UPLOAD_BUSY', '此源码目录已有上传，请查询原构建记录'); }
-  const temporary = path.join(runRoot, `.source-${randomUUID()}.tar.gz`);
-  const unpacked = path.join(runRoot, `.source-${randomUUID()}.unpacked`);
+  // Cache identities can make runRoot deep; keep temporary names short enough
+  // for the platform tar implementation. The per-runRoot lock serializes uploads.
+  const temporary = path.join(runRoot, `.a-${randomUUID().replaceAll('-', '').slice(0, 12)}`);
+  const unpacked = path.join(runRoot, `.s-${randomUUID().replaceAll('-', '').slice(0, 12)}`);
   try {
     const file = await fs.promises.open(temporary, 'wx');
     const hash = createHash('sha256'); let bytes = 0;

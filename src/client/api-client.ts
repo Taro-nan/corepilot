@@ -20,7 +20,17 @@ export class ApiClientError extends Error {
 }
 
 interface ApiErrorBody {
-  error?: { code?: string; message?: string; details?: Record<string, unknown> };
+  error?: { code?: string; message?: string; details?: Record<string, unknown> } | string;
+  message?: string;
+}
+
+function apiError(status: number, body: unknown): ApiClientError {
+  const response = body && typeof body === 'object' ? body as ApiErrorBody : undefined;
+  const error = response?.error;
+  const structured = error && typeof error === 'object' ? error : undefined;
+  const message = structured?.message ?? (typeof error === 'string' ? error : undefined)
+    ?? response?.message ?? (typeof body === 'string' && body.trim() ? body : undefined) ?? `HTTP ${status}`;
+  return new ApiClientError(status, structured?.code ?? 'ERROR', message, structured?.details);
 }
 
 export class ApiClient {
@@ -153,7 +163,7 @@ export class ApiClient {
   machineAction(id: string, action = '', payload?: Record<string, unknown>, method?: string): Promise<unknown> {
     return this.request(method ?? (payload ? 'POST' : 'GET'), `/v1/machines${id ? '/' + encodeURIComponent(id) : ''}${action ? '/' + action : ''}`, payload);
   }
-  addProject(payload: { name: string; repository_root: string; config_path?: string; source_branch?: string }): Promise<{ project: ProjectRecord }> { return this.request('POST', '/v1/projects', payload) as Promise<{ project: ProjectRecord }>; }
+  addProject(payload: { name: string; category?: string; repository_root: string; config_path?: string; source_branch?: string }): Promise<{ project: ProjectRecord }> { return this.request('POST', '/v1/projects', payload) as Promise<{ project: ProjectRecord }>; }
   inspectRepository(directory: string): Promise<import('../contracts/project.js').RepositoryInspection> { return this.request('GET', `/v1/repository?path=${encodeURIComponent(directory)}`) as Promise<import('../contracts/project.js').RepositoryInspection>; }
   projectAction(projectId: string, action = '', payload?: Record<string, unknown>, method?: string): Promise<unknown> {
     return this.request(method ?? (payload ? 'POST' : 'GET'), `/v1/projects/${encodeURIComponent(projectId)}${action ? '/' + action : ''}`, payload);
@@ -186,7 +196,7 @@ export class ApiClient {
     const res = await fetch(this.baseUrl + path, { method: 'PUT', headers: { 'content-type': 'application/octet-stream', ...(token ? { authorization: `Bearer ${token}` } : {}) },
       body: body as unknown as RequestInit['body'], signal: AbortSignal.timeout(600_000) });
     const result = await res.json() as ApiErrorBody;
-    if (!res.ok) throw new ApiClientError(res.status, result.error?.code ?? 'ERROR', result.error?.message ?? `HTTP ${res.status}`, result.error?.details);
+    if (!res.ok) throw apiError(res.status, result);
     return result;
   }
 
@@ -194,7 +204,11 @@ export class ApiClient {
     let res: Response;
     try {
       const token = this.options.token ?? (typeof process !== 'undefined' ? process.env.COREPILOT_SERVER_TOKEN : undefined);
-      const signals = [...(path.endsWith('/generate') ? [] : [AbortSignal.timeout(path.endsWith('/validation-trials') ? 180_000 : 30_000)]), ...(signal ? [signal] : [])];
+      // Analysis, like generation, is governed by the configured model timeout.
+      // A short control-plane timeout would report a connection failure while
+      // the server is still running the model and may later save its result.
+      const modelRequest = method === 'POST' && (path.endsWith('/generate') || path.endsWith('/analyze'));
+      const signals = [...(modelRequest ? [] : [AbortSignal.timeout(path.endsWith('/validation-trials') ? 180_000 : 30_000)]), ...(signal ? [signal] : [])];
       res = await fetch(this.baseUrl + path, {
         method,
         headers: { ...(body ? { 'content-type': 'application/json' } : {}), ...(token ? { authorization: `Bearer ${token}` } : {}), ...extraHeaders },
@@ -215,11 +229,11 @@ export class ApiClient {
     }
 
     if (!res.ok) {
-      const errBody = json as ApiErrorBody;
-      if (res.status === 404 && errBody?.error?.code === 'NOT_FOUND' && path.startsWith('/v1/workflows')) {
+      const failure = apiError(res.status, json);
+      if (res.status === 404 && failure.code === 'NOT_FOUND' && path.startsWith('/v1/workflows')) {
         throw new ApiClientError(404, 'BACKEND_UPDATE_REQUIRED', '当前后台不支持此工作流功能。请在活动任务结束后使用 corepilot backend stop/start --config <path> 重启已更新的后台。');
       }
-      throw new ApiClientError(res.status, errBody?.error?.code ?? 'ERROR', errBody?.error?.message ?? `HTTP ${res.status}`, errBody?.error?.details);
+      throw failure;
     }
     return json;
   }

@@ -100,9 +100,17 @@ for (const caller of ['src/core/rpc-experiment-transition-adapter.ts', 'src/appl
 const testingResults = 'src/application/testing-results.ts';
 if (!graph.get(testingResults)?.includes('src/evaluator/performance-statistics.ts')) problems.push('Independent testing results must use shared performance statistics');
 const testingIdentityCheck = 'src/evaluator/runner-artifact-path-check.ts';
+const precisionComparison = 'src/evaluator/precision-call-comparison.ts';
 if (!graph.get(testingResults)?.includes(testingIdentityCheck)) problems.push('Independent testing results must use the shared artifact identity check');
+if (!graph.get(testingResults)?.includes(precisionComparison)) problems.push('Independent testing results must use the shared precision comparison');
 for (const dependency of graph.get(testingResults) ?? []) {
-  if (!dependency.startsWith('src/contracts/') && dependency !== 'src/evaluator/performance-statistics.ts' && dependency !== testingIdentityCheck) problems.push(`Testing results cannot depend on execution, transport or storage: ${dependency}`);
+  if (!dependency.startsWith('src/contracts/') && dependency !== 'src/evaluator/performance-statistics.ts' && dependency !== testingIdentityCheck && dependency !== precisionComparison) problems.push(`Testing results cannot depend on execution, transport or storage: ${dependency}`);
+}
+for (const dependency of graph.get(precisionComparison) ?? []) {
+  if (!dependency.startsWith('src/contracts/')) problems.push(`Precision comparison must not depend on execution, transport or storage: ${dependency}`);
+}
+for (const specifier of importSpecifiers.get(precisionComparison) ?? []) {
+  if (!['node:crypto', 'node:util'].includes(specifier) && !specifier.startsWith('../contracts/')) problems.push(`Precision comparison must remain free of I/O: ${specifier}`);
 }
 for (const dependency of graph.get(testingIdentityCheck) ?? []) {
   if (!dependency.startsWith('src/contracts/')) problems.push(`Artifact identity checks must not depend on execution, transport or storage: ${dependency}`);

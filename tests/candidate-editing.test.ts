@@ -107,6 +107,24 @@ test('checkpoint recovery rejects a corrupted saved source inventory', async () 
   } finally { await f.close(); }
 });
 
+test('Runner archives keep shell helpers executable under Windows Git settings and honor committed attributes', async () => {
+  const f = await startWebFixture();
+  try {
+    f.git('config', 'core.autocrlf', 'true');
+    const script = '#!/bin/sh\nexit 0\n';
+    fs.writeFileSync(path.join(f.repo, 'configure'), script);
+    fs.writeFileSync(path.join(f.repo, 'client.cmd'), 'echo ok\n');
+    fs.writeFileSync(path.join(f.repo, '.gitattributes'), '*.cmd text eol=crlf\n');
+    f.git('add', 'configure', 'client.cmd', '.gitattributes');
+    f.git('commit', '-m', 'add platform-specific helpers');
+    const archive = await exportGitSourceArchive(f.repo, f.git('rev-parse', 'HEAD'), path.join(f.root, 'scripts.tar.gz'));
+    const read = (file: string) => execFileSync('tar', ['-xOf', archive.path, file], { encoding: 'utf8' });
+    assert.equal(read('configure'), script);
+    assert.equal(read('client.cmd'), 'echo ok\r\n');
+    assert.equal(f.git('config', 'core.autocrlf'), 'true');
+  } finally { await f.close(); }
+});
+
 test('development RPC source contains current edits without changing HEAD, and transfer retries preserve staged content', async () => {
   const f = await startWebFixture();
   const runner = await startRunnerHttpServer({ host: '127.0.0.1', port: 0, token: 'fixture', dbPath: path.join(f.root, 'snapshot-runner.sqlite'), workspaceRoot: path.join(f.root, 'snapshot-runner') });

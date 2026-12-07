@@ -7,6 +7,7 @@ import type {
 } from './optimization-domain.js';
 import type { ValidationCommand } from './validation-testpack.js';
 import type { ExperimentFailureClassification, ViolationReason } from './experiment-failure.js';
+import type { ControlIdentity } from './control-identity.js';
 
 export const RUNNER_PROTOCOL_VERSION = 1;
 /** A versioned route prevents old Runners from ignoring an identity guard. */
@@ -22,8 +23,21 @@ export interface RunnerHealth {
   resource_enforcement: 'DISABLED' | 'REQUIRED';
   /** Cooperative opt-in only; this does not prove machine or process isolation. */
   machine_coordination?: { mode: 'cooperative-whole-machine-v1'; coordinator_id: string };
-  capabilities?: { controlled_validation: 1; source_archive_upload?: 1; execution_logs?: 1; resource_matrix?: 1; exclusive_queue?: 1; store_identity_guard?: 1; artifact_path_check?: 1; revalidation_origin_check?: 1; balanced_order_v1?: 1 };
+  capabilities?: { controlled_validation: 1; source_archive_upload?: 1; execution_logs?: 1; resource_matrix?: 1; exclusive_queue?: 1; store_identity_guard?: 1; artifact_path_check?: 1; revalidation_origin_check?: 1; balanced_order_v1?: 1; independent_correctness_v1?: 1; precision_capture_files_v1?: 1; precision_diagnostic_files_v1?: 1; input_preflight_resources_v1?: 1; bundle_preload_inspection_v1?: 1; precision_library_staging_v1?: 1; precision_library_prewarm_v1?: 1 };
 }
+
+export interface PinnedLibraryFile { path: string; sha256: string; bytes: number }
+export const PRECISION_LIBRARY_CACHE_DIR = '.precision-library-content-v1';
+export type PrecisionLibraryStagingRequest = {
+  control_identity: ControlIdentity;
+  files: PinnedLibraryFile[];
+} & ({ action: 'MATERIALIZE' | 'SEED'; workspace_path: string; replace_invalid?: boolean } |
+  { action: 'CACHE_STATUS'; workspace_root: string });
+export type PrecisionLibraryStagingResponse =
+  | { status: 'STAGED'; workspace_path: string }
+  | { status: 'MISS'; cache_invalid: boolean }
+  | { status: 'SEEDED' }
+  | { status: 'CACHED' };
 
 export interface RunnerQueueState {
   policy: 'runner-exclusive-fifo-v1';
@@ -96,8 +110,12 @@ export interface ExperimentExecutionStep {
   measurements_from_stdout?: boolean;
   /** Required semantic identity for each Formal Evaluator case/iteration. */
   formal_context?: FormalExecutionContext;
+  /** Independent input construction only; applies resources without parsing a measurement. */
+  input_preflight_resources?: FormalExecutionContext['resources'];
   /** Only DEVELOPMENT_FEEDBACK: run unchanged correctness code against a known-bad artifact. */
   diagnostic_probe?: { probe_id: string; defect: string; input_id: string };
+  /** Independent testing only: retain a FAIL and finish the remaining correctness cases. */
+  independent_correctness?: true;
 }
 
 export type FormalExecutionPhase = 'CORRECTNESS_CASE' | 'PERFORMANCE_WARMUP' | 'PERFORMANCE_SAMPLE';
@@ -177,6 +195,8 @@ export interface RunnerBuildArtifact {
 export interface RunnerFailure {
   code:
     | 'COMMAND_FAILED'
+    | 'ILLEGAL_INSTRUCTION'
+    | 'SUSPECTED_ILLEGAL_INSTRUCTION'
     | 'COMMAND_TIMED_OUT'
     | 'EXECUTION_ERROR'
     | 'MEASUREMENT_PARSE_ERROR'

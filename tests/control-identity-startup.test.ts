@@ -55,7 +55,14 @@ test('CLI starts existing deployments, preserves identities and keeps legacy rea
     const first = await start(data);
     const originalResponse = await first.identity(); assert.equal(originalResponse.status, 200);
     const original = await originalResponse.json() as ControlIdentity;
+    // A browser may keep an HTTP connection open while the managed backend is
+    // stopped. The host must release its lease before a replacement starts.
+    const heldConnection = net.createConnection({ host: '127.0.0.1', port });
+    heldConnection.on('error', () => {});
+    await once(heldConnection, 'connect');
+    heldConnection.write('GET /v1/health HTTP/1.1\r\nHost: localhost\r\n');
     await first.stop();
+    heldConnection.destroy();
     const restarted = await start(data);
     assert.deepEqual(await (await restarted.identity()).json(), original);
     await restarted.stop();

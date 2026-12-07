@@ -12,7 +12,7 @@ import { ApiClient } from '../src/client/api-client.js';
 import { RUNNER_PROTOCOL_VERSION } from '../src/contracts/runner-rpc.js';
 import type { ExperimentExecutionPlan } from '../src/contracts/runner-rpc.js';
 import type { ValidationAssetDraft } from '../src/contracts/validation-assets.js';
-import { isolateCmakeBuildCommand, isolatedCmakeArtifact, commandBuild } from '../src/config/build-command.js';
+import { isolateCmakeBuildCommand, isolatedCmakeArtifact, commandBuild, unrelocatedCmakePath } from '../src/config/build-command.js';
 import { fixtureRunnerStoreId, guardFixtureRunnerRequest } from './guarded-runner-fixture.js';
 
 test('CMake build isolation preserves flags, quoting, subdirectory source roots and separate build trees', () => {
@@ -32,6 +32,10 @@ test('CMake build isolation preserves flags, quoting, subdirectory source roots 
   assert.equal(isolatedCmakeArtifact(build, 'prebuilt/libkernel.so'), null);
   assert.equal(isolatedCmakeArtifact(commandBuild('cmake -S . -B build', { ...build, cwd: 'native' }), 'native/build/libkernel.so'), 'libkernel.so');
   assert.equal(isolatedCmakeArtifact(commandBuild('cmake -S a -B ba; cmake -S b -B bb', build), 'bb/libkernel.so'), 'tree-2/libkernel.so');
+  assert.equal(unrelocatedCmakePath(build), undefined);
+  assert.equal(unrelocatedCmakePath(commandBuild(command + '\nls "build output/libkernel.so"', build)), 'build output/libkernel.so');
+  assert.equal(unrelocatedCmakePath(commandBuild(command + '\nls "$COREPILOT_BUILD_ROOT/libkernel.so"', build)), undefined);
+  assert.equal(unrelocatedCmakePath(commandBuild('cmake -S . -B build && cmake --build build --target build', build)), undefined);
 });
 
 test('trial returns its ID before staging finishes, recovers via API and freezes branch bytes once', async () => {

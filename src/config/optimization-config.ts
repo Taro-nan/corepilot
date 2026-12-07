@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import { readStoredApiKey } from './credentials.js';
+import { DEEPSEEK_EFFORTS, type DeepSeekThinking } from '../model/model-reasoning.js';
 import { DEFAULT_WORKSPACE_ROOT, type TargetConfig } from './target-config.js';
 import { DEFAULT_BUILD_CWD, DEFAULT_BUILD_TIMEOUT_MS } from './build-config.js';
 import type { LibraryPackageSelection } from '../contracts/library-package.js';
@@ -25,6 +26,7 @@ export interface OptimizationConfig {
     endpoint: string;
     proxy?: string;
     reasoning_effort?: ReasoningEffort;
+    deepseek_thinking?: Record<string, DeepSeekThinking>;
     /** Maximum output budget for one model turn, including provider reasoning tokens. */
     max_output_tokens?: number;
     /** A value of 0 disables the local timeout for one model request. */
@@ -83,7 +85,7 @@ export class OptimizationConfigError extends Error {
 }
 
 const TOP_LEVEL_KEYS = ['model', 'target', 'build', 'validation', 'runner', 'output_dir'] as const;
-const MODEL_KEYS = ['model_id', 'api_key', 'endpoint', 'proxy', 'reasoning_effort', 'max_output_tokens', 'timeout_ms', 'inactivity_timeout_ms'] as const;
+const MODEL_KEYS = ['model_id', 'api_key', 'endpoint', 'proxy', 'reasoning_effort', 'deepseek_thinking', 'max_output_tokens', 'timeout_ms', 'inactivity_timeout_ms'] as const;
 const TARGET_KEYS = ['ssh_alias', 'host', 'username', 'port', 'identity_file', 'workspace_root'] as const;
 const BUILD_KEYS = ['executable', 'args', 'cwd', 'environment', 'timeout_ms'] as const;
 const VALIDATION_KEYS = ['testpack', 'library_package', 'baseline_artifact'] as const;
@@ -320,6 +322,22 @@ export function parseExecutionTarget(value: unknown): TargetConfig {
   return target;
 }
 
+function parseDeepSeekThinking(value: unknown, problems: string[]) {
+  if (value === undefined) return undefined;
+  const entries = requireRecord(value, 'model.deepseek_thinking', problems);
+  const settings: Record<string, DeepSeekThinking> = Object.create(null);
+  for (const [id, raw] of Object.entries(entries)) {
+    const field = `model.deepseek_thinking.${id}`;
+    const entry = requireRecord(raw, field, problems);
+    checkUnknown(entry, ['enabled', 'effort'], field, problems);
+    const effort = DEEPSEEK_EFFORTS.find(item => item === entry.effort);
+    if (!id.trim() || id !== id.trim() || typeof entry.enabled !== 'boolean' || !effort) {
+      problems.push(`${field} requires a model ID, a boolean enabled, and effort low, high or max`);
+    } else settings[id] = { enabled: entry.enabled, effort };
+  }
+  return settings;
+}
+
 /** Validate an already parsed YAML value against the public contract. */
 export function parseOptimizationConfig(value: unknown, configDir = process.cwd()): OptimizationConfig {
   const problems: string[] = [];
@@ -335,6 +353,7 @@ export function parseOptimizationConfig(value: unknown, configDir = process.cwd(
   const modelProxyRaw = readOptionalString(modelValue, 'proxy', 'model', problems);
   const modelProxy = modelProxyRaw === undefined ? undefined : validateProxy(modelProxyRaw, problems);
   const modelReasoningRaw = readOptionalString(modelValue, 'reasoning_effort', 'model', problems);
+  const deepSeekSettings = parseDeepSeekThinking(modelValue.deepseek_thinking, problems);
   const modelReasoningEffort = modelReasoningRaw === undefined
     ? undefined
     : REASONING_EFFORTS.includes(modelReasoningRaw as ReasoningEffort)
@@ -394,6 +413,7 @@ export function parseOptimizationConfig(value: unknown, configDir = process.cwd(
       endpoint: modelEndpoint,
       ...(modelProxy === undefined ? {} : { proxy: modelProxy }),
       ...(modelReasoningEffort === undefined ? {} : { reasoning_effort: modelReasoningEffort }),
+      ...(deepSeekSettings === undefined ? {} : { deepseek_thinking: deepSeekSettings }),
       max_output_tokens: modelMaxOutputTokens,
       timeout_ms: modelTimeout,
       inactivity_timeout_ms: modelInactivityTimeout,

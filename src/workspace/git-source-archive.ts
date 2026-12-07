@@ -71,10 +71,13 @@ export async function snapshotEditingSource(workspace: CandidateWorkspaceState) 
 }
 
 /** Export a pinned Git object without materializing a checkout on Control. */
-export async function exportGitSourceArchive(repository: string, commit: string, filename: string) {
+export async function exportGitSourceArchive(repository: string, commit: string, filename: string, lineEndings: 'linux' | 'repository' = 'linux') {
   if (!/^[a-f0-9]{40,64}$/.test(commit)) throw new Error('源码归档需要明确的 Git commit');
   fs.mkdirSync(path.dirname(filename), { recursive: true });
-  await execute('git', ['-C', repository, 'archive', '--format=tar.gz', '--output', filename, commit],
+  // Fresh Linux builds use LF. A frozen Candidate's digest was computed from
+  // its validation checkout, including the repository's checkout conversions.
+  const config = lineEndings === 'linux' ? ['-c', 'core.autocrlf=false', '-c', 'core.eol=lf'] : [];
+  await execute('git', ['-C', repository, ...config, 'archive', '--format=tar.gz', '--output', filename, commit],
     { windowsHide: true, timeout: 600_000, maxBuffer: 1024 * 1024 });
   const hash = createHash('sha256');
   for await (const chunk of fs.createReadStream(filename)) hash.update(chunk);

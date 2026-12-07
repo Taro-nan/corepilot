@@ -34,7 +34,17 @@ test('independent testing keeps the original job unknown across Runner store rep
   const endpoint = `http://127.0.0.1:${address.port}`;
   f.machine.runner.endpoint = endpoint; f.machine.runner.token = token;
   f.machine.target.workspace_root = runnerRoot.replace(/^[A-Za-z]:/, '').replaceAll('\\', '/');
-  f.options.runnerFactory = () => new RunnerClient({ baseUrl: endpoint, token });
+  f.options.runnerFactory = () => {
+    const client = new RunnerClient({ baseUrl: endpoint, token });
+    const upload = client.uploadSourceArchive.bind(client);
+    client.uploadSourceArchive = async (input, signal) => {
+      const staged = await upload(input, signal);
+      // This local Runner resolves Linux RPC paths to a drive on Windows.
+      assert.equal(staged.workspace_path, path.resolve(input.workspacePath));
+      return { ...staged, workspace_path: input.workspacePath };
+    };
+    return client;
+  };
   const machine = await new RunnerClient({ baseUrl: a.url, token }).probe();
   const stageBinary = f.options.stageBinary!;
   f.options.stageBinary = async input => ({ ...await stageBinary(input), machine_identity_sha256: machine.machine.machine_identity_sha256 });

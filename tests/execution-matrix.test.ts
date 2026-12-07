@@ -23,6 +23,32 @@ const conditions = (): ValidationTestPlan => ({ schema_version: 1, resources: { 
       { id: 'node1', name: '节点 1 固定池', cpu_set: '4-7', numa_node: 1, cpu_allocation: 'shared', omp_proc_bind: 'spread' },
     ] } });
 
+test('formal steps use frozen manifest resources while an independent test can supply resolved resources', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-formal-resources-'));
+  try {
+    const fixture = createFormalEvaluatorFixture(root, { domain: 'saxpy' });
+    const { execution_matrix: _matrix, ...savedPlan } = conditions();
+    savedPlan.resources = { cpu_set: '1', numa_node: 0 };
+    fs.writeFileSync(path.join(root, 'test-plan.json'), JSON.stringify(savedPlan));
+    const manifest = { ...fixture.manifest, digest: evaluatorContentSha256(root) };
+    fs.writeFileSync(path.join(root, 'manifest.json'), JSON.stringify(manifest));
+    const qualificationPath = path.join(root, 'qualification.json');
+    const qualification = JSON.parse(fs.readFileSync(qualificationPath, 'utf8'));
+    fs.writeFileSync(qualificationPath, JSON.stringify({ ...qualification, subject_digest: manifest.digest }));
+    const bundle = loadFormalEvaluatorBundle(root);
+    const input = { bundle, stagedEvaluatorRoot: '/evaluator', runtimeRoot: '/runtime',
+      candidateArtifact: { artifactId: 'candidate', path: '/candidate.so', sha256: null },
+      baselineArtifact: { artifactId: 'baseline', path: '/baseline.so', sha256: null },
+      correctnessTimeoutMs: 1000, performanceTimeoutMs: 1000, includePerformance: true };
+    const formal = createFormalEvaluatorSteps(input).filter(step => step.formal_context);
+    assert.ok(formal.some(step => step.step === 'CORRECTNESS'));
+    assert.ok(formal.some(step => step.step === 'PERFORMANCE'));
+    assert.ok(formal.every(step => step.formal_context!.resources.cpu_set === '0'));
+    const independent = createFormalEvaluatorSteps({ ...input, testPlan: savedPlan }).filter(step => step.formal_context);
+    assert.ok(independent.every(step => step.formal_context!.resources.cpu_set === '1'));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test('matrix conditions reject impossible resources and preserve legacy plans', () => {
   const plan = conditions();
   assert.deepEqual(parseValidationTestPlan(plan), plan);

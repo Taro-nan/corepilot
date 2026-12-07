@@ -89,14 +89,39 @@ export class RepositoryInspector {
   readonly root: string;
   private readonly inspected = new Map<string, InspectedFile>();
   private fileList: string[] | null = null;
+  private readonly revision?: string;
+  private gitObjects = new Map<string, string>();
+  private gitContent = new Map<string, Buffer>();
+  private oversized = new Set<string>();
 
-  constructor(repositoryRoot: string) {
+  constructor(repositoryRoot: string, revision?: string) {
     this.root = fs.realpathSync(path.resolve(repositoryRoot));
     if (!fs.statSync(this.root).isDirectory()) throw new Error('repository path must be a directory');
+    if (revision && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(revision)) throw new Error('repository revision must be a full commit ID');
+    this.revision = revision;
   }
 
   listFiles(): string[] {
     if (this.fileList) return [...this.fileList];
+    if (this.revision) {
+      const run = (args: string[]) => {
+        const result = spawnSync('git', ['-C', this.root, ...args], { encoding: 'buffer', windowsHide: true, timeout: 30_000, maxBuffer: 32 * 1024 * 1024 });
+        if (result.status !== 0) throw new Error(`cannot inspect committed repository: ${result.error?.message ?? result.stderr.toString('utf8').trim()}`);
+        return result.stdout;
+      };
+      const prefix = run(['rev-parse', '--show-prefix']).toString('utf8').replace(/\r?\n$/, '');
+      const records = run(['ls-tree', '-r', '-z', '--full-tree', this.revision]).toString('utf8').split('\0').filter(Boolean);
+      for (const record of records) {
+        const match = /^(100644|100755) blob ([a-f0-9]{40,64})\t([\s\S]+)$/.exec(record);
+        if (!match || !match[3].startsWith(prefix)) continue;
+        const relative = match[3].slice(prefix.length);
+        if (!relative || SENSITIVE.test(relative) || relative.split('/').slice(0, -1).some(segment => SKIP_DIRS.has(segment))) continue;
+        this.gitObjects.set(relative, match[2]);
+      }
+      if (this.gitObjects.size > MAX_FILES) throw new Error(`repository inspection exceeds ${MAX_FILES} files`);
+      this.fileList = [...this.gitObjects.keys()].sort();
+      return [...this.fileList];
+    }
     const tracked = spawnSync('git', ['-C', this.root, 'ls-files', '--cached', '-z'], {
       encoding: 'buffer', windowsHide: true, timeout: 10_000, maxBuffer: 16 * 1024 * 1024,
     });
@@ -137,6 +162,15 @@ export class RepositoryInspector {
 
   readFile(relative: string): string {
     if (!this.listFiles().includes(relative)) throw new Error(`repository file is not an indexed regular file: ${relative}`);
+    if (this.revision) {
+      this.prefetchGitFiles([relative]);
+      if (this.oversized.has(relative)) throw new Error(`repository file exceeds 2 MiB read limit: ${relative}`);
+      const data = this.gitContent.get(relative);
+      if (!data) throw new Error(`committed repository file is unavailable: ${relative}`);
+      if (data.includes(0)) throw new Error(`binary repository file cannot be read: ${relative}`);
+      this.inspected.set(relative, { path: relative, sha256: sha256(data), bytes: data.length });
+      return data.toString('utf8');
+    }
     const absolute = path.join(this.root, ...relative.split('/'));
     const real = fs.realpathSync(absolute);
     if (real !== absolute || !fs.statSync(real).isFile()) throw new Error(`repository file changed or is a link: ${relative}`);
@@ -146,6 +180,45 @@ export class RepositoryInspector {
     if (data.includes(0)) throw new Error(`binary repository file cannot be read: ${relative}`);
     this.inspected.set(relative, { path: relative, sha256: sha256(data), bytes: data.length });
     return data.toString('utf8');
+  }
+
+  private prefetchGitFiles(files: string[]): void {
+    if (!this.revision) return;
+    const pending = [...new Set(files)].filter(file => this.gitObjects.has(file) && !this.gitContent.has(file) && !this.oversized.has(file));
+    if (!pending.length) return;
+    const run = (args: string[], input: string, maxBuffer: number) => {
+      const result = spawnSync('git', ['-C', this.root, ...args], { input: Buffer.from(input), encoding: 'buffer', windowsHide: true, timeout: 60_000, maxBuffer });
+      if (result.status !== 0) throw new Error(`cannot read committed repository objects: ${result.error?.message ?? result.stderr.toString('utf8').trim()}`);
+      return result.stdout;
+    };
+    const ids = pending.map(file => this.gitObjects.get(file)!);
+    const lines = run(['cat-file', '--batch-check=%(objectname) %(objecttype) %(objectsize)'], ids.join('\n') + '\n', 4 * 1024 * 1024).toString('utf8').trimEnd().split('\n');
+    if (lines.length !== pending.length) throw new Error('incomplete committed repository object list');
+    const objects: Array<{ file: string; id: string; size: number }> = [];
+    for (let i = 0; i < pending.length; i++) {
+      const match = /^([a-f0-9]{40,64}) blob (\d+)$/.exec(lines[i]);
+      if (!match || match[1] !== ids[i]) throw new Error('invalid committed repository object');
+      const size = Number(match[2]);
+      if (size > MAX_TEXT_BYTES) this.oversized.add(pending[i]);
+      else objects.push({ file: pending[i], id: ids[i], size });
+    }
+    for (let start = 0; start < objects.length;) {
+      let end = start, bytes = 0;
+      while (end < objects.length && (end === start || bytes + objects[end].size < 16 * 1024 * 1024)) bytes += objects[end++].size;
+      const batch = objects.slice(start, end);
+      const output = run(['cat-file', '--batch'], batch.map(item => item.id).join('\n') + '\n', bytes + batch.length * 128 + 1024);
+      let offset = 0;
+      for (const item of batch) {
+        const newline = output.indexOf(10, offset);
+        if (newline < 0 || output.subarray(offset, newline).toString('utf8') !== `${item.id} blob ${item.size}`) throw new Error('invalid committed repository object data');
+        offset = newline + 1;
+        if (offset + item.size >= output.length || output[offset + item.size] !== 10) throw new Error('incomplete committed repository object data');
+        this.gitContent.set(item.file, output.subarray(offset, offset + item.size));
+        offset += item.size + 1;
+      }
+      if (offset !== output.length) throw new Error('unexpected committed repository object data');
+      start = end;
+    }
   }
 
   inspectedFiles(): InspectedFile[] { return [...this.inspected.values()].sort((left, right) => left.path.localeCompare(right.path)); }
@@ -165,6 +238,7 @@ export class RepositoryInspector {
   }
 
   inspectGit(): { git_commit: string | null; git_dirty: boolean | null } {
+    if (this.revision) return { git_commit: this.revision, git_dirty: null };
     const run = (args: string[]) => spawnSync('git', ['-C', this.root, ...args], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
     const commit = run(['rev-parse', '--verify', 'HEAD']);
     if (commit.status !== 0) {
@@ -208,7 +282,9 @@ export class RepositoryInspector {
     const selectedHeaders = publicHeaders.length ? publicHeaders : headers.filter((item) => !item.includes('/')).slice(0, 80);
     const sourceFiles = files.filter((item) => SOURCE.test(item) && !isProtected(item));
     const content = new Map<string, string>();
-    for (const file of [...new Set([...docs, ...ci, ...make, ...cmake, ...meson, ...configure, ...scripts, ...additionalBuilds.map(item => item.file), ...selectedHeaders, ...sourceFiles.slice(0, 500), ...tests.slice(0, 100), ...benchmarks.slice(0, 100), ...references.slice(0, 50)])].slice(0, 1200)) {
+    const toRead = [...new Set([...docs, ...ci, ...make, ...cmake, ...meson, ...configure, ...scripts, ...additionalBuilds.map(item => item.file), ...selectedHeaders, ...sourceFiles.slice(0, 500), ...tests.slice(0, 100), ...benchmarks.slice(0, 100), ...references.slice(0, 50)])].slice(0, 1200);
+    this.prefetchGitFiles(toRead);
+    for (const file of toRead) {
       try { content.set(file, this.readFile(file)); } catch { continue; }
     }
     const buildRequirements = inspectBuildRequirements(files, content);

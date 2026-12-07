@@ -64,5 +64,5 @@ export async function checkGeneratedPython(files: ValidationSourceFile[], perfor
     });
     child.stdin.on('error', () => {}); child.stdin.end(JSON.stringify({ files: python, performance }));
   });
-  if (errors?.length) throw new Error('Generated Python code has errors. Fix and resubmit the complete files:\n' + errors.join('\n'));
+  if (errors?.length) throw new Error('Generated Python code has errors:\n' + errors.join('\n'));
 }

@@ -2,41 +2,77 @@
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import type { TestingAsset, TestingAssetFile } from '../contracts/testing.js';
+import { categoryKey } from '../contracts/project.js';
 import { ApiError } from '../core/api-error.js';
 import { TestingStore } from '../storage/testing-store.js';
 import { bundleRelativePath } from '../runner/baseline-bundle-inspector.js';
 
 async function identity(filename: string): Promise<{ sha256: string; bytes: number }> {
   const hash = createHash('sha256'); let bytes = 0;
-  for await (const chunk of fs.createReadStream(filename)) { hash.update(chunk); bytes += chunk.byteLength; }
+  // Bound memory per file while avoiding a separate I/O turn for every 64 KiB.
+  for await (const chunk of fs.createReadStream(filename, { highWaterMark: 1024 * 1024 })) { hash.update(chunk); bytes += chunk.byteLength; }
   return { sha256: hash.digest('hex'), bytes };
 }
 function assetPath(value: string): string {
   try { return bundleRelativePath(value); }
-  catch { throw new ApiError(400, 'INVALID_TEST_FILE_PATH', '文件路径应位于库包内，不能包含绝对路径或上级目录。'); }
+  catch { throw new ApiError(400, 'INVALID_TEST_FILE_PATH', '库包内路径只支持英文字母、数字、下划线、点、加号和连字符，不能包含空格、绝对路径或上级目录。'); }
 }
 const libraryFilePattern = /\.(?:so(?:\.[A-Za-z0-9_.+-]+)?|dll|a|lib)$/i;
 
-/** User-uploaded subjects are immutable after entry selection; no project baseline is modified. */
+function preloadPaths(value: unknown, record: TestingAsset, entry: string): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.some(item => typeof item !== 'string')) throw new ApiError(400, 'INVALID_PRELOAD_PATHS', '预加载项必须是库文件路径列表。');
+  const paths = value.map(item => assetPath(item));
+  if (new Set(paths).size !== paths.length) throw new ApiError(400, 'INVALID_PRELOAD_PATHS', '预加载库不能重复。');
+  if (paths.some(item => item === entry || !record.entries.includes(item) || !record.files.some(file => file.path === item)))
+    throw new ApiError(400, 'INVALID_PRELOAD_PATHS', '预加载项必须是已上传的其他库文件，不能选择入口库。');
+  return paths;
+}
+
+function assetDigest(record: TestingAsset, entry: string, preloads: string[]): string {
+  const hash = createHash('sha256').update(entry).update('\0');
+  for (const file of record.files) hash.update(file.path).update('\0').update(file.sha256).update('\0');
+  // Empty preloads preserve the identity of assets created by older versions.
+  if (preloads.length) for (const item of ['corepilot-preload-paths-v1', ...preloads]) hash.update(item).update('\0');
+  return hash.digest('hex');
+}
+
+/** Uploaded contents and entry selection are immutable once finalized. */
 export class TestingAssetService {
   private readonly busy = new Set<string>();
   constructor(private readonly store: TestingStore) {}
 
-  create(input: { name: string; version?: string }): TestingAsset {
+  create(input: { name: string; version?: string; category?: string }): TestingAsset {
     if (!input || typeof input.name !== 'string' || !input.name.trim() || input.name.length > 160 ||
       (input.version !== undefined && (typeof input.version !== 'string' || input.version.length > 160))) {
       throw new ApiError(400, 'INVALID_TEST_ASSET', '请填写库文件名称，名称与版本最多 160 字。');
     }
+    if (input.category !== undefined && !categoryKey(input.category)) throw new ApiError(400, 'INVALID_CATEGORY', '请填写有效的类别。');
     const name = input.name.trim();
     const version = input.version?.trim() ?? '';
-    const duplicate = this.store.assets().find(asset => asset.name.trim().toLowerCase() === name.toLowerCase() && asset.version.trim() === version);
-    if (duplicate) throw new ApiError(409, 'TEST_ASSET_DUPLICATE', `库包“${name}${version ? ` ${version}` : ''}”已经上传过，请直接选择已有库包。`);
     const record: TestingAsset = { schema_version: 1, asset_id: randomUUID(), name, version,
-      state: 'UPLOADING', files: [], entries: [], entry_path: null, sha256: null, created_at: new Date().toISOString(), finalized_at: null };
+      ...(input.category === undefined ? {} : { category: input.category }), state: 'UPLOADING', files: [], entries: [], entry_path: null, sha256: null, created_at: new Date().toISOString(), finalized_at: null };
     this.store.saveAsset(record); return record;
   }
   get(id: string): TestingAsset { return this.store.asset(id); }
-  list(): TestingAsset[] { return this.store.assets(); }
+  list(includeArchived = false): TestingAsset[] { return this.store.assets().filter(asset => includeArchived || !asset.archived); }
+  rename(id: string, name: unknown): TestingAsset {
+    if (typeof name !== 'string' || !name.trim() || name.length > 160) {
+      throw new ApiError(400, 'INVALID_TEST_ASSET', '请填写库包名称，最多 160 字。');
+    }
+    return this.store.renameAsset(id, name.trim());
+  }
+  assignCategory(id: string, category: unknown): TestingAsset {
+    if (!categoryKey(category)) throw new ApiError(400, 'INVALID_CATEGORY', '请填写有效的类别。');
+    return this.store.updateAsset(id, asset => { asset.category = category as string; });
+  }
+  setArchived(id: string, archived: boolean): TestingAsset {
+    return this.store.updateAsset(id, asset => { asset.archived = archived; });
+  }
+  delete(id: string): void {
+    this.requireIdle(id);
+    this.store.deleteAsset(id);
+  }
   filesRoot(id: string): string { this.get(id); return path.join(this.store.assetRoot(id), 'files'); }
 
   private requireIdle(id: string): TestingAsset {
@@ -77,6 +113,12 @@ export class TestingAssetService {
 
   async verify(id: string): Promise<TestingAsset> {
     const record = this.get(id), root = this.filesRoot(id);
+    if (record.state === 'READY') {
+      try {
+        if (!record.entry_path || !record.entries.includes(record.entry_path) || !record.files.some(file => file.path === record.entry_path) ||
+            assetDigest(record, record.entry_path, preloadPaths(record.preload_paths, record, record.entry_path)) !== record.sha256) throw new Error('identity mismatch');
+      } catch { throw new ApiError(409, 'TEST_ASSET_CHANGED', '固定库包的入口、预加载配置或身份已变化，请重新上传。'); }
+    }
     for (const file of record.files) {
       const filename = path.join(root, ...file.path.split('/'));
       const stat = await fs.promises.lstat(filename);
@@ -86,21 +128,22 @@ export class TestingAssetService {
     }
     return record;
   }
-  async finalize(id: string, input: { entry_path: string }): Promise<TestingAsset> {
+  async finalize(id: string, input: { entry_path: string; preload_paths?: unknown }): Promise<TestingAsset> {
     const record = this.requireIdle(id);
     if (!input || typeof input.entry_path !== 'string') throw new ApiError(400, 'INVALID_TEST_ENTRY', '请选择需要测试的入口库文件。');
     const entry = assetPath(input.entry_path);
     if (!record.entries.includes(entry)) throw new ApiError(400, 'INVALID_TEST_ENTRY', '入口必须是已上传的库文件。');
+    const preloads = preloadPaths(input.preload_paths, record, entry);
     if (record.state === 'READY') {
       if (record.entry_path !== entry) throw new ApiError(409, 'TEST_ASSET_FROZEN', '这份库包已经固定了其他入口，请创建新版本。');
+      if (input.preload_paths !== undefined && JSON.stringify(record.preload_paths ?? []) !== JSON.stringify(preloads)) throw new ApiError(409, 'TEST_ASSET_FROZEN', '库包的预加载配置已固定，请创建新版本。');
       return record;
     }
     this.busy.add(id);
     try {
       await this.verify(id);
-      const hash = createHash('sha256').update(entry).update('\0');
-      for (const file of record.files) hash.update(file.path).update('\0').update(file.sha256).update('\0');
-      record.state = 'READY'; record.entry_path = entry; record.sha256 = hash.digest('hex'); record.finalized_at = new Date().toISOString();
+      record.state = 'READY'; record.entry_path = entry; record.sha256 = assetDigest(record, entry, preloads); record.finalized_at = new Date().toISOString();
+      if (preloads.length) record.preload_paths = preloads;
       this.store.saveAsset(record); return record;
     } finally { this.busy.delete(id); }
   }

@@ -61,7 +61,15 @@ export async function inspectRunnerBaselineBundle(input: RunnerBundleInspectionR
     files.set(relative, { filename, sha256: file.sha256 });
   }
   if (!files.has(entryPath) || !/\.so(?:\..*)?$/.test(entryPath)) throw new Error('entry_path must select an uploaded shared library');
+  const configured = input.preload_paths ?? [];
+  if (!Array.isArray(configured) || configured.some(item => typeof item !== 'string')) throw new Error('preload_paths must contain uploaded library paths');
+  const preloads = configured.map(bundleRelativePath);
+  if (new Set(preloads).size !== preloads.length || preloads.some(name => name === entryPath || !files.has(name) || !/\.so(?:\..*)?$/.test(name))) {
+    throw new Error('preload_paths must select distinct uploaded shared libraries other than the entry');
+  }
+  const profiled = preloads.length > 0;
   const issues: string[] = [];
+  const parseIssues = new Map<string, string>();
   const libraryFiles = [...files].filter(([relative]) => /\.so(?:\..*)?$/.test(relative));
   const parsed: RunnerBundleInspection['libraries'] = [];
   for (const [relative, file] of libraryFiles) {
@@ -69,7 +77,8 @@ export async function inspectRunnerBaselineBundle(input: RunnerBundleInspectionR
       output('readelf', ['-h', file.filename]), output('readelf', ['-d', file.filename]), output('readelf', ['-n', file.filename]),
     ]);
     if (header.failed || dynamic.failed) {
-      issues.push(`${relative}: readelf 无法读取 ELF 信息：${(header.failed ? header.text : dynamic.text).trim().slice(0, 300)}`);
+      const message = `${relative}: readelf 无法读取 ELF 信息：${(header.failed ? header.text : dynamic.text).trim().slice(0, 300)}`;
+      if (profiled) parseIssues.set(relative, message); else issues.push(message);
       continue;
     }
     const elf = {
@@ -79,7 +88,8 @@ export async function inspectRunnerBaselineBundle(input: RunnerBundleInspectionR
       build_id: notes.text.match(/Build ID:\s*([a-fA-F0-9]+)/)?.[1]?.toLowerCase() ?? 'unknown',
     };
     if (elf.class !== 'ELF64' || !elf.machine.toLowerCase().includes(process.arch === 'arm64' ? 'aarch64' : 'x86-64')) {
-      issues.push(`${relative}: ELF 架构 ${elf.class}/${elf.machine} 与 Runner ${process.arch} 不匹配`);
+      const message = `${relative}: ELF 架构 ${elf.class}/${elf.machine} 与 Runner ${process.arch} 不匹配`;
+      if (profiled) parseIssues.set(relative, message); else issues.push(message);
     }
     const soname = dynamic.text.match(/\(SONAME\).*\[([^\]]+)\]/)?.[1] ?? path.posix.basename(relative);
     const needed = [...dynamic.text.matchAll(/\(NEEDED\).*\[([^\]]+)\]/g)].map(match => match[1]);
@@ -88,16 +98,40 @@ export async function inspectRunnerBaselineBundle(input: RunnerBundleInspectionR
   }
   const sonames = new Set(parsed.map(item => item.soname));
   const bundledBySoname = new Map(parsed.map(item => [item.soname, item]));
+  const active = new Set<string>();
+  if (profiled) {
+    // Only roots and their declared ELF dependencies participate in the static
+    // check. An unrelated optional library is not a reason to reject the entry.
+    const byPath = new Map(parsed.map(item => [item.path, item]));
+    const pending = [entryPath, ...preloads];
+    while (pending.length) {
+      const current = pending.pop()!;
+      if (active.has(current)) continue;
+      active.add(current);
+      const bad = parseIssues.get(current);
+      if (bad) issues.push(bad);
+      const library = byPath.get(current);
+      if (!library) { if (!bad) issues.push(`${current}: 无法读取所选库的 ELF 信息`); continue; }
+      for (const needed of library.needed) {
+        for (const found of parsed.filter(item => item.soname === needed.soname)) pending.push(found.path);
+      }
+    }
+  }
   for (const library of parsed) {
-    if (bundledBySoname.get(library.soname)?.sha256 !== library.sha256) {
+    if ((!profiled || active.has(library.path)) && bundledBySoname.get(library.soname)?.sha256 !== library.sha256) {
       issues.push(`${library.soname}: 上传包中同名的库内容不一致，请保留所需版本`);
     }
   }
   const searchPaths = [...new Set(libraryFiles.map(([, file]) => path.dirname(file.filename)))];
-  const env = { ...process.env, LD_LIBRARY_PATH: searchPaths.join(':') };
+  const env = { ...process.env, LD_LIBRARY_PATH: searchPaths.join(':'), LD_PRELOAD: '' };
   const resolved = new Map<string, { soname: string; path: string; sha256: string }>();
   for (const library of parsed) {
-    const checked = await output('ldd', ['-r', files.get(library.path)!.filename], env);
+    if (profiled && !active.has(library.path)) continue;
+    // With explicit global preloads, individual -r checks report unresolved
+    // symbols that can legitimately be supplied by another selected library.
+    // Resolve DT_NEEDED here; actual combined loading is checked separately in
+    // a resource-controlled process before testing.
+    const checked = await output('ldd', [...(profiled ? [] : ['-r']), files.get(library.path)!.filename], env);
     for (const match of checked.text.matchAll(/^\s*(\S+)\s+=>\s+(\/\S+)\s+\(/gm)) {
       const filename = fs.realpathSync(match[2]);
       resolved.set(match[1], { soname: match[1], path: filename, sha256: await sha256(filename) });
@@ -121,10 +155,11 @@ export async function inspectRunnerBaselineBundle(input: RunnerBundleInspectionR
       }
     }
   }
-  for (const library of parsed) resolved.set(library.soname, {
+  for (const library of parsed.filter(item => !profiled || active.has(item.path))) resolved.set(library.soname, {
     soname: library.soname, path: files.get(library.path)!.filename, sha256: library.sha256,
   });
   return { ok: issues.length === 0 && parsed.some(item => item.path === entryPath),
+    ...(profiled ? { preload_paths: preloads, load_validation: 'DEFERRED_TO_CONTROLLED_PROCESS' as const } : {}),
     machine_identity_sha256: probeRunnerMachine().machine_identity_sha256, checked_at: new Date().toISOString(),
     entry_sha256: files.get(entryPath)!.sha256, libraries: parsed,
     resolved_libraries: [...resolved.values()].sort((a, b) => a.soname.localeCompare(b.soname)), issues: [...new Set(issues)] };

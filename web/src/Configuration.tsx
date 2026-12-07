@@ -2,10 +2,12 @@ import React, { useEffect, useState } from 'react';
 import type { OptimizationConfig } from '../../src/config/optimization-config';
 import type { ProjectRecord } from '../../src/contracts/project';
 import { MODEL_SOURCES } from '../../src/model/model-sources';
+import { DEEPSEEK_EFFORTS, deepSeekThinking, supportsDeepSeekThinking, type DeepSeekThinking } from '../../src/model/model-reasoning';
 import { request } from './api';
 import { Field, Panel, Badge, Feedback, Disclosure, CopyValue } from './components';
 import { useModelDiscovery } from './useModelDiscovery';
 import { MachinePicker } from './MachinePicker';
+import { PrecisionBudget } from './precision/PrecisionBudget';
 import { BuildValidation } from './BuildValidation';
 import type { TaskPreparationContext } from './TaskComposer';
 import type { ProjectSetup, ProjectValidationPlans } from '../../src/contracts/project-setup';
@@ -99,9 +101,33 @@ export function Configuration({ project, catalog, refresh, drafts, validationDra
   }
   if (loadError) return <Panel title="配置暂时无法读取"><Feedback text={loadError} bad /><div className="form-actions"><button onClick={() => setReload(n => n + 1)}>重新读取配置</button></div></Panel>;
   if (!config) return <div className="loading" role="status">正在读取项目配置…</div>;
-  const model = (key: string, value: unknown) => setConfig(c => c && ({ ...c, model: { ...c.model, [key]: value } }));
+  function updateModel(patch: Partial<OptimizationConfig['model']>) {
+    setConfig(c => {
+      if (!c) return c;
+      const old = c.model;
+      const next = { ...old, ...patch };
+      if (next.endpoint !== old.endpoint || next.model_id !== old.model_id) {
+        const wasDeepSeek = supportsDeepSeekThinking(old.endpoint, old.model_id);
+        const oldId = old.model_id.trim();
+        if (wasDeepSeek && old.reasoning_effort && !old.deepseek_thinking?.[oldId]) {
+          next.deepseek_thinking = { ...next.deepseek_thinking, [oldId]: deepSeekThinking(old) };
+        }
+        if (wasDeepSeek || next.endpoint !== old.endpoint || supportsDeepSeekThinking(next.endpoint, next.model_id)) {
+          delete next.reasoning_effort;
+        }
+      }
+      return { ...c, model: next };
+    });
+  }
+  const model = (key: keyof OptimizationConfig['model'], value: string | undefined) => updateModel({ [key]: value });
+  const deepSeek = supportsDeepSeekThinking(config.model.endpoint, config.model.model_id);
+  const thinking = deepSeekThinking(config.model);
+  const setThinking = (setting: DeepSeekThinking) => updateModel({
+    deepseek_thinking: { ...config.model.deepseek_thinking, [config.model.model_id.trim()]: setting },
+    reasoning_effort: undefined,
+  });
   const customEndpoint = !MODEL_SOURCES.some(source => source.id !== 'custom' && source.endpoint === config.model.endpoint);
-  const modelAdvancedSummary = [config.model.proxy ? '代理已配置' : '直连', '推理强度：' + (config.model.reasoning_effort || '默认')].join(' · ');
+  const modelAdvancedSummary = [config.model.proxy ? '代理已配置' : '直连', ...(!deepSeek ? ['推理强度：' + (config.model.reasoning_effort || '默认')] : [])].join(' · ');
   return <div className={`config-layout ${mode === 'validation' ? 'validation-layout' : ''}`}>{mode === 'settings' && <div className="section-nav" aria-label="项目设置分类">{[['model', '模型连接'], ['machine', '目标机器'], ['project', '项目信息'], ['advanced', '高级配置']].map(([id, title]) => <button key={id} disabled={busy} aria-pressed={section === id} className={section === id ? 'active' : ''} onClick={() => changeSection(id)}>{title}</button>)}<p>保存后供网页和 CLI 共用，仅影响后续任务。</p></div>}<div>
     {(dirty || busy) && <div className="config-state" role="status"><span>{busy ? (action === 'save' ? '正在保存配置…' : '正在保存配置并检查连接与结果…') : '有未保存的更改'}</span>{dirty && !busy && <button className="text-btn" onClick={() => { drafts.delete(project.project_id); setSelectedSymbols([]); setFeedback(null); if (mode === 'validation') setSection('validation'); setReload(n => n + 1); }}>放弃更改并重新读取</button>}</div>}
     {feedback && <Feedback text={feedback.text} bad={feedback.bad} />}
@@ -112,7 +138,7 @@ export function Configuration({ project, catalog, refresh, drafts, validationDra
         const endpoint = source?.endpoint ?? '';
         const stored = saved ? (JSON.parse(saved) as OptimizationConfig).model : undefined;
         setManualModelId(false);
-        setConfig(c => c && ({ ...c, model: { ...c.model, endpoint, model_id: '', api_key: stored?.endpoint === endpoint ? stored.api_key : undefined } }));
+        updateModel({ endpoint, model_id: '', api_key: stored?.endpoint === endpoint ? stored.api_key : undefined });
       }}>{MODEL_SOURCES.map(s => <option key={s.id} value={s.id}>{s.label}</option>)}</select></Field>
       {customEndpoint && <Field label="Endpoint"><input value={config.model.endpoint} onChange={e => model('endpoint', e.target.value)} placeholder="https://example.com/v1" /></Field>}
       <Field label="API Key" help="保留掩码表示不修改；也支持 ${ENV_VAR} 引用。"><input type="password" autoComplete="off" value={config.model.api_key ?? ''} onChange={e => model('api_key', e.target.value)} placeholder="输入新 Key 或环境变量引用" /></Field>
@@ -126,12 +152,21 @@ export function Configuration({ project, catalog, refresh, drafts, validationDra
         {discovery.models.length > 0 && <button type="button" className="text-btn" onClick={() => setManualModelId(value => !value)}>{manualModelId ? '从模型列表选择' : '手动输入模型 ID'}</button>}
       </div>
     </div><div className="model-list-status"><p className="hint model-discovery" aria-live="polite">{discovery.loading ? '正在加载模型…' : discovery.error ? `模型列表未加载：${discovery.error} 可手动输入模型 ID。` : `已加载 ${discovery.models.length} 个模型`}</p><button className="text-btn" disabled={busy || discovery.loading} onClick={discovery.refresh}>{discovery.loading ? '正在加载…' : '刷新列表'}</button></div>
-      <Disclosure title="高级连接与诊断" summary={modelAdvancedSummary} modified={!!config.model.proxy || !!config.model.reasoning_effort} className="model-advanced">
+      {deepSeek && <div className="form-grid">
+        <Field label="思考模式"><select value={thinking.enabled ? 'on' : 'off'} onChange={e => setThinking({ ...thinking, enabled: e.target.value === 'on' })}>
+          <option value="off">关闭</option><option value="on">开启</option>
+        </select></Field>
+        {thinking.enabled && <Field label="推理强度"><select value={thinking.effort} onChange={e => setThinking({ ...thinking, effort: e.target.value as DeepSeekThinking['effort'] })}>
+          {DEEPSEEK_EFFORTS.map(effort => <option key={effort} value={effort}>{{ low: '低', high: '高', max: '最高' }[effort]}（{effort}）</option>)}
+        </select></Field>}
+      </div>}
+      <Disclosure title="高级连接与诊断" summary={modelAdvancedSummary} modified={!!config.model.proxy || (!deepSeek && !!config.model.reasoning_effort)} className="model-advanced">
         <div className="form-grid">{!customEndpoint && <Field label="Endpoint"><input value={config.model.endpoint} onChange={e => model('endpoint', e.target.value)} placeholder="https://example.com/v1" /></Field>}
           <Field label="模型代理（可选）"><input value={config.model.proxy ?? ''} onChange={e => model('proxy', e.target.value || undefined)} placeholder="http://127.0.0.1:7890" /></Field>
-          <Field label="推理强度"><select value={config.model.reasoning_effort ?? ''} onChange={e => model('reasoning_effort', e.target.value || undefined)}>{['', 'minimal', 'low', 'medium', 'high'].map(v => <option key={v} value={v}>{v || '默认'}</option>)}</select></Field></div>
+          {!deepSeek && <Field label="推理强度"><select value={config.model.reasoning_effort ?? ''} onChange={e => model('reasoning_effort', e.target.value || undefined)}>{['', 'minimal', 'low', 'medium', 'high'].map(v => <option key={v} value={v}>{v || '默认'}</option>)}</select></Field>}</div>
         <p className="hint">验证工具调用会保存当前配置并向所选模型发送一次验证请求。模型列表可用不代表工具调用已经验证。</p><button disabled={busy} onClick={() => void run('model-test')}>验证工具调用</button>
       </Disclosure><div className="form-actions"><span className="hint">{dirty ? '保存以用于后续任务。正在执行的任务沿用原配置。' : '当前使用已保存的模型配置。'}</span><button className="primary" disabled={busy} onClick={() => void run('save')}>保存配置</button></div></Panel>}
+    {section === 'model' && <PrecisionBudget project={project.project_id} />}
     {section === 'machine' && <MachinePicker runner={config.runner} onChange={runner => setConfig(c => c && ({ ...c, runner }))} onSave={() => void run('save')} busy={busy} manage={manageMachines} />}
     {section === 'project' && <Panel title="项目信息"><dl className="definition"><dt>项目名称</dt><dd>{project.name}</dd><dt>默认分支</dt><dd>{project.source_branch ?? '当前检出版本'}</dd><dt>源码目录</dt><dd><CopyValue value={project.repository_root} label="源码目录" /></dd><dt>配置文件</dt><dd><CopyValue value={project.config_path} label="配置路径" /></dd></dl><p className="hint">任务可以选择其他分支和机器。构建命令、基线和测试条件统一在「构建与验证」维护。</p><button type="button" onClick={openValidation}>前往构建与验证</button></Panel>}
     {section === 'validation' && <BuildValidation projectId={project.project_id} config={config} catalog={catalog} selectedSymbols={selectedSymbols} onSelectedSymbolsChange={setSelectedSymbols} validationDrafts={validationDrafts} preparation={preparation} busy={busy} onChange={setConfig} onBuild={build => { setConfig(c => c && ({ ...c, build })); setArgs(JSON.stringify(build.args)); }} onBoundConfig={boundConfig} onSave={async () => { setBusy(true); setAction('save'); setFeedback(null); try { return await save(); } finally { setBusy(false); setAction(''); } }} onCheck={async () => { setBusy(true); setAction('check'); setFeedback(null); try { return await request<{ message: string }>(`/v1/projects/${project.project_id}/check`, 'POST', {}); } finally { setBusy(false); setAction(''); } }} />}

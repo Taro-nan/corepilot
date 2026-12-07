@@ -48,6 +48,8 @@ try {
   fs.cpSync(distRoot, path.join(packageRoot, 'app', 'dist'), { recursive: true });
   fs.writeFileSync(path.join(packageRoot, 'app', 'package.json'), `${JSON.stringify({ private: true, type: 'module' }, null, 2)}\n`);
   fs.mkdirSync(path.join(packageRoot, 'bin'), { recursive: true });
+  fs.copyFileSync(path.join(projectRoot, 'scripts', 'runner-install.sh'), path.join(packageRoot, 'install.sh'));
+  fs.chmodSync(path.join(packageRoot, 'install.sh'), 0o755);
   const launcher = `#!/usr/bin/env sh
 set -eu
 root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)"

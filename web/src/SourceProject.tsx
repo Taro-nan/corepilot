@@ -24,8 +24,12 @@ export function SourceBranchSelect({ repository, value, onChange, disabled = fal
 }
 
 
-export function AddProject({ close, added, projects }: { close: () => void; added: (project: ProjectRecord) => void; projects: ProjectRecord[] }) {
+export function AddProject({ close, added, projects, categories = [], initialCategory = '' }: { close: () => void; added: (project: ProjectRecord) => void; projects: ProjectRecord[]; categories?: string[]; initialCategory?: string }) {
   const [name, setName] = useState('');
+  const [category, setCategory] = useState(initialCategory);
+  const categoryListId = React.useId();
+  const availableCategories = [...new Set([...categories, ...projects.map(project => (project as ProjectRecord & { category?: unknown }).category)]
+    .filter((value): value is string => typeof value === 'string' && !!value.trim()).map(value => value.trim()))];
   const [root, setRoot] = useState('');
   const [config, setConfig] = useState('');
   const [branch, setBranch] = useState('');
@@ -51,15 +55,17 @@ export function AddProject({ close, added, projects }: { close: () => void; adde
   async function submit(e: React.FormEvent) {
     e.preventDefault(); setBusy(true); setError('');
     try {
+      if (!category.trim()) throw new Error('请填写项目类别。');
       const info = repository ?? await api.inspectRepository(root.trim());
       const selectedBranch = branch || info.branches.find(b => b.name === info.current_branch)?.name || info.branches[0]?.name;
-      const result = await api.addProject({ name: name.trim(), repository_root: root.trim(), ...(selectedBranch ? { source_branch: selectedBranch } : {}), ...(config.trim() ? { config_path: config.trim() } : {}) });
+      const result = await api.addProject({ name: name.trim(), category: category.trim(), repository_root: root.trim(), ...(selectedBranch ? { source_branch: selectedBranch } : {}), ...(config.trim() ? { config_path: config.trim() } : {}) });
       added(result.project);
     } catch (e) { setError((e as Error).message); }
     finally { setBusy(false); }
   }
   return <><Modal title="添加源码项目" onClose={() => { if (!busy) close(); }}><form onSubmit={e => void submit(e)}><fieldset className="source-project-fields" disabled={busy}>
     <Field label="项目名称"><input required autoFocus value={name} onChange={e => setName(e.target.value)} placeholder="例如 IPPI-FT" /></Field>
+    <Field label="类别" help="选择已有类别或输入新类别。"><input required pattern=".*\S.*" list={categoryListId} value={category} onChange={e => setCategory(e.target.value)} placeholder="输入或选择类别" /><datalist id={categoryListId}>{availableCategories.map(value => <option key={value} value={value} />)}</datalist></Field>
     <Field label="服务器上的源码目录" help="选择运行 phyopt 的服务器上的源码目录；本机部署时可直接浏览本机各盘符。"><div className="input-button"><input required value={root} onChange={e => { setRoot(e.target.value); setError(''); }} placeholder="D:\sources\my-library 或 /srv/sources/my-library" /><button type="button" onClick={() => setBrowsing(true)}><Icon name="folder" size={17} />浏览</button></div></Field>
     {inspecting && <p className="hint">正在读取 Git 分支…</p>}
     {repository && <SourceBranchSelect repository={repository} value={branch} onChange={setBranch} />}

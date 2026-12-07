@@ -17,7 +17,7 @@ import { loadOptimizationConfig, resolveRunnerConfig } from '../config/optimizat
 import { isRegisteredRunner } from '../config/runner-config.js';
 import { ExecutionMachineService } from './execution-machine-service.js';
 import { readFrozenValidationTestpack } from '../testpack/validation-freeze.js';
-import { exportGitSourceArchive } from '../workspace/git-source-archive.js';
+import { stageRpcSource } from '../workspace/rpc-source-staging.js';
 import { loadFormalEvaluatorBundle } from '../evaluator/formal-evaluator.js';
 import { validationCycleFromCommandExecutions, evaluatePerformanceGate, parsePerformanceMeasurements } from '../workspace/validation-runner.js';
 import { withRunnerValidationStatus } from '../workspace/validation-outcome.js';
@@ -176,7 +176,7 @@ export class ReproductionService {
       if (!plan) {
         if (facts.health.capabilities?.revalidation_origin_check !== 1) throw new Error('请升级 Runner：新的复现需要核对原正式实验和冻结清单。');
         const previous = original.declared_context.runner_execution_plan as Omit<ExperimentExecutionPlan, 'experiment'>;
-        if (!previous.candidate || !previous.evaluator) throw new Error('原计划缺少源码或测试资产身份');
+        if (!previous.candidate?.source_sha256 || !previous.evaluator) throw new Error('原计划缺少源码或测试资产身份');
         if (record.enable_performance) {
           const bundle = loadFormalEvaluatorBundle(frozen.evaluator!.root, { requireQualified: true, expected: { evaluatorId: previous.evaluator.evaluator_id, version: previous.evaluator.version, digest: previous.evaluator.digest } });
           requireRunnerSamplingOrder(facts.health, readValidationTestPlan(bundle.root, bundle.manifest).sampling.order);
@@ -186,9 +186,8 @@ export class ReproductionService {
         this.update(id, job.experiment_id, { status: 'PREPARING', phase: '导出冻结源码，准备全新构建目录', error: null });
         const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-reproduce-'));
         try {
-          const archive = await exportGitSourceArchive(record.repository_root!, job.source_commit, path.join(temporary, 'source.tar.gz'));
-          const source = await client.uploadSourceArchive({ filename: archive.path, sha256: archive.sha256, workspacePath: path.posix.join(root, 'source') }, signal);
-          if (source.source_sha256 !== previous.candidate.source_sha256) throw new Error('导出的冻结源码与原 Candidate 身份不同');
+          const source = await stageRpcSource({ repository: record.repository_root!, commit: job.source_commit, localDirectory: temporary,
+            remoteRoot: root, runner: client, expectedSourceDigest: previous.candidate.source_sha256, signal });
           const bundle = loadFormalEvaluatorBundle(frozen.evaluator!.root, { requireQualified: true, expected: { evaluatorId: previous.evaluator.evaluator_id, version: previous.evaluator.version, digest: previous.evaluator.digest } });
           const evaluatorArchive = path.join(temporary, 'evaluator.tar.gz');
           await execute('tar', ['-czf', evaluatorArchive, '-C', bundle.root, '.'], { windowsHide: true });

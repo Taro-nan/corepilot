@@ -1,3 +1,4 @@
+import { modelReasoningEffort } from '../model/model-reasoning.js';
 import path from 'node:path';
 import { PiOptimizationSession, withContinuationInstruction } from '../agent/pi-optimization-session.js';
 import { resolveOptimizationBudget } from '../contracts/optimization-session.js';
@@ -53,7 +54,7 @@ export async function executeSourceOptimization(input: {
     transport = createModelTransport(preflight.model_proxy);
     const modelConfig = {
       modelId: preflight.config.config.model.model_id, endpoint: preflight.config.config.model.endpoint,
-      apiKey: preflight.credential.apiKey, reasoningEffort: preflight.config.config.model.reasoning_effort,
+      apiKey: preflight.credential.apiKey, reasoningEffort: modelReasoningEffort(preflight.config.config.model),
       maxOutputTokens: preflight.config.config.model.max_output_tokens,
     };
     const models = createPiModels(modelConfig);

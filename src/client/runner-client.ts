@@ -9,10 +9,17 @@ import type {
   SubmitExperimentResponse,
   StagedSourceArchive,
   RunnerExecutionOutput,
+  PrecisionLibraryStagingRequest,
+  PrecisionLibraryStagingResponse,
 } from '../contracts/runner-rpc.js';
 import { RUNNER_PROTOCOL_VERSION, RUNNER_STORE_ROUTE } from '../contracts/runner-rpc.js';
 import type { RunnerToolchain } from '../contracts/build-planning.js';
 import type { RunnerBundleInspection, RunnerBundleInspectionRequest } from '../contracts/baseline-bundle.js';
+import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 
 interface RunnerErrorBody {
   error?: { code?: string; message?: string };
@@ -139,6 +146,31 @@ export class RunnerClient {
     return this.request('GET', `/experiments/${encodeURIComponent(experimentId)}/output`);
   }
 
+  /** Stream a content-addressed test record to the control, verifying every byte before publishing it. */
+  async downloadPrecisionCapture(experimentId: string, sha256: string, bytes: number, filename: string, signal?: AbortSignal): Promise<void> {
+    if (!this.storeInstanceId || !/^[a-f0-9]{64}$/.test(sha256) || !Number.isSafeInteger(bytes) || bytes < 0) throw new Error('invalid precision capture identity');
+    await fs.promises.mkdir(path.dirname(filename), { recursive: true });
+    const temporary = `${filename}.${randomUUID()}.tmp`;
+    try {
+      const response = await this.fetchImpl(this.baseUrl + this.guardedPath(`/experiments/${encodeURIComponent(experimentId)}/precision-captures/${sha256}`), {
+        headers: { authorization: `Bearer ${this.options.token}`, connection: 'close' },
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(900_000)]) : AbortSignal.timeout(900_000),
+      });
+      if (!response.ok || !response.body) throw new RunnerClientError(response.status, 'PRECISION_CAPTURE_UNAVAILABLE', 'Runner 未提供完整的精度原始数据。');
+      const hash = createHash('sha256'); let received = 0;
+      const meter = new Transform({ transform(chunk: Buffer, _encoding, callback) {
+        received += chunk.length;
+        if (received > bytes) return callback(new Error('precision capture exceeds the recorded length'));
+        hash.update(chunk); callback(null, chunk);
+      } });
+      const body = response.body;
+      const source = Readable.from((async function* () { for await (const chunk of body as unknown as AsyncIterable<Uint8Array>) yield chunk; })());
+      await pipeline(source, meter, fs.createWriteStream(temporary, { flags: 'wx', mode: 0o600 }));
+      if (received !== bytes || hash.digest('hex') !== sha256) throw new Error('precision capture length or SHA-256 mismatch');
+      await fs.promises.rename(temporary, filename);
+    } finally { await fs.promises.rm(temporary, { force: true }); }
+  }
+
   async uploadSourceArchive(input: { filename: string; sha256: string; workspacePath: string }, signal?: AbortSignal): Promise<StagedSourceArchive> {
     const { createReadStream } = await import('node:fs');
     const stream = createReadStream(input.filename);
@@ -164,10 +196,16 @@ export class RunnerClient {
     return this.request('POST', '/baseline-bundles/inspect', input, signal);
   }
 
-  private async request<T>(method: string, pathname: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  stagePrecisionLibraryContent(input: PrecisionLibraryStagingRequest, signal?: AbortSignal): Promise<PrecisionLibraryStagingResponse> {
+    if (!this.storeInstanceId) throw new RunnerClientError(null, 'RUNNER_STORE_IDENTITY_UNAVAILABLE', '库暂存需要 Runner 数据库身份保护。');
+    return this.request('POST', '/precision-library-content', input, signal, 900_000);
+  }
+
+  private async request<T>(method: string, pathname: string, body?: unknown, signal?: AbortSignal, timeoutOverrideMs?: number): Promise<T> {
+    signal?.throwIfAborted();
     let response: Response;
     const controller = new AbortController();
-    const timeoutMs = this.options.requestTimeoutMs ?? 10_000;
+    const timeoutMs = timeoutOverrideMs ?? this.options.requestTimeoutMs ?? 10_000;
     let timedOut = false;
     const timeout = setTimeout(() => {
       timedOut = true;

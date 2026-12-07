@@ -7,6 +7,8 @@ import { Badge, Empty, Feedback, Icon, Modal, Panel, time } from '../components'
 import { TestingComposer } from './TestingComposer';
 import { TestingAutoStart } from './TestingAutoStart';
 import { TestingAutoBatchStart } from './TestingAutoBatchStart';
+import { PrecisionWorkView } from './PrecisionWorkView';
+import { PrecisionWorkList } from './PrecisionWorkList';
 import { TestingResult } from './TestingResult';
 import { subjectCaption } from './testing-draft';
 import { useTestingOptions } from './useTestingOptions';
@@ -57,11 +59,18 @@ export function TestingWorkspace({ taskId, initialAssetId = '', projects, projec
   const autoFunctionName = params.get('function') ?? '';
   const autoFunctions = (params.get('functions') ?? autoFunctionName).split(',').map(value => value.trim()).filter(Boolean);
   const autoMappings = (params.get('mappings') ?? params.get('mapping') ?? '').split(',').map(value => value.trim()).filter(Boolean);
+  const autoCandidateKind = params.get('candidate_kind') === 'asset' ? 'asset' as const : 'source' as const;
+  const autoCandidateAssetId = params.get('candidate_asset') ?? '';
+  const autoAssetIds = (params.get('assets') ?? initialAssetId).split(',').map(value => value.trim()).filter(Boolean);
+  const autoBaselineAssetIds = (params.get('baselines') ?? '').split(',').map(value => value.trim()).filter(Boolean);
+  const autoPrimaryBaselineAssetId = autoBaselineAssetIds[0] ?? autoAssetIds.find(id => id !== autoCandidateAssetId) ?? initialAssetId;
   const autoModelProjectId = params.get('model') ?? autoProjectId;
+  const precisionWorkId = taskId === 'new' ? params.get('precision_work') : null;
+  if (precisionWorkId) return <PrecisionWorkView id={precisionWorkId} />;
   if (autoStart) {
-    if (options.data && (autoFunctions.length > 1 || autoMappings.length > 1)) return <TestingAutoBatchStart projectId={autoProjectId} targets={autoFunctions.map((functionName, index) => ({ functionName, mappingId: autoMappings[index] ?? '' }))} assetId={initialAssetId} assetIds={(params.get('assets') ?? initialAssetId).split(',').filter(Boolean)} inventoryId={params.get('inventory') ?? ''} projects={projects} options={options.data}
+    if (options.data && (autoFunctions.length > 1 || autoMappings.length > 1)) return <TestingAutoBatchStart projectId={autoProjectId} targets={autoFunctions.map((functionName, index) => ({ functionName, mappingId: autoMappings[index] ?? '' }))} assetId={autoPrimaryBaselineAssetId} assetIds={autoAssetIds} baselineAssetIds={autoBaselineAssetIds} candidateKind={autoCandidateKind} candidateAssetId={autoCandidateAssetId} inventoryId={params.get('inventory') ?? ''} projects={projects} options={options.data}
       created={(id, batchId) => navigate(id, batchId ? `batch=${encodeURIComponent(batchId)}` : undefined)} close={() => navigate()} />;
-    if (options.data) return <TestingAutoStart projectId={autoProjectId} functionName={autoFunctionName} assetId={initialAssetId} assetIds={(params.get('assets') ?? initialAssetId).split(',').filter(Boolean)} inventoryId={params.get('inventory') ?? ''} mappingId={params.get('mapping') ?? ''} modelProjectId={autoModelProjectId} projects={projects} options={options.data}
+    if (options.data) return <TestingAutoStart projectId={autoProjectId} functionName={autoFunctionName} assetId={autoPrimaryBaselineAssetId} assetIds={autoAssetIds} baselineAssetIds={autoBaselineAssetIds} candidateKind={autoCandidateKind} candidateAssetId={autoCandidateAssetId} inventoryId={params.get('inventory') ?? ''} mappingId={params.get('mapping') ?? ''} modelProjectId={autoModelProjectId} projects={projects} options={options.data}
       created={(id, batchId) => navigate(id, batchId ? `batch=${encodeURIComponent(batchId)}` : undefined)} close={() => navigate()} />;
     return <section className="precision-auto-start" aria-live="polite"><h1>正在准备精度对比</h1>{options.error ? <><Feedback text={'无法读取自动测试条件：' + options.error} bad /><button type="button" onClick={options.retry}>重新读取</button></> : <p role="status">正在读取执行机器、库包与测试方案…</p>}<button type="button" onClick={() => navigate()}>返回精度对比</button></section>;
   }
@@ -73,6 +82,7 @@ export function TestingWorkspace({ taskId, initialAssetId = '', projects, projec
   </>;
   return <>
     <div className="page-heading"><div><h1>测试任务</h1><p>比较源码或库包，独立查看正确性与性能。</p></div><button className="primary" disabled={!!localNotice} onClick={() => navigate('new')}><Icon name="plus" size={17} />创建测试任务</button></div>
+    <PrecisionWorkList projectId={projectId} open={id => navigate('new', `precision_work=${encodeURIComponent(id)}`)} />
     {localNotice && <p className="notice compact" role="status">{localNotice}</p>}
     {identityNotice && <p className="notice compact" role="status">{identityNotice}</p>}
     {error && <><Feedback text={error} bad /><button onClick={refresh}>重新读取</button></>}
