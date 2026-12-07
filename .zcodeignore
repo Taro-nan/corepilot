@@ -1,0 +1,61 @@
+node_modules/
+# Codex/工作助手本地记忆，不属于项目源码或发布产物
+.workbuddy/
+dist/
+.corepilot/
+/corepilot-data/
+# Tests and their fixtures are source assets; do not ignore tests/.
+/docs/dev-log/
+*.sqlite
+*.sqlite-*
+~$*.docx
+# real-machine raw evidence (hostname/user/IP/private data must NOT be committed)
+evidence/
+# reproducible source archives are large binaries; their manifest (SHA) is committed
+source-archives/**/*.tar.gz
+
+# VS Code extension test download cache
+.vscode-test/
+
+# VS Code extension package
+*.vsix
+
+# Local build/package output; retention rules: docs/development/repository-layout.md.
+/build/
+/web/test-results/
+/web/playwright-report/
+/.playwright-cli/
+/.tmp-model-test/
+__pycache__/
+*.pyc
+
+# ===== ↑ 以上同步自 .gitignore（「从 .gitignore 同步」只重写以上部分）=====
+.git/
+.hg/
+.svn/
+bower_components/
+jspm_packages/
+__pycache__/
+site-packages/
+venv/
+coverage/
+htmlcov/
+lcov-report/
+cmakefiles/
+cmake-build-*/
+bazel-*/
+pods/
+deriveddata/
+storybook-static/
+playwright-report/
+test-results/
+allure-results/
+allure-report/
+cdk.out/
+*.egg-info/
+*.dist-info/
+eggs/
+pip-wheel-metadata/
+wheels/
+# ----- ↑ 以上为 ZCode 默认排除规则（自定义规则请写在本行下方，不会被同步/恢复改动）-----
+# 自定义规则写在下方（本行提示可删除）

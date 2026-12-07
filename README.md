@@ -28,7 +28,7 @@ npm run build
 node dist/entry.js web --host 127.0.0.1 --port 4317 --data-dir ./corepilot-data
 ```
 
-浏览器访问 `http://127.0.0.1:4317`；停止服务可在启动终端按 Ctrl+C。创建任务之前仍需按界面配置项目、模型与执行机器。完整开发测试需另外安装 Python 3 和 Playwright Chromium，命令及 Linux 依赖说明见[贡献指南](CONTRIBUTING.md)。这些离线测试不能替代目标机实验。
+浏览器访问 `http://127.0.0.1:4317`；停止服务可在启动终端按 Ctrl+C。创建任务之前仍需按界面配置项目、模型与执行机器。完整开发测试需另外安装 Python 3 和 Playwright Chromium，命令及 Linux 依赖说明见[仓库结构与维护](docs/development/repository-layout.md)。这些离线测试不能替代目标机实验。
 
 产品与 npm 包统一使用 `corepilot`，命令为 `corepilot` 和 `corepilot-runner`，项目配置为 `corepilot.yaml`，用户设置与运行数据使用 `.corepilot/`，环境变量使用 `COREPILOT_*`。新生成的测试脚本使用 `COREPILOT_MEASUREMENT` 协议。已冻结测试包按各自清单读取，保持原始内容、摘要与资格记录不变。
 
