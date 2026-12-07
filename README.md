@@ -185,4 +185,4 @@ git diff --check
 
 文档入口见[文档索引](docs/README.md)。旧配置、补丁/多候选流程和外部 baseline 调查见[历史资料说明](docs/history/legacy-and-external-baselines.md)，不作为当前标准流程。
 
-开发入口见[贡献指南](CONTRIBUTING.md)和[仓库结构与维护](docs/development/repository-layout.md)。下一阶段的深度改进、优先级与验收标准统一记录在[性能工程清单](docs/roadmap/performance-depth.md)。
+开发入口见[仓库结构与维护](docs/development/repository-layout.md)。下一阶段的深度改进、优先级与验收标准统一记录在[性能工程清单](docs/roadmap/performance-depth.md)。

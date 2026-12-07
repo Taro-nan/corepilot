@@ -15,7 +15,6 @@
 | 测试辨别力、Runner 排队、统计区间、A/A 校准与源码复现 | [性能可信度与复现](guides/performance-assurance.md) |
 | 不连接服务核验证据归档完整性与身份关联 | [离线核验证据归档](guides/evidence-verification.md) |
 | 目录职责、文件保留/清理和工程检查 | [仓库结构与维护](development/repository-layout.md) |
-| 贡献流程和本地验证 | [贡献指南](../CONTRIBUTING.md) |
 | 网页使用、CLI 互通、Linux 常驻部署和备份 | [网页工作台指南](guides/web-workbench.md) |
 | 维护者注册机器、项目选择、状态检测与 CLI 复用 | [共享执行机器](guides/execution-machines.md) |
 | 接入新库、源码识别、构建命令与验证方案配置 | [新库接入配置](guides/library-setup.md) |
