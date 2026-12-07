@@ -35,3 +35,10 @@ __pycache__/
 /.tmp/
 /precision-*.yml
 /prep-*.yml
+
+# Browser profiles and captured UI artifacts from local sessions
+/.chrome-playwright-profile*/
+/playwright-extension-unpacked/
+/playwright-extension.crx
+/data/
+/test-results/
