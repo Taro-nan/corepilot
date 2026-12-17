@@ -37,10 +37,10 @@ test('TestingService plans preflight for the selected cases with their actual ro
       assert.equal(check.command.args[3], String(context.resources.threads));
       assert.deepEqual(check.input_preflight_resources, context.resources);
       assert.deepEqual(check.command.environment, execution.command.environment);
-      assert.equal(check.command.environment.COREPILOT_CORRECTNESS_ROLE, context.role);
-      assert.equal(check.command.environment.COREPILOT_TEST_SEED, '17');
-      assert.equal(check.command.environment.COREPILOT_CANDIDATE_API, 'candidate_api');
-      assert.equal(check.command.environment.COREPILOT_BASELINE_API, 'baseline_api');
+      assert.equal(check.command.environment.PHYOPT_CORRECTNESS_ROLE, context.role);
+      assert.equal(check.command.environment.PHYOPT_TEST_SEED, '17');
+      assert.equal(check.command.environment.PHYOPT_CANDIDATE_API, 'candidate_api');
+      assert.equal(check.command.environment.PHYOPT_BASELINE_API, 'baseline_api');
     }
     const targeted = await f.service.start({ ...input, case_ids: ['case-2'] });
     await waitTestingPreparation(f.service, targeted.task_id);
@@ -52,9 +52,9 @@ test('TestingService plans preflight for the selected cases with their actual ro
     if (spawnSync(python, ['--version'], { windowsHide: true }).status !== 0) return t.skip('Python unavailable for execution');
     const artifact = path.join(f.root, 'fixture-artifact'); fs.writeFileSync(artifact, 'not a library');
     const execute = (step: typeof checks[number]) => spawnSync(python,
-      [path.join(f.evaluatorRoot, 'support', 'corepilot_test.py'), '--preflight-inputs', artifact,
+      [path.join(f.evaluatorRoot, 'support', 'phyopt_test.py'), '--preflight-inputs', artifact,
         step.command.args[3], f.root, step.command.args[5]],
-      { env: { ...process.env, ...step.command.environment, COREPILOT_TEST_ASSETS_ROOT: f.evaluatorRoot }, encoding: 'utf8', windowsHide: true });
+      { env: { ...process.env, ...step.command.environment, PHYOPT_TEST_ASSETS_ROOT: f.evaluatorRoot }, encoding: 'utf8', windowsHide: true });
     const good = execute(checks[0]); assert.equal(good.status, 0, good.stderr);
     assert.match(good.stdout, /"status": "READY"/);
     const failedStep = targetedChecks[1], failed = execute(failedStep);
@@ -116,27 +116,27 @@ test('Runner applies the same declared resources to input preflight and its corr
     const artifact = path.join(f.root, 'artifact.bin'); fs.writeFileSync(artifact, 'fixture');
     const sha = createHash('sha256').update(fs.readFileSync(artifact)).digest('hex');
     setup.command.executable = python;
-    setup.command.args[0] = path.join(f.evaluatorRoot, 'support', 'corepilot_test.py');
+    setup.command.args[0] = path.join(f.evaluatorRoot, 'support', 'phyopt_test.py');
     setup.command.args[2] = artifact; setup.command.args[4] = f.root;
-    setup.command.cwd = f.evaluatorRoot; setup.command.environment.COREPILOT_TEST_ASSETS_ROOT = f.evaluatorRoot;
+    setup.command.cwd = f.evaluatorRoot; setup.command.environment.PHYOPT_TEST_ASSETS_ROOT = f.evaluatorRoot;
     correctness.formal_context!.artifact = { artifact_id: 'fixture', path: artifact, sha256: sha };
     const ctx = correctness.formal_context!;
     const observation = { kind: 'CORRECTNESS_CASE', role: ctx.role, subject_id: ctx.subject_id, sample_index: null, value: 'PASS', unit: null, validity: 'VALID',
       domain_payload: { parameters: ctx.parameters, artifact_identity: { sha256: sha, input_path: artifact, resolved_symbol_path: artifact }, evaluator_binary_identity: { sha256: 'a'.repeat(64) } } };
     correctness.command = { ...correctness.command, executable: process.execPath,
-      args: ['-e', `console.log(${JSON.stringify('COREPILOT_MEASUREMENT ' + JSON.stringify(observation))})`], cwd: f.evaluatorRoot,
-      environment: { ...correctness.command.environment, COREPILOT_TEST_ASSETS_ROOT: f.evaluatorRoot } };
+      args: ['-e', `console.log(${JSON.stringify('PHYOPT_MEASUREMENT ' + JSON.stringify(observation))})`], cwd: f.evaluatorRoot,
+      environment: { ...correctness.command.environment, PHYOPT_TEST_ASSETS_ROOT: f.evaluatorRoot } };
     executor.submit({ experiment: plan.experiment, steps: [setup, correctness], output_directory: path.join(f.root, 'pair', 'logs') });
     let status = executor.getExperiment(task.task_id)!;
     for (let i = 0; i < 100 && !['SUCCEEDED', 'FAILED'].includes(status.status); i++) { await delay(25); status = executor.getExperiment(task.task_id)!; }
     assert.equal(status.status, 'SUCCEEDED', status.failure?.message);
     assert.equal(seen.length, 2); assert.deepEqual(seen[0].resources, seen[1].resources);
     for (const key of ['OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'GOTO_NUM_THREADS', 'OMP_DYNAMIC', 'OMP_PLACES', 'OMP_PROC_BIND',
-      'COREPILOT_DECLARED_CPU_SET', 'COREPILOT_DECLARED_NUMA_NODE', 'COREPILOT_RESOURCE_ENFORCEMENT']) assert.equal(seen[0].environment[key], seen[1].environment[key], key);
+      'PHYOPT_DECLARED_CPU_SET', 'PHYOPT_DECLARED_NUMA_NODE', 'PHYOPT_RESOURCE_ENFORCEMENT']) assert.equal(seen[0].environment[key], seen[1].environment[key], key);
     const commands = executor.getCommandExecutions(task.task_id)!.command_executions;
     assert.deepEqual(commands[0].resource_context, commands[1].resource_context);
     assert.equal(executor.getMeasurements(task.task_id)!.measurements.length, 1, 'only the correctness command produces a measurement');
-    assert.match(commands[0].stdout, /COREPILOT_INPUT_PREFLIGHT/);
+    assert.match(commands[0].stdout, /PHYOPT_INPUT_PREFLIGHT/);
     invalidResources = true;
     const invalidId = task.task_id + '-invalid-resource';
     executor.submit({ experiment: { ...plan.experiment, experiment_id: invalidId }, steps: [setup, correctness], output_directory: path.join(f.root, 'invalid', 'logs') });
@@ -169,24 +169,24 @@ test('Linux Runner enforces the same CPU and NUMA policy for preflight and corre
     const sha = createHash('sha256').update(fs.readFileSync(artifact)).digest('hex');
     const resources = { threads: 1, cpu_set: String(cpu), numa_node: node };
     setup.input_preflight_resources = resources;
-    setup.command.executable = 'python3'; setup.command.args[0] = path.join(f.evaluatorRoot, 'support', 'corepilot_test.py');
+    setup.command.executable = 'python3'; setup.command.args[0] = path.join(f.evaluatorRoot, 'support', 'phyopt_test.py');
     setup.command.args[2] = artifact; setup.command.args[4] = f.root; setup.command.cwd = f.evaluatorRoot;
-    setup.command.environment = { ...setup.command.environment, COREPILOT_TEST_ASSETS_ROOT: f.evaluatorRoot, FIXTURE_INPUT_LOG: log, FIXTURE_SLEEP: '1' };
+    setup.command.environment = { ...setup.command.environment, PHYOPT_TEST_ASSETS_ROOT: f.evaluatorRoot, FIXTURE_INPUT_LOG: log, FIXTURE_SLEEP: '1' };
     correctness.formal_context!.resources = resources;
     correctness.formal_context!.artifact = { artifact_id: 'fixture', path: artifact, sha256: sha };
     const ctx = correctness.formal_context!;
     const observation = { kind: 'CORRECTNESS_CASE', role: ctx.role, subject_id: ctx.subject_id, sample_index: null, value: 'PASS', unit: null, validity: 'VALID',
       domain_payload: { parameters: ctx.parameters, artifact_identity: { sha256: sha, input_path: artifact, resolved_symbol_path: artifact }, evaluator_binary_identity: { sha256: 'a'.repeat(64) } } };
-    const code = 'import os,json,sys,time\ntime.sleep(0.1)\nwith open(os.environ["FIXTURE_INPUT_LOG"],"a") as f: f.write(json.dumps({"affinity":sorted(os.sched_getaffinity(0)),"resources":{k:os.environ.get(k) for k in ["OMP_NUM_THREADS","COREPILOT_DECLARED_CPU_SET","COREPILOT_DECLARED_NUMA_NODE"]}})+"\\n")\nprint("COREPILOT_MEASUREMENT "+sys.argv[1])';
+    const code = 'import os,json,sys,time\ntime.sleep(0.1)\nwith open(os.environ["FIXTURE_INPUT_LOG"],"a") as f: f.write(json.dumps({"affinity":sorted(os.sched_getaffinity(0)),"resources":{k:os.environ.get(k) for k in ["OMP_NUM_THREADS","PHYOPT_DECLARED_CPU_SET","PHYOPT_DECLARED_NUMA_NODE"]}})+"\\n")\nprint("PHYOPT_MEASUREMENT "+sys.argv[1])';
     correctness.command = { ...correctness.command, executable: 'python3', args: ['-c', code, JSON.stringify(observation)], cwd: f.evaluatorRoot,
-      environment: { ...correctness.command.environment, COREPILOT_TEST_ASSETS_ROOT: f.evaluatorRoot, FIXTURE_INPUT_LOG: log } };
+      environment: { ...correctness.command.environment, PHYOPT_TEST_ASSETS_ROOT: f.evaluatorRoot, FIXTURE_INPUT_LOG: log } };
     executor.submit({ experiment: plan.experiment, steps: [setup, correctness], output_directory: path.join(f.root, 'linux', 'logs') });
     let status = executor.getExperiment(task.task_id)!;
     for (let i = 0; i < 200 && !['SUCCEEDED', 'FAILED'].includes(status.status); i++) { await delay(25); status = executor.getExperiment(task.task_id)!; }
     assert.equal(status.status, 'SUCCEEDED', status.failure?.message);
     const rows = fs.readFileSync(log, 'utf8').trim().split(/\r?\n/).map(line => JSON.parse(line));
     assert.deepEqual(rows.map(row => row.affinity), [[cpu], [cpu]]);
-    assert.ok(rows.every(row => row.resources.OMP_NUM_THREADS === '1' && row.resources.COREPILOT_DECLARED_CPU_SET === String(cpu) && row.resources.COREPILOT_DECLARED_NUMA_NODE === String(node)));
+    assert.ok(rows.every(row => row.resources.OMP_NUM_THREADS === '1' && row.resources.PHYOPT_DECLARED_CPU_SET === String(cpu) && row.resources.PHYOPT_DECLARED_NUMA_NODE === String(node)));
     const commands = executor.getCommandExecutions(task.task_id)!.command_executions;
     assert.ok(commands.every(command => (command.resource_context as { validity?: string }).validity === 'VALID'));
     assert.equal(executor.getMeasurements(task.task_id)!.measurements.length, 1);
@@ -220,11 +220,11 @@ test('real Runner preflight failures reconcile into repair case and model contex
     const run = async (index: number, id: string, source = checks, label = 'target') => {
       const check = structuredClone(source[index]);
       check.command.executable = python;
-      check.command.args[0] = path.join(f.evaluatorRoot, 'support', 'corepilot_test.py');
+      check.command.args[0] = path.join(f.evaluatorRoot, 'support', 'phyopt_test.py');
       check.command.args[2] = artifacts[index]; check.command.args[4] = f.root;
       check.command.cwd = f.evaluatorRoot;
-      check.command.environment = { ...check.command.environment, COREPILOT_TEST_ASSETS_ROOT: f.evaluatorRoot,
-        COREPILOT_CANDIDATE_ARTIFACT: artifacts[0], COREPILOT_BASELINE_ARTIFACT: artifacts[1], FIXTURE_INPUT_LOG: log };
+      check.command.environment = { ...check.command.environment, PHYOPT_TEST_ASSETS_ROOT: f.evaluatorRoot,
+        PHYOPT_CANDIDATE_ARTIFACT: artifacts[0], PHYOPT_BASELINE_ARTIFACT: artifacts[1], FIXTURE_INPUT_LOG: log };
       const experiment = { ...structuredClone(plan.experiment), experiment_id: id };
       executor.submit({ experiment, steps: [check], output_directory: path.join(f.root, `run-${label}-${index}`, 'logs') });
       for (let attempt = 0; attempt < 100; attempt++) {
@@ -237,7 +237,7 @@ test('real Runner preflight failures reconcile into repair case and model contex
     const candidateRun = await run(0, task.task_id);
     assert.equal(candidateRun.status.status, 'FAILED');
     assert.equal(candidateRun.status.failure?.step, 'EVALUATOR_SETUP');
-    assert.match(candidateRun.status.failure!.message, /COREPILOT_INPUT_PREFLIGHT_ERROR:/);
+    assert.match(candidateRun.status.failure!.message, /PHYOPT_INPUT_PREFLIGHT_ERROR:/);
     const baselineRun = await run(1, task.task_id + '-baseline');
     assert.equal(baselineRun.status.status, 'FAILED');
     const observed = fs.readFileSync(log, 'utf8').trim().split(/\r?\n/).map(line => JSON.parse(line));
@@ -245,8 +245,8 @@ test('real Runner preflight failures reconcile into repair case and model contex
     assert.deepEqual(observed.map(row => row.artifact), artifacts.map(file => fs.realpathSync(file)));
     assert.ok(observed.every(row => row.candidate_api === 'candidate_api' && row.baseline_api === 'baseline_api'));
     for (const row of observed) assert.deepEqual(row.resources, { OMP_NUM_THREADS: '2', OPENBLAS_NUM_THREADS: '2', GOTO_NUM_THREADS: '2',
-      OMP_DYNAMIC: 'FALSE', OMP_PLACES: 'cores', OMP_PROC_BIND: 'spread', COREPILOT_DECLARED_CPU_SET: '0',
-      COREPILOT_DECLARED_NUMA_NODE: '0', COREPILOT_RESOURCE_ENFORCEMENT: 'ENFORCED' });
+      OMP_DYNAMIC: 'FALSE', OMP_PLACES: 'cores', OMP_PROC_BIND: 'spread', PHYOPT_DECLARED_CPU_SET: '0',
+      PHYOPT_DECLARED_NUMA_NODE: '0', PHYOPT_RESOURCE_ENFORCEMENT: 'ENFORCED' });
     assert.deepEqual(declarations.slice(0, 2), checks.map(check => check.input_preflight_resources));
     assert.equal((await run(0, fullTask.task_id + '-candidate', fullChecks, 'full')).status.status, 'SUCCEEDED');
     assert.equal((await run(1, fullTask.task_id + '-baseline', fullChecks, 'full')).status.status, 'SUCCEEDED');
@@ -256,11 +256,11 @@ test('real Runner preflight failures reconcile into repair case and model contex
     assert.equal(executor.getMeasurements(task.task_id)!.measurements.length, 0);
     f.setOutcome('FAILED', candidateRun.status.failure); f.setCommands(task.task_id, candidateRun.commands);
     const details = await f.service.get(task.task_id);
-    assert.match(details.task.execution.failure!.message, /COREPILOT_INPUT_PREFLIGHT_ERROR:/);
+    assert.match(details.task.execution.failure!.message, /PHYOPT_INPUT_PREFLIGHT_ERROR:/);
     assert.deepEqual(failedCorrectnessCaseIds(details), ['case-2']);
     const output = failedInputPreflightOutput(details);
     assert.ok(output?.includes('fixture input overflow'));
-    const structured = JSON.parse(output!.slice('COREPILOT_INPUT_PREFLIGHT '.length));
+    const structured = JSON.parse(output!.slice('PHYOPT_INPUT_PREFLIGHT '.length));
     assert.deepEqual(structured.cases.map((item: { case_id: string }) => item.case_id), ['case-2']);
 
     // Feed the reconciled Runner facts to the real repair orchestrator and inspect
@@ -282,7 +282,7 @@ test('real Runner preflight failures reconcile into repair case and model contex
       const repair = service.startRepair(task.task_id, project.project_id, { inventory_id: 'i', mapping_id: 'm', asset_ids: [], baseline_asset_ids: [] }, control);
       await internal.advanceRepair(repair.repair_id);
       assert.equal(service.getRepair(repair.repair_id, control).phase, 'GENERATING');
-      assert.match(modelInstructions, /COREPILOT_INPUT_PREFLIGHT /);
+      assert.match(modelInstructions, /PHYOPT_INPUT_PREFLIGHT /);
       assert.match(modelInstructions, /fixture input overflow/);
       assert.match(modelInstructions, /case-2/);
     } finally { await web.close(); }

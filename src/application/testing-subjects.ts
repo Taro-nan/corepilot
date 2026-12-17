@@ -47,7 +47,7 @@ export async function freezeSourceSubject(subject: Extract<TestingSubject, { kin
     library_paths: [path.posix.dirname(artifact)], dependencies: [], source: { project_id: project.project_id,
       branch: subject.branch, commit: identity.commit, tree: identity.tree, workspace: sourceRoot, build_root: buildRoot,
       build: { ...build, cwd: path.posix.join(sourceRoot, build.cwd), environment: { ...build.environment,
-        COREPILOT_SOURCE_ROOT: sourceRoot, COREPILOT_BUILD_ROOT: buildRoot, COREPILOT_ARTIFACT_ROOT: path.posix.join(context.remoteRoot, 'artifacts') } } } };
+        PHYOPT_SOURCE_ROOT: sourceRoot, PHYOPT_BUILD_ROOT: buildRoot, PHYOPT_ARTIFACT_ROOT: path.posix.join(context.remoteRoot, 'artifacts') } } } };
 }
 
 export async function stageSourceSubject(subject: TestingPreparedSubject, context: TestingSubjectContext): Promise<ExperimentExecutionStep> {

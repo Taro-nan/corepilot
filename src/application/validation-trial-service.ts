@@ -34,6 +34,7 @@ import type { ValidationCase } from '../contracts/validation-testpack.js';
 import { trialSummary } from './validation-trial-summary.js';
 import { assertGeneratedHarnessApis, assertGeneratedHarnessResolution, generatedHarnessUsage } from '../evaluator/generated-harness-compatibility.js';
 import { publishTrialRecord, trialRequestDigest, trialRequestIdentity } from '../storage/validation-trial-intake.js';
+import { writeFileAtomic } from '../storage/atomic-file.js';
 
 interface TrialRecord {
   schema_version: 1;
@@ -282,8 +283,8 @@ export class ValidationTrialService {
     const relativeArtifact = resolved.target.artifacts.candidate.relative_path;
     const isolatedArtifact = buildDefinition !== requestedBuild ? isolatedCmakeArtifact(requestedBuild, relativeArtifact) : null;
     const artifact = isolatedArtifact ? path.posix.join(layout.build_root, isolatedArtifact) : path.posix.join(candidateRoot, relativeArtifact);
-    const build = { ...buildDefinition, environment: { ...buildDefinition.environment, COREPILOT_SOURCE_ROOT: layout.source_root,
-      COREPILOT_BUILD_ROOT: layout.build_root, COREPILOT_ARTIFACT_ROOT: layout.artifacts_root } };
+    const build = { ...buildDefinition, environment: { ...buildDefinition.environment, PHYOPT_SOURCE_ROOT: layout.source_root,
+      PHYOPT_BUILD_ROOT: layout.build_root, PHYOPT_ARTIFACT_ROOT: layout.artifacts_root } };
     const buildCwd = path.posix.join(candidateRoot, build.cwd);
     const cases = resolved.bundle.correctness.cases;
     const workloads = resolved.bundle.workloads.workloads;
@@ -320,7 +321,7 @@ export class ValidationTrialService {
       record.baseline = { id: baseline.id, library: baseline.library, version: baseline.version, sha256: binding!.artifactDigest }; }
     const filename = this.trialPath(project, trialId);
     fs.mkdirSync(path.dirname(filename), { recursive: true });
-    const saveRecord = () => { const temporary = filename + '.tmp'; fs.writeFileSync(temporary, JSON.stringify(record, null, 2) + '\n', { mode: 0o600 }); fs.renameSync(temporary, filename); };
+    const saveRecord = () => writeFileAtomic(filename, JSON.stringify(record, null, 2) + '\n');
     if (request) {
       if (!publishTrialRecord(filename, record)) {
         const decided = existing();

@@ -85,7 +85,7 @@ export async function stageContentTreeViaRunner(input: {
     if (pin && (bytes !== pin.bytes || fileHash.digest('hex') !== pin.sha256.toLowerCase())) throw new Error(`RPC 资产内容已变化：${relative}`);
   }
   const expectedTree = tree.digest('hex');
-  const temporary = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'corepilot-rpc-assets-'));
+  const temporary = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'phyopt-rpc-assets-'));
   const archive = path.join(temporary, 'content.tar.gz'), list = path.join(temporary, 'files.txt');
   try {
     // Prefixing paths with ./ prevents tar from interpreting filenames as options.

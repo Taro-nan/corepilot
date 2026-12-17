@@ -7,7 +7,7 @@ import { ApiClient, ApiClientError } from '../src/client/api-client.js';
 import { TaskHost } from '../src/core/task-host.js';
 import { createHttpServer } from '../src/http/server.js';
 import { OptimizationWorkflowService } from '../src/workflow/optimization-workflow-service.js';
-import { startWebFixture, runFixtureCli } from './web-fixture.js';
+import { startWebFixture } from './web-fixture.js';
 import { seedBlockedValidation } from './validation-recovery-fixture.js';
 import { seedApprovalFacts, approveFixture } from './workflow-approval-fixture.js';
 
@@ -23,7 +23,7 @@ async function fixture() {
 async function restart(f: Awaited<ReturnType<typeof fixture>>) {
   await f.service.stop();
   const service = new OptimizationWorkflowService({ store: f.store, transportFactory: () => { throw new Error('delivery recovery must not use a Runner'); } });
-  const server = createHttpServer(new TaskHost(f.store), { host: '127.0.0.1', port: 0, workflowService: service, accessToken: f.token });
+  const server = createHttpServer(new TaskHost(f.store), { host: '127.0.0.1', port: 0, workflowService: service, auth: f.auth, accessToken: f.token });
   await new Promise<void>(resolve => server.once('listening', resolve));
   const address = server.address(); assert.ok(address && typeof address === 'object');
   const url = `http://127.0.0.1:${address.port}`;
@@ -63,9 +63,8 @@ test('a lost database write after Git advances is reconciled after service resta
     assert.equal(fs.readFileSync(note, 'utf8'), 'keep this local note');
     assert.equal(f.git('rev-parse', 'HEAD'), commit);
     assert.equal(f.store.getCandidateApproval(f.seeded.candidate.candidate_id)?.approval_status, 'APPROVED');
-    const cli = await runFixtureCli(restarted.url, f.token, ['workflow', 'delivery-check', f.record.workflow_id, '--json']);
-    assert.equal(cli.code, 0, cli.stderr);
-    assert.equal(JSON.parse(cli.stdout).workflow.delivery.commit, commit);
+    const reconciled = await restarted.api.reconcileWorkflowDelivery(f.record.workflow_id);
+    assert.equal(reconciled.workflow.delivery?.commit, commit);
     fs.unlinkSync(note);
     const cleaned = await restarted.api.cleanupWorkflowDelivery(f.record.workflow_id);
     assert.equal(cleaned.workflow.delivery_operation?.cleanup, 'DONE');
@@ -160,9 +159,7 @@ test('a pending request cannot be resumed after a newer validation invalidates i
     assert.match(checked.workflow.delivery_operation?.message ?? '', /候选或验证记录已变化/);
     await assert.rejects(f.api.resumeWorkflowDelivery(f.record.workflow_id), /候选或验证记录已变化/);
     const operationId = checked.workflow.delivery_operation!.operation_id;
-    const cli = await runFixtureCli(f.url, f.token, ['workflow', 'delivery-withdraw', f.record.workflow_id, '--operation-id', operationId, '--json']);
-    assert.equal(cli.code, 0, cli.stderr);
-    const withdrawn = JSON.parse(cli.stdout).workflow;
+    const withdrawn = (await f.api.withdrawWorkflowDelivery(f.record.workflow_id, operationId)).workflow;
     assert.equal(withdrawn.delivery_operation, undefined);
     assert.equal(withdrawn.delivery_history.length, 1);
     assert.equal(withdrawn.delivery_history[0].operation_id, operationId);
@@ -206,9 +203,8 @@ test('normal delivery keeps ignored user files made after the candidate was froz
     const note = path.join(f.seeded.workspace.editing, 'private-after-freeze.txt');
     fs.writeFileSync(note, 'keep this local note');
     fs.appendFileSync(path.join(f.repo, '.git', 'info', 'exclude'), '\nprivate-after-freeze.txt\n');
-    const result = await runFixtureCli(f.url, f.token, ['workflow', 'approve', f.record.workflow_id, '--commit-message', 'fixture delivery']);
-    assert.equal(result.code, 0, result.stderr);
-    assert.match(result.stdout, /未提交内容/);
+    const result = await f.api.requestWorkflowApprove(f.record.workflow_id, { commit_message: 'fixture delivery' });
+    assert.match(result.cleanup_warning ?? '', /未提交内容/);
     const commit = f.git('rev-parse', 'HEAD');
     assert.notEqual(commit, f.baseline);
     assert.equal(f.service.get(f.record.workflow_id)?.delivery_operation?.cleanup, 'NEEDS_ATTENTION');

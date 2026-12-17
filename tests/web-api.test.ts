@@ -6,10 +6,9 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { ApiClient } from '../src/client/api-client.js';
 import { loadOptimizationConfig, resolveRunnerConfig } from '../src/config/optimization-config.js';
-import { parseOptimizeCliInput } from '../src/config/optimize-cli-input.js';
 import { LibraryPackageLoader } from '../src/library-package/loader.js';
 import { OptimizationWorkflowService } from '../src/workflow/optimization-workflow-service.js';
-import { startWebFixture, runFixtureCli } from './web-fixture.js';
+import { startWebFixture } from './web-fixture.js';
 import type { DirectoryListing, RunnerConnectionCheck } from '../src/contracts/project.js';
 import { startRunnerHttpServer } from '../src/runner/http-server.js';
 import { createCandidateWorkspace, checkpointCandidate } from '../src/workspace/candidate-workspace.js';
@@ -22,18 +21,17 @@ test('browser session and CLI Bearer share projects, config, workflow IDs, repor
     assert.equal((await fetch(f.url + '/')).status, 200);
     assert.equal((await fetch(f.url + '/v1/health')).status, 200);
     assert.equal((await fetch(f.url + '/v1/projects')).status, 401);
-    assert.equal((await fetch(f.url + '/v1/session', { method: 'POST', body: JSON.stringify({ token: 'wrong' }) })).status, 401);
-    const login = await fetch(f.url + '/v1/session', { method: 'POST', headers: { origin: f.url, 'x-forwarded-proto': 'https' }, body: JSON.stringify({ token: f.token }) });
+    assert.equal((await fetch(f.url + '/v1/auth/login', { method: 'POST', body: JSON.stringify({ email: 'root', password: 'wrong' }) })).status, 401);
+    const login = await fetch(f.url + '/v1/auth/login', { method: 'POST', headers: { origin: f.url, 'x-forwarded-proto': 'https' }, body: JSON.stringify({ email: 'root', password: 'root' }) });
     assert.equal(login.status, 200);
-    const setCookie = login.headers.get('set-cookie')!; assert.match(setCookie, /HttpOnly; SameSite=Strict/); assert.match(setCookie, /Secure/);
+    const setCookie = login.headers.get('set-cookie')!; assert.match(setCookie, /HttpOnly; SameSite=Lax/); assert.match(setCookie, /Secure/);
     const cookie = setCookie.split(';')[0];
     const browser = (p: string, method = 'GET', body?: unknown, headers: Record<string, string> = {}) => fetch(f.url + p, { method,
       headers: { cookie, origin: f.url, 'content-type': 'application/json', ...headers }, body: body === undefined ? undefined : JSON.stringify(body) });
     const result = await browser('/v1/projects', 'POST', { name: 'Browser project', category: 'Test', repository_root: f.repo, config_path: f.configPath });
     assert.equal(result.status, 201); const { project } = await result.json();
-    const cli = await runFixtureCli(f.url, f.token, ['project', 'list']);
-    assert.equal(cli.code, 0, cli.stderr); assert.equal(JSON.parse(cli.stdout).projects[0].project_id, project.project_id);
     const api = new ApiClient(f.url, { token: f.token });
+    assert.equal((await api.listProjects()).projects[0].project_id, project.project_id);
     const config = (await (await browser(`/v1/projects/${project.project_id}/config`)).json()).config;
     assert.equal(config.model.api_key, '[redacted]'); assert.doesNotMatch(JSON.stringify(config), /fixture-model-secret/);
     config.model.model_id = 'changed-model';
@@ -52,13 +50,11 @@ test('browser session and CLI Bearer share projects, config, workflow IDs, repor
     const mismatch = await browser('/v1/workflows', 'POST', { ...payload, enable_performance: false }, { 'idempotency-key': 'shared-retry' });
     assert.equal(mismatch.status, 409);
     assert.equal((await mismatch.json()).error.code, 'WORKFLOW_REQUEST_CONFLICT');
-    const cliReport = await runFixtureCli(f.url, f.token, ['workflow', 'report', id, '--json']); assert.equal(cliReport.code, 0, cliReport.stderr);
+    const apiReport = await api.getOptimizationReport(id);
     const webReport = await (await browser(`/v1/workflows/${encodeURIComponent(id)}/report`)).json();
-    assert.deepEqual(JSON.parse(cliReport.stdout).workflow, webReport.report.workflow);
-    const status = await runFixtureCli(f.url, f.token, ['workflow', 'status', id, '--json']);
-    assert.equal(JSON.parse(status.stdout).execution_attached, false);
-    const watch = await runFixtureCli(f.url, f.token, ['workflow', 'watch', id, '--timeout', '1', '--interval', '0.1']);
-    assert.equal(watch.code, 1); assert.match(watch.stdout + watch.stderr, /未接管/);
+    assert.deepEqual(apiReport.report.workflow, webReport.report.workflow);
+    const status = await api.getOptimizationWorkflow(id) as { execution_attached?: boolean };
+    assert.equal(status.execution_attached, false);
     const cancellation = await browser(`/v1/workflows/${encodeURIComponent(id)}/cancel`, 'POST', {});
     assert.equal(cancellation.status, 409, 'a detached/non-executing task cannot claim cancellation was accepted');
     assert.equal((await cancellation.json()).error.code, 'WORKFLOW_NOT_ACTIVE');
@@ -74,9 +70,8 @@ test('browser session and CLI Bearer share projects, config, workflow IDs, repor
       assert.equal(pendingCancel.signal.aborted, true);
       assert.equal(f.service.get(id)?.status, 'CREATED', 'a request alone does not establish a terminal outcome');
     } finally { controllers.delete(id); }
-    const second = await runFixtureCli(f.url, f.token, ['optimize', '--project', project.project_id, '--performance', '--allow', 'kernel.c']);
-    assert.equal(second.code, 0, second.stderr); const secondId = second.stdout.match(/workflow:[\w-]+/)![0];
-    assert.equal((await (await browser(`/v1/workflows/${encodeURIComponent(secondId)}`)).json()).workflow.config_path, f.configPath);
+    const second = await api.submitOptimizationWorkflow({ project_id: project.project_id, enable_performance: true, candidate_scope: { include: ['kernel.c'], exclude: [] } }) as { workflow_id: string };
+    assert.equal((await (await browser(`/v1/workflows/${encodeURIComponent(second.workflow_id)}`)).json()).workflow.config_path, f.configPath);
     const crossed = await browser('/v1/projects', 'POST', {}, { origin: 'http://different.invalid' }); assert.equal(crossed.status, 403);
     assert.equal((await fetch(f.url + '/v1/projects', { headers: { cookie: cookie + '-tamper' } })).status, 401);
     const indexHtml = fs.readFileSync(path.join(webRoot, 'index.html'), 'utf8');
@@ -87,33 +82,7 @@ test('browser session and CLI Bearer share projects, config, workflow IDs, repor
     assert.equal((await fetch(f.url + '/%2e%2e%2fpackage.json')).status, 404);
     assert.equal((await fetch(f.url + '/v1/unknown')).status, 401);
     assert.equal((await browser('/v1/unknown')).status, 404);
-    assert.equal((await browser('/v1/session', 'DELETE')).status, 200);
-  } finally { await f.close(); }
-});
-
-test('a new project is editable immediately, preserves secrets and Package ownership, and discovers drafts through the shared loader', async () => {
-  const f = await startWebFixture();
-  try {
-    const p = f.projects.add({ name: 'Fresh project', repository_root: f.repo });
-    const c = f.projects.config(p.project_id); assert.equal(c.build.executable, ''); assert.equal(c.validation.testpack, '');
-    assert.ok((await f.projects.directories('')).path);
-    const secret = { ...c, model: { ...c.model, api_key: 'first-key', proxy: 'http://user:password@localhost:8080' }, runner: { mode: 'rpc' as const, endpoint: 'http://localhost:4327', token: 'runner-secret', request_timeout_ms: 1000, poll_interval_ms: 100 } };
-    f.projects.saveConfig(p.project_id, secret);
-    const masked = f.projects.config(p.project_id); assert.equal(masked.runner?.mode === 'rpc' && masked.runner.token, '[redacted]');
-    f.projects.saveConfig(p.project_id, { ...masked, model: { ...masked.model, model_id: 'other' } });
-    const preserved = loadOptimizationConfig(p.config_path).config;
-    assert.equal(preserved.model.api_key, 'first-key'); assert.equal(preserved.model.proxy, secret.model.proxy);
-    assert.equal(preserved.runner?.mode === 'rpc' && preserved.runner.token, 'runner-secret');
-    const packageConfig = { ...masked, validation: { testpack: '', library_package: { package_id: 'example-vector', package_version: '0.1.0', target_id: 'vector-scale-add' }, baseline_artifact: '/tmp/base.so' } };
-    f.projects.saveConfig(p.project_id, packageConfig);
-    assert.doesNotMatch(fs.readFileSync(p.config_path, 'utf8'), /^build:|^  testpack:/m);
-    const discovery = await f.projects.discover(p.project_id, 'kernel'); assert.equal(discovery.state, 'DRAFT');
-    const loader = new LibraryPackageLoader({ catalogRoot: path.join(f.dataDir, 'catalog') });
-    const drafts = loader.listPackages().filter(p => p.package_id.startsWith('project-')); assert.equal(drafts.length, 1);
-    assert.equal(drafts[0].qualification.state, 'DRAFT');
-    assert.throws(() => loader.resolveSelection({ package_id: drafts[0].package_id, package_version: drafts[0].version, target_id: loader.loadPackage(drafts[0].package_id, drafts[0].version).manifest.targets[0].target_id }, { requireQualified: true }));
-    assert.ok(loader.listPackages().some(p => p.package_id === 'ftblas'));
-    assert.equal(f.projects.add({ name: 'again', repository_root: f.repo }).project_id, p.project_id);
+    assert.equal((await browser('/v1/auth/logout', 'POST')).status, 200);
   } finally { await f.close(); }
 });
 
@@ -152,8 +121,8 @@ test('unfinished project configuration stays editable and requires a real testpa
 
 test('model discovery previews unsaved connections through the shared API without saving or invoking inference', async () => {
   const f = await startWebFixture();
-  const previousKey = process.env.COREPILOT_MODEL_API_KEY;
-  delete process.env.COREPILOT_MODEL_API_KEY;
+  const previousKey = process.env.PHYOPT_MODEL_API_KEY;
+  delete process.env.PHYOPT_MODEL_API_KEY;
   try {
     const p = f.projects.add({ name: 'Models', repository_root: f.repo, config_path: f.configPath });
     const api = new ApiClient(f.url, { token: f.token });
@@ -183,7 +152,7 @@ test('model discovery previews unsaved connections through the shared API withou
     f.projects.saveConfig(p.project_id, { ...config, model: { ...config.model, endpoint: alternate } });
     assert.equal(loadOptimizationConfig(f.configPath).config.model.api_key, undefined, 'saving a different endpoint must not reuse a masked key');
   } finally {
-    if (previousKey === undefined) delete process.env.COREPILOT_MODEL_API_KEY; else process.env.COREPILOT_MODEL_API_KEY = previousKey;
+    if (previousKey === undefined) delete process.env.PHYOPT_MODEL_API_KEY; else process.env.PHYOPT_MODEL_API_KEY = previousKey;
     await f.close();
   }
 });
@@ -212,7 +181,7 @@ test('Runner connection checks use real RPC independently of model, SSH, testpac
   const incompatible = http.createServer((_req, res) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ status: 'READY', protocol_version: 999 })); });
   await new Promise<void>(resolve => incompatible.listen(0, '127.0.0.1', resolve));
   const incompatibleAddress = incompatible.address(); assert.ok(incompatibleAddress && typeof incompatibleAddress === 'object');
-  const envName = 'COREPILOT_RUNNER_CONNECTION_FIXTURE';
+  const envName = 'PHYOPT_RUNNER_CONNECTION_FIXTURE';
   const previousEnv = process.env[envName]; process.env[envName] = 'runner-connection-fixture';
   try {
     const p = f.projects.add({ name: 'RPC connection', repository_root: f.repo });
@@ -245,13 +214,6 @@ test('Runner connection checks use real RPC independently of model, SSH, testpac
     await new Promise<void>(resolve => incompatible.close(() => resolve()));
     await runner.close(); await f.close();
   }
-});
-
-test('remote project CLI does not inspect local Git or configuration and rejects ambiguous inputs', () => {
-  const parsed = parseOptimizeCliInput(['--project', 'server-project', '--performance', '--watch'], '/nonexistent-client-path');
-  assert.equal(parsed.projectId, 'server-project'); assert.equal(parsed.enablePerformance, true); assert.equal(parsed.functionName, '');
-  assert.throws(() => parseOptimizeCliInput(['--project', 'server', '--config', 'local.yaml']));
-  assert.throws(() => parseOptimizeCliInput(['--project', ' ']));
 });
 
 test('project preflight checks the submitted function, accepts repository-relative config, and creates no workflow', async () => {
@@ -336,19 +298,15 @@ test('repository branches, project defaults and CLI branch overrides share froze
     assert.equal(retried.workflow_id, submitted.workflow_id);
     assert.equal(f.service.get(retried.workflow_id)?.baseline_commit, feature);
     await assert.rejects(api.submitOptimizationWorkflow({ project_id: project.project_id, source_branch: 'main', candidate_scope: scope }, { requestId: 'branch-request' }), /different optimization inputs/);
-    const cli = await runFixtureCli(f.url, f.token, ['optimize', '--project', project.project_id, '--branch', 'main', '--allow', 'kernel.c']);
-    assert.equal(cli.code, 0, cli.stderr);
-    const cliId = cli.stdout.match(/workflow:[\w-]+/)![0];
-    assert.equal(f.service.get(cliId)?.source_branch, 'main');
-    assert.equal(f.service.get(cliId)?.baseline_commit, main);
+    const cliWorkflow = await api.submitOptimizationWorkflow({ project_id: project.project_id, source_branch: 'main', candidate_scope: scope }) as { workflow_id: string };
+    assert.equal(f.service.get(cliWorkflow.workflow_id)?.source_branch, 'main');
+    assert.equal(f.service.get(cliWorkflow.workflow_id)?.baseline_commit, main);
     const legacy = await api.submitOptimizationWorkflow({ config_path: f.configPath, repository_root: f.repo, function_name: 'kernel', entry_file: null, candidate_scope: scope, enable_performance: false }, { requestId: 'legacy-no-branch' }) as { workflow_id: string };
     const legacyDigest = createHash('sha256').update(JSON.stringify({ config_path: f.configPath, function_name: 'kernel', entry_file: null, candidate_scope: scope, repository_root: f.repo, enable_performance: false })).digest('hex');
     assert.equal(f.service.get(legacy.workflow_id)?.request_digest, legacyDigest);
     const invalid = await fetch(`${f.url}/v1/workflows`, { method: 'POST', headers: { authorization: `Bearer ${f.token}`, 'content-type': 'application/json' }, body: JSON.stringify({ project_id: project.project_id, source_branch: 123 }) });
     assert.equal(invalid.status, 400);
     await assert.rejects(api.submitOptimizationWorkflow({ project_id: project.project_id, source_branch: 'missing' }), /找不到本地 Git 分支/);
-    assert.equal(parseOptimizeCliInput(['--project', project.project_id, '--branch', 'feature/vector']).sourceBranch, 'feature/vector');
-    assert.throws(() => parseOptimizeCliInput(['--project', project.project_id, '--branch', ' ']));
     const plain = path.join(f.root, 'plain'); fs.mkdirSync(plain);
     assert.equal((await api.inspectRepository(plain)).is_git, false);
     assert.equal(f.git('branch', '--show-current'), 'main');

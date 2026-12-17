@@ -1,6 +1,7 @@
 import type { CommandRecord } from '../contracts/command.js';
 import type { Event, RunnerJob, Task, TaskStatus } from '../contracts/index.js';
 import type { OptimizationStore } from './optimization-store.js';
+import type { ProjectSourceStore } from './project-source-store.js';
 import type { ProjectRecord } from '../contracts/project.js';
 import type { ExecutionMachineRecord } from '../contracts/execution-machine.js';
 import type { Candidate, Experiment, Measurement, OptimizationTask } from '../contracts/optimization-domain.js';
@@ -14,6 +15,7 @@ export interface LeaseRecord {
 
 /** 通用任务与 public workflow 的持久化边界。 */
 export interface TaskStore extends OptimizationStore {
+  readonly projectSources: ProjectSourceStore;
   init(): void;
   close(): void;
   createTaskWithJob(task: Task, taskEvent: Event, job: RunnerJob, jobEvent: Event): void;

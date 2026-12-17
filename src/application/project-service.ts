@@ -1,4 +1,3 @@
-import { modelReasoningEffort } from '../model/model-reasoning.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -84,12 +83,12 @@ export class ProjectService {
     for (const project of this.store.listProjects()) {
       const directory = path.resolve(this.dataDir, 'projects', project.project_id);
       const previous = path.resolve(project.config_path);
-      const next = path.join(directory, 'corepilot.yaml');
+      const next = path.join(directory, 'phyopt.yaml');
       if (path.dirname(previous) !== directory || previous === next) continue;
       const previousExists = fs.existsSync(previous), nextExists = fs.existsSync(next);
       if (!previousExists && !nextExists) throw new Error(`项目「${project.name}」的配置文件缺失，请恢复后重新启动。`);
       if (previousExists && nextExists && !fs.readFileSync(previous).equals(fs.readFileSync(next))) {
-        throw new Error(`项目「${project.name}」已存在不同的 corepilot.yaml，请先确认应使用的配置。`);
+        throw new Error(`项目「${project.name}」已存在不同的 phyopt.yaml，请先确认应使用的配置。`);
       }
       const moved = previousExists && !nextExists;
       if (moved) fs.renameSync(previous, next);
@@ -99,7 +98,16 @@ export class ProjectService {
     }
   }
 
-  list(includeArchived = false): ProjectRecord[] { return this.store.listProjects().filter(project => includeArchived || !project.archived); }
+  /** 绑定源码仓库时，repository_root 以仓库记录为准；其他调用方无需感知。 */
+  private bindSource(project: ProjectRecord): ProjectRecord {
+    if (!project.source_id) return project;
+    const source = this.store.projectSources.byId(project.source_id);
+    return source ? { ...project, repository_root: source.repository_root } : project;
+  }
+
+  list(includeArchived = false): ProjectRecord[] {
+    return this.store.listProjects().filter(project => includeArchived || !project.archived).map(project => this.bindSource(project));
+  }
   get(id: string): ProjectRecord {
     const project = this.store.getProject(id);
     if (!project) throw new Error('project not found');
@@ -120,13 +128,13 @@ export class ProjectService {
     }
     const source = input.source_branch === undefined ? undefined : resolveSourceBranch(root, input.source_branch);
     const id = randomUUID();
-    const configPath = input.config_path ? path.resolve(root, input.config_path) : path.join(this.dataDir, 'projects', id, 'corepilot.yaml');
+    const configPath = input.config_path ? path.resolve(root, input.config_path) : path.join(this.dataDir, 'projects', id, 'phyopt.yaml');
     if (input.config_path) loadOptimizationConfig(configPath);
     else {
       fs.mkdirSync(path.dirname(configPath), { recursive: true });
       fs.writeFileSync(configPath, stringifyOptimizationConfig({
         model: { model_id: 'configure-model', endpoint: 'https://api.example.com/v1', timeout_ms: 1200000 },
-        target: { ssh_alias: 'localhost', workspace_root: '/tmp/corepilot' },
+        target: { ssh_alias: 'localhost', workspace_root: '/tmp/phyopt' },
         build: { executable: '', args: [], cwd: '.', environment: {}, timeout_ms: 600000 },
         validation: { testpack: '' },
         runner: createRpcRunnerConfig(),
@@ -134,10 +142,26 @@ export class ProjectService {
       }), { mode: 0o600 });
     }
     const now = new Date().toISOString();
-    const project: ProjectRecord = { project_id: id, name: input.name.trim(), repository_root: root, config_path: configPath,
+    const firstSource = this.store.projectSources.list()[0];
+    const project: ProjectRecord = { project_id: id, name: input.name.trim(),
+      ...(firstSource ? { source_id: firstSource.source_id } : {}), repository_root: root, config_path: configPath,
       ...(source ? { source_branch: source.branch } : {}), ...(input.category === undefined ? {} : { category: input.category }), created_at: now, updated_at: now };
     this.store.saveProject(project);
     return project;
+  }
+
+  /** 把项目绑定到某个源码仓库；此后 repository_root 以仓库目录为准。 */
+  setSource(id: string, sourceId: string): ProjectRecord {
+    const project = this.store.getProject(id);
+    if (!project) throw new Error('project not found');
+    if (sourceId) {
+      const source = this.store.projectSources.byId(sourceId);
+      if (!source) throw new ApiError(404, 'SOURCE_NOT_FOUND', '源码仓库不存在。');
+      this.store.saveProject({ ...project, source_id: sourceId, repository_root: source.repository_root, updated_at: new Date().toISOString() });
+    } else {
+      this.store.saveProject({ ...project, source_id: undefined, updated_at: new Date().toISOString() });
+    }
+    return this.get(id);
   }
 
   assignCategory(id: string, category: unknown): ProjectRecord {
@@ -308,7 +332,7 @@ export class ProjectService {
     const transport = createModelTransport(resolveOptimizationProxy(loaded.config)?.proxy);
     try {
       return await verifyToolCalling({ endpoint: loaded.config.model.endpoint, modelId: loaded.config.model.model_id, apiKey: key,
-          reasoningEffort: modelReasoningEffort(loaded.config.model), maxOutputTokens: loaded.config.model.max_output_tokens }, { fetch: transport.fetch, timeoutMs: loaded.config.model.timeout_ms });
+          maxOutputTokens: loaded.config.model.max_output_tokens }, { fetch: transport.fetch, timeoutMs: loaded.config.model.timeout_ms });
     } finally { await transport.close(); }
   }
 
@@ -351,11 +375,25 @@ export class ProjectService {
 
   catalog() {
     const loader = new LibraryPackageLoader({ catalogRoot: path.join(this.dataDir, 'catalog') });
-    return loader.listPackages().map(p => {
+    const entries: ReturnType<typeof this.catalogEntry>[] = [];
+    for (const p of loader.listPackages()) {
+      try {
+        entries.push(this.catalogEntry(loader, p));
+      } catch {
+        // 评测器资产缺失时，包仍要出现在列表里，只是不带 target 细节。
+        entries.push({ ...p, library_name: p.package_id, functions: [], targets: [] } as ReturnType<typeof this.catalogEntry>);
+      }
+    }
+    return entries;
+  }
+
+  private catalogEntry(loader: LibraryPackageLoader, p: { package_id: string; version: string }) {
+    {
       const loaded = loader.loadPackage(p.package_id, p.version);
-      return { ...p, library_name: loaded.manifest.library.name, functions: loaded.manifest.functions, targets: loaded.manifest.targets.map(t => ({ target_id: t.target_id, function_id: t.function_id,
+      const entry = { ...p, library_name: loaded.manifest.library.name, functions: loaded.manifest.functions, targets: loaded.manifest.targets.map(t => ({ target_id: t.target_id, function_id: t.function_id,
         evaluator: { ...t.evaluator, qualification: loader.resolveSelection({ package_id: p.package_id, package_version: p.version, target_id: t.target_id }).bundle.qualification.status }, candidate_scope: t.candidate_scope })) };
-    });
+      return entry;
+    }
   }
 
   async discover(id: string, symbol?: string, build?: { command: string; cwd: string }, symbols?: string[]) {

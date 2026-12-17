@@ -70,7 +70,7 @@ test('no critical workloads is a valid performance contract; missing, duplicate 
 });
 
 test('executes every declared correctness case with its actual arguments', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-correctness-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-correctness-'));
   const pack = testpack(root);
   const result = await runValidationCycle({
     workspace: root,
@@ -89,7 +89,7 @@ test('executes every declared correctness case with its actual arguments', async
   fs.rmSync(root, { recursive: true, force: true });
 });
 test('keeps exit-code-only aggregate correctness compatible but marks it incomplete', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-correctness-legacy-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-correctness-legacy-'));
   const pack = testpack(root);
   pack.correctness.cases = pack.correctness.cases.map(({ args: _args, ...item }) => item);
   pack.correctness.command = nodeCommand(root, 'process.exit(0)');

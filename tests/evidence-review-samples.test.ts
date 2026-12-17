@@ -6,8 +6,8 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { gunzipSync, gzipSync } from 'node:zlib';
-import { exportReviewSamples, verifyReviewSamples } from '../src/application/evidence-review-samples.js';
-import { createReviewSamples, verifyReviewSamplesBytes } from '../src/application/review-samples.js';
+import { exportReviewSamples, verifyReviewSamples } from './helpers/evidence-review-samples.js';
+import { createReviewSamples, verifyReviewSamplesBytes } from './helpers/review-samples.js';
 import { evaluateStatisticalPerformance } from '../src/evaluator/performance-statistics.js';
 import { validationTestpackDigest } from '../src/testpack/validation-freeze.js';
 import { startWebFixture } from './web-fixture.js';
@@ -69,10 +69,10 @@ test('offline CLI emits a separately verified whitelist, preserving independent 
       tools.putBytes(archive, 'evaluator/private.sh', Buffer.from(secrets[3]));
     });
     const original = fs.readFileSync(source.output), out = path.join(f.root, 'review.json');
-    const cliArgs = process.env.COREPILOT_TEST_BUILT_CLI === '1' ? [path.resolve('dist/entry.js')] :
+    const cliArgs = process.env.PHYOPT_TEST_BUILT_CLI === '1' ? [path.resolve('dist/entry.js')] :
       ['--import', pathToFileURL(path.resolve('node_modules/tsx/dist/loader.mjs')).href, path.resolve('src/entry.ts')];
     const options = { cwd: f.root, encoding: 'utf8' as const, windowsHide: true,
-      env: { ...process.env, COREPILOT_SERVER_URL: 'http://127.0.0.1:1' } };
+      env: { ...process.env, PHYOPT_SERVER_URL: 'http://127.0.0.1:1' } };
     const exported = spawnSync(process.execPath, [...cliArgs, 'evidence', 'export-review', source.output, '--sha256', source.sha256, '--output', out, '--json'], options);
     assert.equal(exported.status, 0, exported.stderr);
     const response = JSON.parse(exported.stdout);
@@ -144,7 +144,7 @@ test('source evidence inconsistencies, unsupported evidence and existing destina
     assert.throws(() => exportReviewSamples(snapshot.artifact.archive_path, snapshot.artifact.archive_sha256, out), /已存在/);
     assert.equal(fs.readFileSync(out, 'utf8'), 'do not replace');
     assert.throws(() => exportReviewSamples(snapshot.artifact.archive_path, snapshot.artifact.archive_sha256, path.join(f.root, 'missing-directory', 'out.json')));
-    assert.deepEqual(fs.readdirSync(f.root).filter(name => name.startsWith('.corepilot-review-')), []);
+    assert.deepEqual(fs.readdirSync(f.root).filter(name => name.startsWith('.phyopt-review-')), []);
   } finally { await f.close(); }
 
   const legacy = await startWebFixture();
@@ -187,7 +187,7 @@ test('review package rejects changes even with a recomputed file hash, extra con
     mutate(value => { value.sampling.samples = 1000; value.policy.iterations = 20000; });
     mutate(value => { value.workloads.push(value.workloads[0]); });
     mutate(value => { let current = value; for (let i = 0; i < 70; i++) current = current.extra = {}; });
-    reject(original.replace('  "format":', '  "format": "COREPILOT_REVIEW_SAMPLES_V1",\n  "format":'));
+    reject(original.replace('  "format":', '  "format": "PHYOPT_REVIEW_SAMPLES_V1",\n  "format":'));
     reject(original.replace('"weight": 1', '"weight": 1e400'));
     reject(original.slice(0, -5));
     reject(Buffer.alloc(16 * 1024 * 1024 + 1, 32));

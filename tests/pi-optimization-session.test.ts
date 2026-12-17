@@ -6,12 +6,12 @@ import test from 'node:test';
 import { Type } from 'typebox';
 import type { AssistantMessage, Context } from '@earendil-works/pi-ai';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai/utils/event-stream';
-import { createPiModels, COREPILOT_PI_PROVIDER_ID } from '../src/model/pi-provider.js';
+import { createPiModels, PHYOPT_PI_PROVIDER_ID } from '../src/model/pi-provider.js';
 import { PiOptimizationSession, readOptimizationSessionEvents } from '../src/agent/pi-optimization-session.js';
 
 function fixture() {
   const models = createPiModels({ modelId: 'fixture', endpoint: 'http://fixture.invalid/v1', apiKey: 'never-persist-this-key' });
-  const model = models.getModel(COREPILOT_PI_PROVIDER_ID, 'fixture')!;
+  const model = models.getModel(PHYOPT_PI_PROVIDER_ID, 'fixture')!;
   const contexts: Context[] = [];
   const responses: AssistantMessage['content'][] = [];
   models.streamSimple = (_model, context) => {
@@ -29,7 +29,7 @@ function fixture() {
 }
 
 test('native Pi harness retains tools and investigation history across candidate boundaries and worker reopen', async () => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-pi-session-'));
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-pi-session-'));
   const f = fixture();
   const options = { directory, id: 'durable', models: f.models, model: f.model, systemPrompt: 'Optimize with evidence.' };
   let session = await PiOptimizationSession.open(options);
@@ -61,7 +61,7 @@ test('native Pi harness retains tools and investigation history across candidate
 });
 
 test('a progress-only response continues through Pi follow-up and an explicit stop preserves its reason', async () => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-pi-finish-'));
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-pi-finish-'));
   const f = fixture();
   const session = await PiOptimizationSession.open({ directory, id: 'finish', models: f.models, model: f.model, systemPrompt: 'Investigate.' });
   try {
@@ -75,7 +75,7 @@ test('a progress-only response continues through Pi follow-up and an explicit st
 });
 
 test('time-budget exhaustion creates a resumable boundary without claiming an optimization failure', async () => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-pi-budget-'));
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-pi-budget-'));
   const f = fixture();
   const session = await PiOptimizationSession.open({ directory, id: 'budget', models: f.models, model: f.model, systemPrompt: 'Investigate.' });
   try {
@@ -88,7 +88,7 @@ test('time-budget exhaustion creates a resumable boundary without claiming an op
 });
 
 test('a maximum-length user message remains readable in persisted session events', async () => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-pi-message-'));
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-pi-message-'));
   const f = fixture();
   const session = await PiOptimizationSession.open({ directory, id: 'message', models: f.models, model: f.model, systemPrompt: 'Investigate.' });
   try {
@@ -100,7 +100,7 @@ test('a maximum-length user message remains readable in persisted session events
     assert.ok(events.events.some(event => event.role === 'user' && event.text === text));
   } finally {
     await session.close();
-    if (path.dirname(path.resolve(directory)) !== path.resolve(os.tmpdir()) || !path.basename(directory).startsWith('corepilot-pi-message-')) throw new Error('unexpected fixture path');
+    if (path.dirname(path.resolve(directory)) !== path.resolve(os.tmpdir()) || !path.basename(directory).startsWith('phyopt-pi-message-')) throw new Error('unexpected fixture path');
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });

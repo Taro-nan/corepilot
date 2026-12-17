@@ -45,10 +45,10 @@ test('wrapper runs both roles separately and detects changed artifacts', () => {
       const result = spawnSync('python', ['-c', DIAGNOSTIC_WRAPPER, JSON.stringify({ probe_dir: path.join(root, dir), code, hypothesis: 'test', roles })], { encoding: 'utf8' });
       assert.equal(result.status, 0, result.stderr); return JSON.parse(result.stdout);
     };
-    const output = execute('clean', 'import os; print(os.environ["COREPILOT_DIAGNOSTIC_ROLE"])');
+    const output = execute('clean', 'import os; print(os.environ["PHYOPT_DIAGNOSTIC_ROLE"])');
     assert.equal(output.classification, 'DEVELOPMENT_DIAGNOSTIC_ONLY');
     assert.deepEqual(output.results.map((x: { stdout: { text: string } }) => x.stdout.text.trim()), ['CANDIDATE', 'BASELINE']);
-    const changed = execute('changed', 'import os; open(os.environ["COREPILOT_DIAGNOSTIC_LIBRARY"],"w").write("changed")');
+    const changed = execute('changed', 'import os; open(os.environ["PHYOPT_DIAGNOSTIC_LIBRARY"],"w").write("changed")');
     assert.equal(changed.results[0].status, 'ARTIFACT_CHANGED');
     assert.equal(changed.results.length, 1);
     assert.equal(fs.readFileSync(a, 'utf8'), 'candidate');

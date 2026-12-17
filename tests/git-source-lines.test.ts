@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { readGitSourceLines } from '../src/workspace/git-source-lines.js';
 
 test('reads a numbered range from a multi-megabyte committed blob without loading the full file', async () => {
-  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-source-lines-'));
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-source-lines-'));
   const git = (...args: string[]) => execFileSync('git', ['-C', repo, ...args], { windowsHide: true, encoding: 'utf8' }).trim();
   try {
     git('init', '-q'); git('config', 'user.email', 'fixture@example.invalid'); git('config', 'user.name', 'Fixture');

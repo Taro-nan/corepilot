@@ -11,7 +11,7 @@ import type { ControlIdentity } from './control-identity.js';
 
 export const RUNNER_PROTOCOL_VERSION = 1;
 /** A versioned route prevents old Runners from ignoring an identity guard. */
-export const RUNNER_STORE_ROUTE = '/_corepilot/runner-stores/';
+export const RUNNER_STORE_ROUTE = '/_phyopt/runner-stores/';
 
 export interface RunnerHealth {
   runner_id: string;
@@ -106,7 +106,7 @@ export interface ExperimentExecutionStep {
   command: ValidationCommand;
   /** Selects the immutable root in which the command is allowed to run. */
   execution_domain?: 'CANDIDATE' | 'EVALUATOR';
-  /** Parse COREPILOT_MEASUREMENT-prefixed JSON lines emitted on stdout. */
+  /** Parse PHYOPT_MEASUREMENT-prefixed JSON lines emitted on stdout. */
   measurements_from_stdout?: boolean;
   /** Required semantic identity for each Formal Evaluator case/iteration. */
   formal_context?: FormalExecutionContext;

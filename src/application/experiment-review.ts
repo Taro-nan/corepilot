@@ -12,7 +12,7 @@ type Source = { workflow: OptimizationWorkflowRecord; task: OptimizationTask; ca
 type PlanStatus = 'AVAILABLE' | 'MISSING' | 'MISMATCH' | 'INVALID';
 type Plan = { status: PlanStatus; testpack: ValidationTestpack | null };
 
-export const EXPERIMENT_REVIEW_FORMAT = 'COREPILOT_EXPERIMENT_REVIEW_V1';
+export const EXPERIMENT_REVIEW_FORMAT = 'PHYOPT_EXPERIMENT_REVIEW_V1';
 export const EXPERIMENT_REVIEW_NOTICE = '仅为单次实验的本机事实数值投影。数值、种子和阈值可能敏感，分享前须人工审阅。快照不证明来源、目标机执行、正确性、样本同步完整、批准或交付。';
 export const EXPERIMENT_RECALC_NOTICE = '只重算数值，不证明记录来源、测试条件、正确性或审批。';
 const sha = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/i.test(value);

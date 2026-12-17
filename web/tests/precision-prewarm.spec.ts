@@ -1,9 +1,10 @@
+import { loginAsRoot } from './auth-fixture.js';
 import { test, expect } from '@playwright/test';
 import { startWebFixture } from '../../tests/web-fixture.js';
 
 test('baseline package selection stays local on forward and backward navigation', async ({ page }) => {
   test.setTimeout(30_000);
-  const fixture = await startWebFixture({ webRoot: process.env.COREPILOT_PRECISION_WEBROOT });
+  const fixture = await startWebFixture({ webRoot: process.env.PHYOPT_PRECISION_WEBROOT });
   try {
     const project = fixture.projects.add({ name: 'Scratch source', category: 'IPPI', repository_root: fixture.repo, config_path: fixture.configPath });
     const created = fixture.testing.assets.create({ name: 'Scratch library', category: 'IPPI' });
@@ -21,8 +22,7 @@ test('baseline package selection stays local on forward and backward navigation'
       calls.push(route.request().url()); await route.abort();
     });
     await page.goto(fixture.url);
-    await page.getByLabel('管理员访问凭据').fill(fixture.token);
-    await page.getByRole('button', { name: '进入工作台' }).click();
+    await loginAsRoot(page);
     await page.getByLabel('当前项目').selectOption(project.project_id);
     await page.getByRole('navigation').getByRole('button', { name: '精度对比', exact: true }).click();
     await page.getByRole('checkbox', { name: /Scratch library/ }).check();

@@ -95,11 +95,11 @@ function applyTestEnvironment(input: FormalEvaluatorStepInput, steps: Experiment
   if (input.testPlan || fs.existsSync(path.join(input.bundle.root, TEST_PLAN_FILE))) {
     const testPlan = input.testPlan ?? readValidationTestPlan(input.bundle.root, input.bundle.manifest);
     for (const step of steps) step.command.environment = { ...step.command.environment,
-      ...testPlanEnvironment(testPlan), COREPILOT_TEST_ASSETS_ROOT: input.stagedEvaluatorRoot };
+      ...testPlanEnvironment(testPlan), PHYOPT_TEST_ASSETS_ROOT: input.stagedEvaluatorRoot };
     for (const step of steps) step.command.environment = { ...step.command.environment,
-      ...(input.candidateSourceRoot ? { COREPILOT_CANDIDATE_SOURCE_ROOT: input.candidateSourceRoot } : {}),
-      COREPILOT_BASELINE_ARTIFACT: input.baselineArtifact.path,
-      COREPILOT_CANDIDATE_ARTIFACT: input.candidateArtifact.path };
+      ...(input.candidateSourceRoot ? { PHYOPT_CANDIDATE_SOURCE_ROOT: input.candidateSourceRoot } : {}),
+      PHYOPT_BASELINE_ARTIFACT: input.baselineArtifact.path,
+      PHYOPT_CANDIDATE_ARTIFACT: input.candidateArtifact.path };
     for (const step of steps) if (step.formal_context?.resources.omp_proc_bind) step.command.environment.OMP_PROC_BIND = step.formal_context.resources.omp_proc_bind;
   }
   for (const step of steps) step.command.environment = { ...step.command.environment, ...EVALUATOR_EXECUTION_ENVIRONMENT };

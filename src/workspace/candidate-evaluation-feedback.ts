@@ -15,9 +15,9 @@ function boundedRecord(value: Record<string, unknown>): Record<string, unknown> 
 
 function diagnosticObservation(stdout: string, caseId: string): Record<string, unknown> | null {
   for (const line of stdout.split(/\r?\n/)) {
-    if (!line.startsWith('COREPILOT_MEASUREMENT ') || line.length > 65_536) continue;
+    if (!line.startsWith('PHYOPT_MEASUREMENT ') || line.length > 65_536) continue;
     try {
-      const observation = record(JSON.parse(line.slice('COREPILOT_MEASUREMENT '.length)));
+      const observation = record(JSON.parse(line.slice('PHYOPT_MEASUREMENT '.length)));
       if (observation?.kind === 'CORRECTNESS_CASE' && observation.subject_id === caseId) return boundedRecord(observation);
     } catch {
       continue;

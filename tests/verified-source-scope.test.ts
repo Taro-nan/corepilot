@@ -10,10 +10,8 @@ import { runPublicAgentWorkflow } from '../src/workflow/public-agent-workflow.js
 import { loadPublicOptimizationPreflight } from '../src/workflow/public-optimization.js';
 import { loadOptimizationConfig } from '../src/config/optimization-config.js';
 import { hypothesisProposal } from './hypothesis-fixture.js';
-import { runCommandArgs } from '../src/cli-interactive/commands.js';
-import type { WorkbenchContext } from '../src/cli-interactive/context.js';
 import { seedBlockedValidation } from './validation-recovery-fixture.js';
-import { runFixtureCli, startWebFixture } from './web-fixture.js';
+import { startWebFixture } from './web-fixture.js';
 
 const scope = { include: ['kernel.c'], exclude: [] };
 
@@ -43,37 +41,8 @@ test('verified public intake and preflight require the same explicit scope, and 
     const bad = await tools.execute('create_file', { path: 'tests/oracle.c', content: 'forbidden' }, new AbortController().signal);
     assert.equal(bad.isError, true);
     assert.equal(fs.existsSync(path.join(f.repo, 'tests', 'oracle.c')), false);
-    const cliMissing = await runFixtureCli(f.url, f.token, ['check', '--config', f.configPath, '--function', 'kernel']);
-    assert.notEqual(cliMissing.code, 0);
-    assert.match(cliMissing.stderr, /允许修改/);
-    const cliChecked = await runFixtureCli(f.url, f.token, ['check', '--config', f.configPath, '--function', 'kernel', '--allow', 'kernel.c']);
-    assert.equal(cliChecked.code, 0, cliChecked.stderr);
-    assert.match(cliChecked.stdout, /允许修改：kernel\.c/);
-    const projectChecked = await runFixtureCli(f.url, f.token, ['project', 'check', project.project_id, '--allow', 'kernel.c']);
-    assert.equal(projectChecked.code, 0, projectChecked.stderr);
-    assert.match(projectChecked.stdout, /允许修改：kernel\.c/);
     assert.equal(f.modelRequests.inference, 0);
   } finally { await f.close(); }
-});
-
-test('interactive verified optimization without a branch asks for its authorized file', async () => {
-  const f = await startWebFixture(); const cwd = process.cwd();
-  let selected = '';
-  const context = { hasConfig: () => true, configPath: f.configPath, getApi: async () => new ApiClient(f.url, { token: f.token }),
-    setCurrentWorkflow: (id: string) => { selected = id; } } as unknown as WorkbenchContext;
-  const questions: string[] = [];
-  const io = { print: () => {}, error: () => {}, prompt: async (question: string) => { questions.push(question); return questions.length === 2 ? 'kernel.c' : 'kernel'; },
-    select: async <T>() => 'background' as T, confirm: async () => false };
-  try {
-    process.chdir(f.repo);
-    const result = await runCommandArgs(context, '/optimize', [], io);
-    assert.equal(result.ok, true, result.message);
-    assert.match(questions[1], /允许修改/);
-    const record = f.service.get(selected)!;
-    assert.equal(record.source_branch, undefined);
-    assert.deepEqual(record.source_scope_authorization?.candidate_scope, scope);
-    assert.equal(f.modelRequests.inference, 0);
-  } finally { process.chdir(cwd); await f.close(); }
 });
 
 test('an out-of-scope accumulated edit stops a verified workflow before any Agent or experiment', async () => {
@@ -92,21 +61,6 @@ test('an out-of-scope accumulated edit stops a verified workflow before any Agen
     assert.equal(calls, 0);
     assert.equal(f.store.listCandidates(seeded.candidate.task_id).length, 1);
     assert.equal(f.store.listExperiments(seeded.candidate.task_id).length, 1);
-  } finally { await f.close(); }
-});
-
-test('a Package-owned scope cannot be replaced by public input', async () => {
-  const f = await startWebFixture();
-  try {
-    const project = f.projects.add({ name: 'Package scope', repository_root: f.repo, config_path: f.configPath });
-    f.projects.saveConfig(project.project_id, { ...f.projects.config(project.project_id),
-      validation: { library_package: { package_id: 'ftblas', package_version: '1.0.0', target_id: 'sgemv-n' }, baseline_artifact: '/fixture/baseline.so' },
-      runner: { mode: 'rpc', endpoint: 'http://127.0.0.1:4327', token: 'fixture-token' } });
-    const api = new ApiClient(f.url, { token: f.token });
-    await assert.rejects(api.projectAction(project.project_id, 'check', { candidate_scope: scope }), /接入包已固定源码修改范围/);
-    await assert.rejects(api.submitOptimizationWorkflow({ project_id: project.project_id, candidate_scope: scope }), /接入包已固定源码修改范围/);
-    assert.equal(f.service.list().length, 0);
-    assert.equal(f.modelRequests.inference, 0);
   } finally { await f.close(); }
 });
 
@@ -149,8 +103,8 @@ test('a legacy unscoped frozen Candidate can still be revalidated without Agent 
   try {
     const seeded = await seedBlockedValidation(f, false, true);
     const credentiallessConfig = loadOptimizationConfig(f.configPath).config;
-    credentiallessConfig.model.api_key = '${COREPILOT_MISSING_RECOVERY_FIXTURE_KEY}';
-    assert.equal(process.env.COREPILOT_MISSING_RECOVERY_FIXTURE_KEY, undefined);
+    credentiallessConfig.model.api_key = '${PHYOPT_MISSING_RECOVERY_FIXTURE_KEY}';
+    assert.equal(process.env.PHYOPT_MISSING_RECOVERY_FIXTURE_KEY, undefined);
     fs.writeFileSync(f.configPath, JSON.stringify(credentiallessConfig));
     const old = f.store.getExperiment(seeded.experiment.experiment_id);
     const api = new ApiClient(f.url, { token: f.token });

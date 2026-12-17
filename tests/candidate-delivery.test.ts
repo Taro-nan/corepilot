@@ -8,7 +8,7 @@ import { runFixtureDelivery } from './delivery-git-fixture.js';
 import { checkpointCandidate, createCandidateWorkspace } from '../src/workspace/candidate-workspace.js';
 
 function fixture(addFile = false) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-delivery-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-delivery-'));
   const repo = path.join(root, 'repo'); fs.mkdirSync(repo);
   const git = (...args: string[]) => {
     const r = spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8', windowsHide: true, maxBuffer: 4 * 1024 * 1024 });

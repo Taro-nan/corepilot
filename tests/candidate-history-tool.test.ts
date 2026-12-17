@@ -15,7 +15,7 @@ function git(cwd: string, ...args: string[]): string {
 }
 
 test('history inspection previews the exact checkpoint tree without editing the actual index or source', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-tree-history-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-tree-history-'));
   const repository = path.join(root, 'repo'); fs.mkdirSync(repository);
   git(repository, 'init', '--initial-branch=main');
   git(repository, 'config', 'user.name', 'Fixture'); git(repository, 'config', 'user.email', 'fixture@example.invalid');
@@ -28,7 +28,7 @@ test('history inspection previews the exact checkpoint tree without editing the 
   const temporary = path.join(root, 'temp'); fs.mkdirSync(temporary);
   const oldTemp = { TEMP: process.env.TEMP, TMP: process.env.TMP, TMPDIR: process.env.TMPDIR };
   process.env.TEMP = temporary; process.env.TMP = temporary; process.env.TMPDIR = temporary;
-  const noTemporaryIndex = () => assert.deepEqual(fs.readdirSync(temporary).filter(name => name.startsWith('corepilot-source-index-')), []);
+  const noTemporaryIndex = () => assert.deepEqual(fs.readdirSync(temporary).filter(name => name.startsWith('phyopt-source-index-')), []);
   try {
     fs.writeFileSync(path.join(workspace.editing, 'kernel.c'), 'first\n');
     fs.renameSync(path.join(workspace.editing, 'renamed.c'), path.join(workspace.editing, 'new name.c'));

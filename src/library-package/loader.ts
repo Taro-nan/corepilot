@@ -175,11 +175,17 @@ export class LibraryPackageLoader {
 
   constructor(options: { packagesRoot?: string; evaluatorsRoot?: string; catalogRoot?: string } = {}) {
     const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-    this.packagesRoot = path.resolve(options.packagesRoot ?? path.join(repositoryRoot, 'packages'));
-    this.evaluatorsRoot = path.resolve(options.evaluatorsRoot ?? path.join(repositoryRoot, 'evaluators'));
     const catalog = options.catalogRoot ?? (!options.packagesRoot && !options.evaluatorsRoot
-      ? process.env.COREPILOT_CATALOG_DIR ?? path.join(os.homedir(), '.corepilot', 'catalog') : undefined);
+      ? process.env.PHYOPT_CATALOG_DIR ?? path.join(os.homedir(), '.phyopt', 'catalog') : undefined);
     this.catalogRoot = catalog ? path.resolve(catalog) : undefined;
+    // 库包与评测器属于运行数据，默认从 catalog 目录读取，不再放在工程目录里。
+    const dataRoot = this.catalogRoot ?? repositoryRoot;
+    this.packagesRoot = path.resolve(options.packagesRoot ?? path.join(dataRoot, 'packages'));
+    this.evaluatorsRoot = path.resolve(options.evaluatorsRoot ?? path.join(dataRoot, 'evaluators'));
+    // 数据目录可能尚未建好：先落地为空目录，避免后续 realpath 失败。
+    for (const directory of [this.packagesRoot, this.evaluatorsRoot]) {
+      try { fs.mkdirSync(directory, { recursive: true }); } catch { /* 只读环境忽略 */ }
+    }
   }
 
   private packageRoots(): string[] {

@@ -56,7 +56,7 @@ export function finishWorkflowExecution(store: TaskStore, workflowId: string, ta
           workflow.progress?.phase === 'PERSISTENCE_ERROR' && workflow.error === message)) return;
       } catch { /* A persistent storage outage also prevents reading the committed outcome. */ }
       const safeId = clean(workflowId).replace(/[\r\n\t\0]/g, ' ').slice(0, 160);
-      console.error(`[corepilot-workflow] ${safeId}: 无法确认优化终态或保存诊断；请检查数据库并在重启后核对。`);
+      console.error(`[phyopt-workflow] ${safeId}: 无法确认优化终态或保存诊断；请检查数据库并在重启后核对。`);
     }
   }
 }

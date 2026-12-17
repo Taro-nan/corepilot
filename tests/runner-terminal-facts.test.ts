@@ -12,7 +12,7 @@ import { proposeFixtureHypothesis } from './hypothesis-fixture.js';
 import type { CommandRunResult, PerformanceGateResult, ValidationCycleResult } from '../src/workspace/validation-runner.js';
 
 function fixture() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-terminal-facts-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-terminal-facts-'));
   const store = new SqliteTaskStore(path.join(root, 'state.sqlite')); store.init();
   const runtime = new OptimizationRuntime(store);
   const task = runtime.createTask({ workflowId: 'workflow:terminal', target: { kind: 'kernel', name: 'fixture', scope: {} },

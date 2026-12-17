@@ -33,7 +33,7 @@ function assetDigest(record: TestingAsset, entry: string, preloads: string[]): s
   const hash = createHash('sha256').update(entry).update('\0');
   for (const file of record.files) hash.update(file.path).update('\0').update(file.sha256).update('\0');
   // Empty preloads preserve the identity of assets created by older versions.
-  if (preloads.length) for (const item of ['corepilot-preload-paths-v1', ...preloads]) hash.update(item).update('\0');
+  if (preloads.length) for (const item of ['phyopt-preload-paths-v1', ...preloads]) hash.update(item).update('\0');
   return hash.digest('hex');
 }
 

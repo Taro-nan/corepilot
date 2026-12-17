@@ -9,7 +9,7 @@ import { ExperimentStateChangedError } from '../src/storage/optimization-store.j
 import { proposeFixtureHypothesis } from './hypothesis-fixture.js';
 
 function fixture() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-experiment-cas-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-experiment-cas-'));
   const db = path.join(root, 'state.sqlite');
   const store = new SqliteTaskStore(db); store.init();
   const other = new SqliteTaskStore(db); other.init();

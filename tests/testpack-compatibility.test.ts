@@ -10,7 +10,7 @@ import { validateFormalTestpackCompatibility } from '../src/evaluator/testpack-c
 import { createFormalEvaluatorFixture } from './formal-evaluator-fixture.js';
 
 test('the executed and approved plan must retain the qualified workload weights, critical cases and statistics', t => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-testpack-contract-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-testpack-contract-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   createFormalEvaluatorFixture(root, { sampleCount: 9 });
   fs.writeFileSync(path.join(root, 'test-plan.json'), JSON.stringify({ schema_version: 1,

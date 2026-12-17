@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { PiOptimizationSession } from '../src/agent/pi-optimization-session.js';
-import { createPiModels, COREPILOT_PI_PROVIDER_ID } from '../src/model/pi-provider.js';
+import { createPiModels, PHYOPT_PI_PROVIDER_ID } from '../src/model/pi-provider.js';
 import { loadOptimizationConfig } from '../src/config/optimization-config.js';
 import { OptimizationRuntime } from '../src/core/optimization-runtime.js';
 import { createCandidateWorkspace, checkpointCandidate } from '../src/workspace/candidate-workspace.js';
@@ -35,7 +35,7 @@ export async function seedBlockedValidation(f: Awaited<ReturnType<typeof startWe
   const experiment = runtime.startExperiment({ taskId: record.optimization_task_id!, candidateId: candidate.candidate_id, type: 'FORMAL_EVALUATION' });
   const command: CommandRunResult = { command_execution_id: 'command:recovery-correctness', command: 'fixture', args: [], cwd: workspace.validation,
     start_time: experiment.created_at, end_time: experiment.created_at, timeout_ms: 1000, duration_ms: 1,
-    ok: true, exit_code: 0, timed_out: false, cancelled: false, stderr: '', stdout: 'COREPILOT_MEASUREMENT {"kind":"CORRECTNESS_CASE","subject_id":"c1","value":"PASS"}\n' };
+    ok: true, exit_code: 0, timed_out: false, cancelled: false, stderr: '', stdout: 'PHYOPT_MEASUREMENT {"kind":"CORRECTNESS_CASE","subject_id":"c1","value":"PASS"}\n' };
   const failure = { code: 'EVALUATOR_IDENTITY_MISMATCH' as const, step: 'CORRECTNESS' as const,
     command_execution_id: command.command_execution_id!, message: 'Evaluator bundle changed after import' };
   const status = { ...experiment, status: 'FAILED' as const, validity: 'INVALID' as const, failure_category: 'EVALUATOR_FAILURE' as const,
@@ -56,7 +56,7 @@ export async function seedBlockedValidation(f: Awaited<ReturnType<typeof startWe
   const model = loadOptimizationConfig(f.configPath).config.model;
   const models = createPiModels({ endpoint: model.endpoint, modelId: model.model_id, apiKey: model.api_key! });
   const session = await PiOptimizationSession.open({ id: 'recovery-session', directory: path.join(f.root, 'session'),
-    models, model: models.getModel(COREPILOT_PI_PROVIDER_ID, model.model_id)!, systemPrompt: 'Offline recovery fixture.' });
+    models, model: models.getModel(PHYOPT_PI_PROVIDER_ID, model.model_id)!, systemPrompt: 'Offline recovery fixture.' });
   const saved: PublicAgentWorkflowCheckpoint = { version: 1, phase: 'AGENT', round: 4, workspace, checkpoint,
     candidateId: candidate.candidate_id, activeExperimentId: null, activeHypothesisId: hypothesis.hypothesis_id,
     evaluatedHypothesisId: hypothesis.hypothesis_id, evaluationFeedback: feedback, pendingDecision: decision,

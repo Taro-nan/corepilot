@@ -96,14 +96,14 @@ function evaluatorDraft(root: string, evaluatorId: string, version: string, api:
     correctness: {
       definition: 'DRAFT ONLY: no trusted correctness oracle; this script always fails.',
       inventory: 'correctness/cases.json', case_ids: ['review-required'],
-      command: { executable: 'bash', script: 'scripts/run-correctness.sh', arguments: correctnessArgs, measurement_prefix: 'COREPILOT_MEASUREMENT' },
+      command: { executable: 'bash', script: 'scripts/run-correctness.sh', arguments: correctnessArgs, measurement_prefix: 'PHYOPT_MEASUREMENT' },
       reference: { implementation: 'correctness/oracle-proposal.txt', accumulation: 'UNKNOWN_REVIEW_REQUIRED', qualification_required: true },
       tolerance: { rule: 'UNKNOWN_REVIEW_REQUIRED', absolute: 0, relative: 0, qualification_required: true },
     },
     performance: {
       definition: 'DRAFT ONLY: no formal benchmark or qualified workload; this script always fails.',
       inventory: 'benchmark/workloads.json', workload_ids: ['review-required'],
-      command: { executable: 'bash', script: 'scripts/run-performance.sh', arguments: performanceArgs, measurement_prefix: 'COREPILOT_MEASUREMENT' },
+      command: { executable: 'bash', script: 'scripts/run-performance.sh', arguments: performanceArgs, measurement_prefix: 'PHYOPT_MEASUREMENT' },
       sampling: { warmup_count: 0, sample_count: 1, statistic: 'median', process_model: 'one-process-per-sample' },
       measurement: { unit: 'seconds', value: 'latency_seconds', derived: ['median'], raw_samples_retained: true, output_schema: 'benchmark/output-schema.json' },
     },
@@ -132,13 +132,13 @@ function evaluatorDraft(root: string, evaluatorId: string, version: string, api:
   writeJson(root, 'correctness/policy.json', { status: 'DRAFT', argument_contract: correctnessArgs, oracle: 'UNKNOWN_REVIEW_REQUIRED' });
   writeJson(root, 'benchmark/policy.json', { status: 'DRAFT', argument_contract: performanceArgs, benchmark: 'UNKNOWN_REVIEW_REQUIRED' });
   writeJson(root, 'benchmark/output-schema.json', {
-    line_prefix: 'COREPILOT_MEASUREMENT',
+    line_prefix: 'PHYOPT_MEASUREMENT',
     required_fields: ['kind', 'role', 'subject_id', 'sample_index', 'value', 'unit', 'validity', 'domain_payload'],
   });
   writeText(root, 'correctness/oracle-proposal.txt', 'No trusted oracle exists. Human review must supply an independent correctness harness.\n');
   writeText(root, 'benchmark/benchmark-proposal.txt', 'No formal benchmark exists. Human review must supply qualified workloads and a benchmark harness.\n');
   for (const [name, args] of [['run-correctness', correctnessArgs], ['run-performance', performanceArgs]] as const) {
-    writeText(root, `scripts/${name}.sh`, `#!/bin/sh\n: COREPILOT_ARGUMENT_CONTRACT: ${args.join(',')}\nprintf '%s\\n' 'DRAFT evaluator is not executable' >&2\nexit 1\n`);
+    writeText(root, `scripts/${name}.sh`, `#!/bin/sh\n: PHYOPT_ARGUMENT_CONTRACT: ${args.join(',')}\nprintf '%s\\n' 'DRAFT evaluator is not executable' >&2\nexit 1\n`);
   }
   const digest = evaluatorContentSha256(root);
   manifest.digest = digest;

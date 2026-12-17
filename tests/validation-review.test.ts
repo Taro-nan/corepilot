@@ -5,10 +5,10 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { ApiClient } from '../src/client/api-client.js';
 import type { ValidationReview } from '../src/contracts/validation-review.js';
-import { startWebFixture, runFixtureCli } from './web-fixture.js';
+import { startWebFixture } from './web-fixture.js';
 import { prepareReviewFixture } from './validation-review-fixture.js';
 
-test('passed target trial becomes usable only after an explicit, version-bound human review through the shared API/CLI', async () => {
+test('passed target trial becomes usable only after an explicit, version-bound human review through the shared API', async () => {
   const f = await startWebFixture(); const r = await prepareReviewFixture(f).catch(async error => { await f.close(); throw error; });
   try {
     const api = new ApiClient(f.url, { token: f.token });
@@ -22,8 +22,12 @@ test('passed target trial becomes usable only after an explicit, version-bound h
     await assert.rejects(api.projectAction(r.project.project_id, r.endpoint, { ...decision, confirm: false }), /明确确认/);
     await assert.rejects(api.projectAction(r.project.project_id, r.endpoint, { ...decision, expected_digest: '0'.repeat(64) }), /已变化/);
     const filename = path.join(f.root, 'human-review.json'); fs.writeFileSync(filename, JSON.stringify({ ...review, reviewer: decision.reviewer, confirm: true }));
-    const cli = await runFixtureCli(f.url, f.token, ['project', 'validation-review', r.project.project_id, r.pkg, r.version, r.target, '--file', filename]);
-    assert.equal(cli.code, 0, cli.stderr); assert.equal(JSON.parse(cli.stdout).state, 'QUALIFIED');
+    const confirmation = JSON.parse(fs.readFileSync(filename, 'utf8')) as Record<string, unknown>;
+    const reviewed = await api.projectAction(r.project.project_id, r.endpoint, { expected_digest: confirmation.expected_digest ?? confirmation.evaluator_digest,
+      expected_package_digest: confirmation.expected_package_digest ?? confirmation.package_digest,
+      trial_id: confirmation.trial_id ?? (confirmation.trial as { trial_id?: string } | undefined)?.trial_id,
+      reviewer: confirmation.reviewer, confirm: confirmation.confirm }, 'POST') as ValidationReview;
+    assert.equal(reviewed.state, 'QUALIFIED');
     const qualified = f.projects.packageLoader.resolveSelection({ package_id: r.pkg, package_version: r.version, target_id: r.target }, { requireQualified: true });
     assert.equal(qualified.bundle.content_digest, review.evaluator_digest, 'review changes the attestation, never the tested code');
     assert.equal(qualified.bundle.qualification.reviewer, decision.reviewer);

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { isBuiltin } from 'node:module';
 import ts from 'typescript';
 import { staleCompiledFiles } from './prune-dist.mjs';
 
@@ -24,7 +25,7 @@ const trackedFiles = execFileSync('git', ['ls-files', '--cached', '-z'], {
   cwd: root, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024,
 }).split('\0').filter(Boolean);
 for (const file of trackedFiles) {
-  if (file === 'corepilot.yaml' || /^(?:\.tmp-model-test|\.corepilot|corepilot-data)\//.test(file)) {
+  if (file === 'phyopt.yaml' || /^(?:\.tmp-model-test|\.phyopt|phyopt-data)\//.test(file)) {
     problems.push(`Machine-specific configuration or runtime data must not be tracked: ${file}`);
   }
 }
@@ -49,13 +50,15 @@ if (configuration.error) throw new Error(ts.flattenDiagnosticMessageText(configu
 const options = ts.parseJsonConfigFileContent(configuration.config, ts.sys, root).options;
 const graph = new Map();
 const importSpecifiers = new Map();
-const moduleFiles = [...walk(path.join(root, 'src')), ...walk(path.join(root, 'web', 'src')), ...walk(path.join(root, 'extensions', 'vscode', 'src'))].filter(file => /\.tsx?$/.test(file));
+const moduleFiles = [...walk(path.join(root, 'src')), ...walk(path.join(root, 'web', 'src'))].filter(file => /\.tsx?$/.test(file));
 for (const file of moduleFiles) {
   const source = ts.createSourceFile(file, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
   const imports = [];
   const specifiers = [];
   function visit(node) {
     const specifier = ts.isImportDeclaration(node) || ts.isExportDeclaration(node) ? node.moduleSpecifier
+      : ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) ? node.argument.literal
+      : ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference) ? node.moduleReference.expression
       : ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword || ts.isIdentifier(node.expression) && node.expression.text === 'require') ? node.arguments[0] : null;
     if (specifier && ts.isStringLiteralLike(specifier)) {
       specifiers.push(specifier.text);
@@ -71,7 +74,7 @@ for (const file of moduleFiles) {
 const visited = new Set();
 function visit(file) { if (visited.has(file)) return; visited.add(file); for (const dependency of graph.get(file) ?? []) visit(dependency); }
 // Add a root here only when it is an actual public program entry point.
-for (const entry of ['src/entry.ts', 'src/runner-entry.ts', 'web/src/main.tsx', 'extensions/vscode/src/extension.ts']) visit(entry);
+for (const entry of ['src/entry.ts', 'src/runner-entry.ts', 'web/src/main.tsx']) visit(entry);
 for (const file of graph.keys()) if (file.startsWith('src/') && !visited.has(file)) problems.push(`Source module is unreachable from product entries: ${file}. Check dynamic registrations before removing it; test helpers belong in tests/.`);
 
 // Verification is shared by reports and the delivery entry point. Keep this
@@ -120,6 +123,27 @@ for (const specifier of importSpecifiers.get(testingIdentityCheck) ?? []) {
 }
 for (const dependency of graph.get('src/http/testing-routes.ts') ?? []) {
   if (/^src\/(?:runner|storage|evaluator|workflow|workspace)\//.test(dependency)) problems.push(`Testing HTTP must call its application service: ${dependency}`);
+}
+
+for (const [file, specifiers] of importSpecifiers) {
+  if (file.startsWith('src/optrun/')) {
+    for (const specifier of specifiers) {
+      if (specifier.startsWith('node:') && isBuiltin(specifier)) continue;
+      const resolved = specifier.startsWith('.') && path.posix.normalize(path.posix.join(path.posix.dirname(file), specifier));
+      if (!resolved || (!/^src\/(?:optrun|storage|contracts|config)\//.test(resolved)
+        && resolved !== 'src/testpack/remote-transport.js')) {
+        problems.push(`Batch optimization may import only its module, storage, contracts, config and the SSH client: ${file} -> ${specifier}`);
+      }
+    }
+  }
+  if (!file.startsWith('src/auth/')) continue;
+  for (const specifier of specifiers) {
+    if (specifier.startsWith('node:') && isBuiltin(specifier)) continue;
+    const resolved = specifier.startsWith('.') && path.posix.normalize(path.posix.join(path.posix.dirname(file), specifier));
+    if (!resolved || !/^src\/(?:auth|contracts|storage)\//.test(resolved)) {
+      problems.push(`Auth may import only auth, storage, contracts and Node builtins: ${file} -> ${specifier}`);
+    }
+  }
 }
 
 let checkedLinks = 0;

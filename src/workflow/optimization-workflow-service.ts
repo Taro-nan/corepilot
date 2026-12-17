@@ -1,4 +1,4 @@
-import { modelReasoningEffort } from '../model/model-reasoning.js';
+import { modelThinkingLevel } from '../model/model-reasoning.js';
 import { createHash, randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,7 +11,7 @@ import { canRetryWorkflowValidation, isWorkflowValidationBlocked, type Optimizat
 import type { PublicWorkflowRequest } from '../contracts/public-workflow.js';
 import type { OptimizationTask } from '../contracts/optimization-domain.js';
 import { loadPublicOptimizationPreflight } from './public-optimization.js';
-import { createPiModels, COREPILOT_PI_PROVIDER_ID, type PiRuntimeModelConfig } from '../model/pi-provider.js';
+import { createPiModels, PHYOPT_PI_PROVIDER_ID, type PiRuntimeModelConfig } from '../model/pi-provider.js';
 import { verifyToolCalling } from '../model/tool-verification.js';
 import { createModelTransport, type ModelTransport } from '../model/model-transport.js';
 import type { AgentTool } from '../agent/pi-agent-runtime.js';
@@ -140,7 +140,7 @@ export class OptimizationWorkflowService {
       options.store.saveRecoveredWorkflow(record.workflow_id, JSON.stringify(record), recoverTask);
     }
     this.approvals = new WorkflowApprovalService(options.store, this.records,
-      options.evidenceRoot ?? (options.worktreeRoot ? path.join(path.dirname(options.worktreeRoot), 'evidence') : path.join(os.tmpdir(), 'corepilot-evidence')));
+      options.evidenceRoot ?? (options.worktreeRoot ? path.join(path.dirname(options.worktreeRoot), 'evidence') : path.join(os.tmpdir(), 'phyopt-evidence')));
     this.deliveries = new WorkflowDeliveryService(options.store, this.records, this.approvals);
   }
 
@@ -365,11 +365,10 @@ export class OptimizationWorkflowService {
         modelId: preflight.config.config.model.model_id,
         endpoint: preflight.config.config.model.endpoint,
         apiKey: preflight.credential?.apiKey ?? '',
-        reasoningEffort: modelReasoningEffort(preflight.config.config.model),
         maxOutputTokens: preflight.config.config.model.max_output_tokens,
       };
       const models = createPiModels(modelConfig);
-      const baseModel = models.getModel(COREPILOT_PI_PROVIDER_ID, modelConfig.modelId);
+      const baseModel = models.getModel(PHYOPT_PI_PROVIDER_ID, modelConfig.modelId);
       if (!baseModel) throw new Error(`模型未加载：${modelConfig.modelId}`);
 
       const repositoryRoot = preflight.request.repository_root ?? preflight.config.configDir;
@@ -393,8 +392,8 @@ export class OptimizationWorkflowService {
       const previousSession = this.records.get(workflowId)?.agent_session;
       session = await PiOptimizationSession.open({
         id: previousSession?.id ?? runId, directory: previousSession?.directory ?? path.join(snapshotDir, 'agent'), models, model: baseModel,
-        systemPrompt: '你是 CorePilot 性能工程 Agent。持续调查当前库、目标机器和历史实验，提出有依据的优化假设，完成所有相关源码编辑后调用 submit_candidate。系统会在同一会话返回构建、正确性、性能和复验结果；失败时读取诊断并自行修复或换一个方向。按需使用机器、二进制、反汇编、开发 benchmark 和 perf 工具，修改前保存结构化假设和调查结论。开发测量只用于调查。测试方案、比较基线、正式资源条件与验收规则由系统管理。没有可信优化方向时可以解释原因并停止，无需制造改动。用户可能在执行中补充要求。',
-        thinkingLevel: modelReasoningEffort(preflight.config.config.model) ?? 'off', fetch: modelFetch, timeoutMs: preflight.config.config.model.timeout_ms,
+        systemPrompt: '你是 Phyopt 性能工程 Agent。持续调查当前库、目标机器和历史实验，提出有依据的优化假设，完成所有相关源码编辑后调用 submit_candidate。系统会在同一会话返回构建、正确性、性能和复验结果；失败时读取诊断并自行修复或换一个方向。按需使用机器、二进制、反汇编、开发 benchmark 和 perf 工具，修改前保存结构化假设和调查结论。开发测量只用于调查。测试方案、比较基线、正式资源条件与验收规则由系统管理。没有可信优化方向时可以解释原因并停止，无需制造改动。用户可能在执行中补充要求。',
+        thinkingLevel: modelThinkingLevel(preflight.config.config.model) ?? 'off', fetch: modelFetch, timeoutMs: preflight.config.config.model.timeout_ms,
         onEvent: async event => {
           if (event.type === 'tool_end' && event.isError && session && await session.readRecord('development-job')) {
             this.controllers.get(workflowId)?.abort(RUNNER_UNKNOWN_ABORT);
@@ -747,7 +746,7 @@ export class OptimizationWorkflowService {
         ...(createDevelopmentInvestigation ? { createDevelopmentInvestigation } : {}),
         reasoning: {
           history: () => this.runtime.reasoningHistory(taskId),
-          propose: (proposal, parentHypothesisId) => this.runtime.proposeHypothesis({ taskId, parentHypothesisId, proposal, agentIdentity: { provider_id: COREPILOT_PI_PROVIDER_ID, model_id: modelConfig.modelId } }),
+          propose: (proposal, parentHypothesisId) => this.runtime.proposeHypothesis({ taskId, parentHypothesisId, proposal, agentIdentity: { provider_id: PHYOPT_PI_PROVIDER_ID, model_id: modelConfig.modelId } }),
           abandon: (hypothesisId, reason) => this.runtime.abandonHypothesis(taskId, hypothesisId, reason),
         },
         signal,
@@ -761,9 +760,8 @@ export class OptimizationWorkflowService {
               hypothesis: (agent.hypothesis ?? agent.text) || null,
               developmentFindings: agent.development_findings,
               agentIdentity: {
-                provider_id: COREPILOT_PI_PROVIDER_ID,
+                provider_id: PHYOPT_PI_PROVIDER_ID,
                 model_id: modelConfig.modelId,
-                reasoning_effort: modelConfig.reasoningEffort ?? null,
                 turns: agent.turns,
                 tool_calls: agent.tool_calls,
               },
@@ -1091,7 +1089,7 @@ function safePathSegment(value: string): string {
 function candidateArtifactRelativePath(configured: string): string {
   const relative = candidateRelativePath(configured);
   if (relative === null) {
-    throw new Error('development investigation requires the current library path under ${COREPILOT_CANDIDATE_ROOT}');
+    throw new Error('development investigation requires the current library path under ${PHYOPT_CANDIDATE_ROOT}');
   }
   return relative;
 }

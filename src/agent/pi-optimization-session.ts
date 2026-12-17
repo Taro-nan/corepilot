@@ -8,8 +8,8 @@ import type { AssistantMessage, Model, Models } from '@earendil-works/pi-ai';
 import type { PiAgentRuntimeResult } from './pi-agent-runtime.js';
 import type { OptimizationSessionEvents, OptimizationSessionSummary } from '../contracts/optimization-session.js';
 
-const metricsKey = value<{ turns: number; tool_calls: number; compactions: number }>('corepilot', 'metrics');
-const checkpointKey = value<unknown>('corepilot', 'workflow-checkpoint');
+const metricsKey = value<{ turns: number; tool_calls: number; compactions: number }>('phyopt', 'metrics');
+const checkpointKey = value<unknown>('phyopt', 'workflow-checkpoint');
 const mutatingTools = new Set(['write_file', 'create_file', 'replace_text', 'delete_file', 'move_file', 'revert_file', 'record_hypothesis']);
 const continuationPrefix = '用户补充要求：';
 
@@ -35,7 +35,7 @@ export interface PiOptimizationSessionOptions {
   onEvent?: (event: HarnessEvent) => void | Promise<void>;
 }
 
-/** Pi owns messages, tool batches, compaction and recovery; CorePilot supplies domain tools. */
+/** Pi owns messages, tool batches, compaction and recovery; Phyopt supplies domain tools. */
 export class PiOptimizationSession {
   private harness!: AgentHarness;
   private lane!: AgentLane;
@@ -141,15 +141,15 @@ export class PiOptimizationSession {
   }
 
   async record<T>(key: string, data: T): Promise<void> {
-    await this.session.setValue(value<T>('corepilot', key), data, BACKGROUND_CONTEXT);
+    await this.session.setValue(value<T>('phyopt', key), data, BACKGROUND_CONTEXT);
   }
 
   async readRecord<T>(key: string): Promise<T | undefined> {
-    return (await this.session.getValue(value<T>('corepilot', key), BACKGROUND_CONTEXT))?.value;
+    return (await this.session.getValue(value<T>('phyopt', key), BACKGROUND_CONTEXT))?.value;
   }
 
   async progress(data: { phase: string; last_event?: string }): Promise<void> {
-    await this.lane.appendCustomEntry('corepilot.progress', data, BACKGROUND_CONTEXT);
+    await this.lane.appendCustomEntry('phyopt.progress', data, BACKGROUND_CONTEXT);
   }
 
   async steer(message: string): Promise<void> {
@@ -236,7 +236,7 @@ export class PiOptimizationSession {
 function eventEntries(entry: Entry): OptimizationSessionEvents['events'] {
   const common = { id: entry.id, sequence: entry.seq, timestamp: new Date(entry.timestamp).toISOString() };
   if (entry.type === 'compaction') return [{ ...common, kind: 'compaction', text: '会话上下文已压缩，原始记录保留。' }];
-  if (entry.type === 'custom' && entry.customType === 'corepilot.progress') {
+  if (entry.type === 'custom' && entry.customType === 'phyopt.progress') {
     const data = entry.data as { phase: string; last_event?: string };
     return [{ ...common, kind: 'progress', text: data.last_event ?? data.phase }];
   }

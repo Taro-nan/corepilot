@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 import type { BackendHealth } from '../contracts/health.js';
 import { probeBackend } from './health.js';
 import type { ProbeResult } from './health.js';
+import { cliServerToken } from './server-token.js';
+import { writeFileAtomic } from '../storage/atomic-file.js';
 import {
   MANAGED_BACKEND_TOKEN_ENV,
   MANAGED_SHUTDOWN_PATH,
@@ -110,9 +112,7 @@ function readState(statePath: string): ManagedState | null {
 
 function writeState(statePath: string, state: ManagedState): void {
   fs.mkdirSync(path.dirname(statePath), { recursive: true });
-  const tmp = `${statePath}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tmp, statePath);
+  writeFileAtomic(statePath, `${JSON.stringify(state, null, 2)}\n`);
 }
 
 function clearState(statePath: string): void {
@@ -166,7 +166,7 @@ export class BackendManager {
     if (first.kind === 'unknown-service') {
       throw new BackendError(
         'PORT_IN_USE',
-        `port ${this.options.spec.port} is held by a non-CorePilot service; refusing to reuse or stop it`,
+        `port ${this.options.spec.port} is held by a non-Phyopt service; refusing to reuse or stop it`,
         `${first.detail}. Free the port or change backend.port / --port, then retry.`,
       );
     }
@@ -176,7 +176,7 @@ export class BackendManager {
       throw new BackendError('MODE_MISMATCH', `unexpected healthy probe state at ${this.options.url}`);
     }
     if (!this.options.allowSpawn) {
-      throw new BackendError('UNREACHABLE', `no CorePilot backend at ${this.options.url}`, first.detail);
+      throw new BackendError('UNREACHABLE', `no Phyopt backend at ${this.options.url}`, first.detail);
     }
 
     log(`backend not found at ${this.options.url}; starting a managed local host...`);
@@ -299,7 +299,7 @@ export interface ServeInvocation {
  * correct in tests, in the dev CLI and in the packaged tarball.
  */
 export function resolveServeInvocation(moduleUrl: string = import.meta.url): ServeInvocation {
-  const override = process.env.COREPILOT_SERVE_CMD;
+  const override = process.env.PHYOPT_SERVE_CMD;
   if (override && override.trim().length > 0) {
     const trimmed = override.trim();
     if (trimmed.startsWith('[')) {
@@ -348,10 +348,11 @@ async function requestManagedShutdown(url: string, token: string): Promise<boole
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort('shutdown-request-timeout'), 2000);
   try {
+    const accessToken = cliServerToken(url);
     const response = await fetch(`${url.replace(/\/$/, '')}${MANAGED_SHUTDOWN_PATH}`, {
       method: 'POST',
       headers: { [MANAGED_SHUTDOWN_TOKEN_HEADER]: token,
-        ...(process.env.COREPILOT_SERVER_TOKEN ? { authorization: `Bearer ${process.env.COREPILOT_SERVER_TOKEN}` } : {}) },
+        ...(accessToken ? { authorization: `Bearer ${accessToken}` } : {}) },
       signal: controller.signal,
     });
     // Consume the response before returning so the backend can close its
@@ -367,7 +368,7 @@ async function requestManagedShutdown(url: string, token: string): Promise<boole
 
 /**
  * Stop a previously managed backend, using its persisted record. Refuses to
- * touch a port held by a non-CorePilot service; clears a stale record instead of
+ * touch a port held by a non-Phyopt service; clears a stale record instead of
  * killing an unrelated pid.
  */
 export async function stopManagedBackend(options: {
@@ -387,7 +388,7 @@ export async function stopManagedBackend(options: {
   const result = await probe(options.url);
 
   if (result.kind === 'unknown-service') {
-    return { stopped: false, reason: `refusing to stop: ${options.url} is held by a non-CorePilot service` };
+    return { stopped: false, reason: `refusing to stop: ${options.url} is held by a non-Phyopt service` };
   }
   if (result.kind === 'ok' || result.kind === 'incompatible' || result.kind === 'unhealthy') {
     if (!state.shutdown_token) return { stopped: false, reason: 'managed backend state has no shutdown token; state retained' };

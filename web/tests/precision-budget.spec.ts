@@ -1,3 +1,4 @@
+import { loginAsRoot } from './auth-fixture.js';
 import { test, expect } from '@playwright/test';
 import { startWebFixture } from '../../tests/web-fixture.js';
 
@@ -6,8 +7,7 @@ test('precision workbench does not require users to configure a project model bu
   try {
     fixture.projects.add({ name: 'Precision UI fixture', repository_root: fixture.repo, config_path: fixture.configPath });
     await page.goto(fixture.url);
-    await page.getByLabel('管理员访问凭据').fill(fixture.token);
-    await page.getByRole('button', { name: '进入工作台' }).click();
+    await loginAsRoot(page);
     await page.getByRole('navigation').getByRole('button', { name: '精度对比', exact: true }).click();
     await expect(page.getByRole('heading', { name: '选择精度对比对象' })).toBeVisible();
     await expect(page.getByText('项目模型预算')).toHaveCount(0);

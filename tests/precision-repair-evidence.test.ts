@@ -6,11 +6,11 @@ import { numericalFailureEvidence } from '../src/application/precision-agent-ser
 
 test('repair traceback keeps the executed line and digest when a checkpoint moves the helper', () => {
   const file = { path: 'support/test-correctness.py', content: 'def inputs():\n    raise ValueError()\ninputs()\n' };
-  const original = [file, { path: 'support/corepilot_test.py', content: 'def validate():\n    raise ValueError()' }];
+  const original = [file, { path: 'support/phyopt_test.py', content: 'def validate():\n    raise ValueError()' }];
   const working = new Map([[file.path, file]]);
   const traceback = ['Traceback (most recent call last):', '  File "/runner/support/test-correctness.py", line 3, in <module>',
     'x'.repeat(2200), '  File "/runner/support/test-correctness.py", line 2, in inputs',
-    '  File "/runner/support/corepilot_test.py", line 2, in validate', '  File "/python/lib/external.py", line 4, in validate'].join('\n');
+    '  File "/runner/support/phyopt_test.py", line 2, in validate', '  File "/python/lib/external.py", line 4, in validate'].join('\n');
   const current = failedTestLocation(traceback, original, working)!;
   assert.equal(current.failing_test_frame.path, file.path);
   assert.equal(current.failing_test_frame.line, 2);
@@ -58,13 +58,13 @@ test('line edits allow a real larger repair while preserving file identity and s
 });
 
 test('small repair edits apply only once to an existing non-platform file', () => {
-  const original = [{ path: 'support/test-correctness.py', content: 'before\nold exact text\nafter' }, { path: 'support/corepilot_test.py', content: 'protected adapter contents' }];
+  const original = [{ path: 'support/test-correctness.py', content: 'before\nold exact text\nafter' }, { path: 'support/phyopt_test.py', content: 'protected adapter contents' }];
   const edit = { path: original[0].path, old_text: 'old exact text', new_text: 'new exact text' };
   assert.equal(applyRepairEdits(original, [edit])[0].content, 'before\nnew exact text\nafter');
   assert.equal(original[0].content, 'before\nold exact text\nafter');
   assert.throws(() => applyRepairEdits(original, [{ ...edit, old_text: 'missing anchor' }]));
   assert.throws(() => applyRepairEdits([{ ...original[0], content: 'old exact text\nold exact text' }], [edit]));
-  assert.throws(() => applyRepairEdits(original, [{ ...edit, path: 'support/corepilot_test.py' }]));
+  assert.throws(() => applyRepairEdits(original, [{ ...edit, path: 'support/phyopt_test.py' }]));
   assert.throws(() => applyRepairEdits(original, [{ ...edit, path: 'new.py' }]));
 });
 

@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { ApiClient } from '../src/client/api-client.js';
-import { startWebFixture, runFixtureCli } from './web-fixture.js';
+import { startWebFixture } from './web-fixture.js';
+import { uploadProjectBaseline } from '../src/client/upload-baseline.js';
 import type { ValidationAssetDraft } from '../src/contracts/validation-assets.js';
 import { loadOptimizationConfig } from '../src/config/optimization-config.js';
 import { stageRemoteBaseline } from '../src/workspace/validation-runner.js';
@@ -12,6 +13,7 @@ import { execFileSync } from 'node:child_process';
 import { startRunnerHttpServer } from '../src/runner/http-server.js';
 import { BaselineBundleService } from '../src/application/baseline-bundle-service.js';
 import { evaluatorContentSha256 } from '../src/evaluator/formal-evaluator.js';
+import { addFixtureMachine } from './helpers/machine-fixture.js';
 
 test('shared save API inherits omitted workload policy and reports invalid rows without changing the draft', async () => {
   const fixture = await startWebFixture();
@@ -53,7 +55,7 @@ test('saving a prior draft moves scripts, supporting files and manifest to one p
     const root = selected.bundle.root;
     for (const relative of ['manifest.json', 'scripts/run-correctness.sh', 'scripts/run-performance.sh', 'benchmark/output-schema.json']) {
       const filename = path.join(root, relative);
-      fs.writeFileSync(filename, fs.readFileSync(filename, 'utf8').replaceAll('COREPILOT_', 'ARCHIVE_').replaceAll('corepilot-evaluator-content-sha256-v1', 'archive-evaluator-content-sha256-v1'));
+      fs.writeFileSync(filename, fs.readFileSync(filename, 'utf8').replaceAll('PHYOPT_', 'ARCHIVE_').replaceAll('phyopt-evaluator-content-sha256-v1', 'archive-evaluator-content-sha256-v1'));
     }
     const manifestPath = path.join(root, 'manifest.json'), manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
     manifest.digest = evaluatorContentSha256(root); fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
@@ -67,10 +69,10 @@ test('saving a prior draft moves scripts, supporting files and manifest to one p
     const saved = await api.projectAction(project.project_id, endpoint, { ...previous, expected_digest: previous.evaluator_digest,
       source: 'edited', supporting_files: [{ path: 'support/check.py', content: 'print("ARCHIVE_MEASUREMENT {}")\n' }] }, 'PUT') as ValidationAssetDraft;
     const current = fixture.projects.packageLoader.resolveSelection({ package_id: packageId, package_version: version, target_id: targetId }).bundle;
-    assert.equal(current.manifest.correctness.command.measurement_prefix, 'COREPILOT_MEASUREMENT');
-    assert.equal(current.manifest.performance.command.measurement_prefix, 'COREPILOT_MEASUREMENT');
-    assert.equal(current.manifest.digest_algorithm, 'corepilot-evaluator-content-sha256-v1');
-    assert.match(saved.supporting_files[0].content, /COREPILOT_MEASUREMENT/);
+    assert.equal(current.manifest.correctness.command.measurement_prefix, 'PHYOPT_MEASUREMENT');
+    assert.equal(current.manifest.performance.command.measurement_prefix, 'PHYOPT_MEASUREMENT');
+    assert.equal(current.manifest.digest_algorithm, 'phyopt-evaluator-content-sha256-v1');
+    assert.match(saved.supporting_files[0].content, /PHYOPT_MEASUREMENT/);
     assert.doesNotMatch(saved.correctness_script + saved.performance_script, /ARCHIVE_ARGUMENT_CONTRACT/);
     assert.notEqual(saved.evaluator_digest, previous.evaluator_digest);
     assert.equal(saved.qualification, 'DRAFT');
@@ -80,7 +82,7 @@ test('saving a prior draft moves scripts, supporting files and manifest to one p
   } finally { await fixture.close(); }
 });
 
-test('browser and CLI edit one project-owned evaluator draft through shared API without qualification', async () => {
+test('browser API edits one project-owned evaluator draft through the shared API without qualification', async () => {
   const fixture = await startWebFixture();
   try {
     const project = fixture.projects.add({ name: 'Draft', repository_root: fixture.repo });
@@ -92,10 +94,6 @@ test('browser and CLI edit one project-owned evaluator draft through shared API 
     const api = new ApiClient(fixture.url, { token: fixture.token });
     const original = await api.projectAction(project.project_id, endpoint) as ValidationAssetDraft;
     assert.equal(original.qualification, 'DRAFT');
-    const cli = await runFixtureCli(fixture.url, fixture.token,
-      ['project', 'validation', project.project_id, packageId, version, targetId]);
-    assert.equal(cli.code, 0, cli.stderr);
-    assert.equal((JSON.parse(cli.stdout) as ValidationAssetDraft).evaluator_digest, original.evaluator_digest);
     const edited = await api.projectAction(project.project_id, endpoint, {
       ...original, expected_digest: original.evaluator_digest, source: 'uploaded',
       correctness_script: '#!/bin/sh\nexit 0\n', performance_script: '#!/bin/sh\nexit 0\n',
@@ -110,7 +108,7 @@ test('browser and CLI edit one project-owned evaluator draft through shared API 
     }, 'PUT') as ValidationAssetDraft;
     assert.equal(edited.qualification, 'DRAFT');
     assert.notEqual(edited.evaluator_digest, original.evaluator_digest);
-    assert.match(edited.correctness_script, /COREPILOT_ARGUMENT_CONTRACT/);
+    assert.match(edited.correctness_script, /PHYOPT_ARGUMENT_CONTRACT/);
     assert.equal(edited.source, 'uploaded');
     assert.equal(edited.cases[0].case_id, 'small');
     assert.equal(edited.candidate_artifact, 'build/libkernel.so');
@@ -120,10 +118,9 @@ test('browser and CLI edit one project-owned evaluator draft through shared API 
     assert.deepEqual(edited.test_plan, { ...original.test_plan, resources: { cpu_set: '2-3', numa_node: 0 },
       sampling: { warmup_count: 2, sample_count: 7, order: 'alternating' }, seed: 1234, inner_iterations: 50 });
     const archive = path.join(fixture.root, 'tests.tar.gz');
-    const downloaded = await runFixtureCli(fixture.url, fixture.token, ['project', 'validation', project.project_id, packageId, version, targetId, '--download', archive]);
-    assert.equal(downloaded.code, 0, downloaded.stderr);
+    fs.writeFileSync(archive, await api.downloadProjectTests(project.project_id, endpoint + '/download'));
     assert.match(execFileSync('tar', ['-tzf', archive], { encoding: 'utf8' }), /support\/oracle.c/);
-    assert.match(execFileSync('tar', ['-xOzf', archive, './evaluator/README.md'], { encoding: 'utf8' }), /COREPILOT_TEST_SEED/);
+    assert.match(execFileSync('tar', ['-xOzf', archive, './evaluator/README.md'], { encoding: 'utf8' }), /PHYOPT_TEST_SEED/);
     const newer = await api.projectAction(project.project_id, endpoint, { ...edited, source: 'edited', expected_digest: edited.evaluator_digest,
       supporting_files: [{ path: 'support/oracle.c', content: 'int newer_oracle(void) { return 2; }\n' }] }, 'PUT') as ValidationAssetDraft;
     assert.notEqual(newer.evaluator_digest, edited.evaluator_digest);
@@ -216,7 +213,7 @@ test('Control-side baseline is hashed before upload and checked again after Runn
   } finally { await fixture.close(); }
 });
 
-test('CLI uploads an external baseline through the same project API and freezes its real digest', async () => {
+test('the shared baseline client uploads an external baseline through the same project API and freezes its real digest', async () => {
   const fixture = await startWebFixture();
   const runner = await startRunnerHttpServer({ host: '127.0.0.1', port: 0, token: 'external-fixture',
     dbPath: path.join(fixture.root, 'external-runner.sqlite'), workspaceRoot: fixture.root });
@@ -226,8 +223,8 @@ test('CLI uploads an external baseline through the same project API and freezes 
     const packageId = discovered.evidence.generated.package_id;
     const version = discovered.evidence.generated.version;
     const targetId = discovered.targets[0].target_id;
-    const machine = fixture.projects.machines.save({ name: 'External fixture CPU', runner: { mode: 'rpc', endpoint: runner.url, token: 'external-fixture' },
-      target: { ssh_alias: 'fixture', workspace_root: '/fixture' } });
+    const machine = addFixtureMachine(fixture.store, { name: 'External fixture CPU', workspace_root: '/fixture',
+      runner: { endpoint: runner.url, token: 'external-fixture' } });
     fixture.projects.bindMachine(project.project_id, machine.machine_id);
     const hardware = await (await fetch(runner.url + '/machine', { headers: { authorization: 'Bearer external-fixture' } })).json();
     (fixture.projects as unknown as { baselineBundles: BaselineBundleService }).baselineBundles = new BaselineBundleService(fixture.dataDir,
@@ -237,10 +234,8 @@ test('CLI uploads an external baseline through the same project API and freezes 
           soname: 'external.so', elf: { class: 'ELF64', endian: 'little', machine: 'AArch64', build_id: 'fixture' }, needed: [] }] }));
     const source = path.join(fixture.root, 'external.so');
     fs.writeFileSync(source, Buffer.from('external baseline fixture'));
-    const result = await runFixtureCli(fixture.url, fixture.token, ['project', 'baseline-upload', project.project_id,
-      packageId, version, targetId, '--file', source, '--library-name', 'HMPPI fixture', '--library-version', '2.0']);
-    assert.equal(result.code, 0, result.stderr);
-    const imported = JSON.parse(result.stdout) as { baseline: { sha256: string }; artifact_path: string };
+    const imported = await uploadProjectBaseline(fixture.url, project.project_id, { packageId, version, targetId,
+      library: 'HMPPI fixture', libraryVersion: '2.0', file: source }, fixture.token) as { baseline: { sha256: string }; artifact_path: string };
     const expected = createHash('sha256').update(fs.readFileSync(source)).digest('hex');
     assert.equal(fixture.projects.packageLoader.resolveSelection({ package_id: packageId, package_version: version, target_id: targetId })
       .loaded.binary_baselines[targetId].libraries[0].sha256, expected);

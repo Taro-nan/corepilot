@@ -10,10 +10,8 @@ import { loadSourceOptimizationPreflight, sourceOptimizationContractDigest } fro
 import { WorkspaceToolset } from '../src/agent/workspace-tools.js';
 import { hypothesisProposal } from './hypothesis-fixture.js';
 import { parseSourceScope } from '../src/contracts/source-scope.js';
-import { executeWorkflowCommand } from '../src/client/workflow-commands.js';
-import { runCommandArgs } from '../src/cli-interactive/commands.js';
-import type { WorkbenchContext } from '../src/cli-interactive/context.js';
 import { sourceOptimizationFixture } from './source-optimization-fixture.js';
+import { addFixtureMachine, fixtureMachineStore } from './helpers/machine-fixture.js';
 
 test('source-only Agent receives a submission error for an isolated build artifact and produces no Candidate', async () => {
   const f = await sourceOptimizationFixture({ onlyArtifact: true });
@@ -30,7 +28,6 @@ test('source-only Agent receives a submission error for an isolated build artifa
       && event.is_error && /build artifacts are not Candidate source/i.test(event.text)));
   } finally { await f.close(); }
 });
-import type { ExecutionMachineRecord } from '../src/contracts/execution-machine.js';
 import { OptimizationWorkflowService } from '../src/workflow/optimization-workflow-service.js';
 
 test('source-only public workflow freezes a patch with no testpack, build, Runner or experiment', async () => {
@@ -67,32 +64,30 @@ test('source-only public workflow freezes a patch with no testpack, build, Runne
   } finally { await f.close(); }
 });
 
-test('selected source target uses cached hardware and its configuration without contacting the machine', async () => {
+test('selected source target freezes the registered machine configuration without contacting it', async () => {
   const f = await sourceOptimizationFixture();
-  const observedAt = '2026-01-01T00:00:00.000Z';
-  const selected: ExecutionMachineRecord = {
-    machine_id: 'source-target', name: 'Chosen offline AArch64', revision: 1, enabled: true,
-    created_at: observedAt, updated_at: observedAt, last_check: { status: 'OFFLINE', checked_at: observedAt, error: 'Fixture intentionally offline' },
-    target: { ssh_alias: 'chosen-source-target', workspace_root: '/chosen/source-target' },
-    runner: { mode: 'rpc', endpoint: 'http://127.0.0.1:1', token: 'registry-source-private-token', request_timeout_ms: 1000, poll_interval_ms: 100 },
-    last_success: { checked_at: observedAt, health: { runner_id: 'offline-fixture', version: 'fixture', protocol_version: 1, status: 'READY', resource_enforcement: 'DISABLED' }, machine: {
-      hostname: 'chosen-fixture', architecture: 'fixture-aarch64', platform: 'linux', os: 'fixture-linux', kernel: 'fixture', cpu_count: 32,
-      cpu_model: 'Fixture CPU', machine_identity_sha256: 'a'.repeat(64), node_runtime: 'fixture',
-      cpu_identity: { product_model: 'Fixture CPU', hardware: null, implementer: null, architecture: null, variant: null, part: null, revision: null, midr_el1: null },
-      cpu_topology: { online_cpus: '0-31', possible_cpus: '0-31', sockets: 1, cores: 32, threads_per_core: 1, node_cpu_lists: {} },
-      numa_summary: null, resource_capabilities: { taskset: false, numactl: false, proc_status: false },
-    } },
-  };
+  const machine = addFixtureMachine(f.store, { name: 'Chosen offline AArch64', host: 'chosen-source-target.invalid', username: 'fixture',
+    workspace_root: '/chosen/source-target', runner: { endpoint: 'http://127.0.0.1:1', token: 'registry-source-private-token' },
+    probe: { status: 'OFFLINE', error: 'Fixture intentionally offline', architecture: 'fixture-aarch64', cpu_model: 'Fixture CPU', cpu_cores: 32 } });
   try {
-    assert.equal(f.store.saveExecutionMachine(selected), true);
-    const id = await f.start(undefined, selected.machine_id); const record = await f.wait('CANDIDATE_READY');
-    assert.deepEqual(record.execution_machine, { machine_id: selected.machine_id, name: selected.name, revision: selected.revision });
+    const id = await f.start(undefined, machine.machine_id); const record = await f.wait('CANDIDATE_READY');
+    // 运行记录冻结机器身份：后续改机器登记不会改变已创建运行。
+    assert.deepEqual(record.execution_machine, { machine_id: machine.machine_id, name: 'Chosen offline AArch64', revision: 1 });
     const context = JSON.stringify(f.contexts[0]);
-    assert.match(context, /chosen-source-target/); assert.match(context, /fixture-aarch64/); assert.match(context, /REGISTRY_CACHE/); assert.match(context, /2026-01-01/);
+    // 上下文使用机器登记的 SSH 目标与工作目录，而不是项目配置里的历史 alias。
+    assert.match(context, /chosen-source-target\.invalid/); assert.match(context, /chosen\/source-target/);
     assert.doesNotMatch(context, /unused-source-target|registry-source-private-token/);
-    const checked = await checkOptimization(f.configPath, 'kernel', { verificationMode: 'source_only', candidateScope: { include: ['kernel.c'], exclude: [] }, machineId: selected.machine_id,
+    // 没有本次检测结果时不冒充硬件缓存；检测事实保存在机器登记行。
+    const declared = f.store.getOptimizationTask(record.optimization_task_id!)!.declared_context.target as
+      { kind: string; configuration: { host: string; workspace_root: string }; cached_hardware: unknown };
+    assert.equal(declared.kind, 'registered'); assert.equal(declared.cached_hardware, null);
+    assert.equal(declared.configuration.host, 'chosen-source-target.invalid');
+    assert.equal(declared.configuration.workspace_root, '/chosen/source-target');
+    const registered = fixtureMachineStore(f.store).byId(machine.machine_id)!;
+    assert.equal(registered.status, 'OFFLINE'); assert.equal(registered.architecture, 'fixture-aarch64'); assert.equal(registered.cpu_cores, 32);
+    const checked = await checkOptimization(f.configPath, 'kernel', { verificationMode: 'source_only', candidateScope: { include: ['kernel.c'], exclude: [] }, machineId: machine.machine_id,
       readMachine: machineId => f.store.getExecutionMachine(machineId) });
-    assert.match(checked.message, /Chosen offline AArch64/); assert.match(checked.message, /本次未探测/);
+    assert.match(checked.message, /Chosen offline AArch64/); assert.match(checked.message, /本次未探测/); assert.match(checked.message, /尚无硬件缓存/);
     assert.equal(f.store.listExperiments(record.optimization_task_id!).length, 0);
     assert.equal(f.service.get(id)!.status, 'CANDIDATE_READY');
   } finally { await f.close(); }
@@ -161,7 +156,7 @@ test('cancelling source optimization confirms stopped state without remote work 
 });
 
 test('source-only mode is explicit and rejects contradictory performance requests', () => {
-  const request = { function_name: 'kernel', entry_file: null, config_path: 'corepilot.yaml' };
+  const request = { function_name: 'kernel', entry_file: null, config_path: 'phyopt.yaml' };
   assert.equal(parsePublicWorkflowRequest(request).verification_mode, undefined);
   assert.throws(() => parsePublicWorkflowRequest({ ...request, verification_mode: 'source_only' }), /允许修改/);
   assert.equal(parsePublicWorkflowRequest({ ...request, verification_mode: 'source_only', candidate_scope: { include: ['kernel.c'], exclude: [] } }).verification_mode, 'source_only');
@@ -181,23 +176,6 @@ test('source-only request identity normalizes disabled performance and cannot be
     assert.throws(() => service.submitPublic({ ...request, candidate_scope: { include: ['other.c'], exclude: [] } }, { requestId: 'source-request' }), /different optimization inputs/);
     assert.equal(service.list().length, 1); assert.equal(f.contexts.length, 0);
   } finally { await service.stop(); await f.close(); }
-});
-
-test('interactive optimize passes source-only mode and explicit scope to the shared API', async () => {
-  const f = await sourceOptimizationFixture(); const original = process.cwd(); let selected = '';
-  const context = { hasConfig: () => true, configPath: f.configPath, getApi: async () => f.api,
-    setCurrentWorkflow: (id: string) => { selected = id; } } as unknown as WorkbenchContext;
-  const io = { print: () => {}, error: () => {}, prompt: async () => null,
-    select: async <T>() => null as T | null, confirm: async () => false };
-  try {
-    process.chdir(f.repo);
-    const result = await runCommandArgs(context, '/optimize', ['--function', 'kernel', '--source-only', '--allow', 'kernel.c'], io);
-    assert.equal(result.ok, true, result.message);
-    const record = f.service.get(selected)!;
-    assert.equal(record.verification_mode, 'source_only');
-    assert.deepEqual(record.source_scope_authorization?.candidate_scope, { include: ['kernel.c'], exclude: [] });
-    assert.equal(record.enable_performance, false);
-  } finally { process.chdir(original); await f.close(); }
 });
 
 test('explicit source scope is normalized and rejects traversal and protected roots', () => {
@@ -255,8 +233,7 @@ test('legacy source session gains a continuation-only scope without changing his
     assert.equal(f.store.getOptimizationTask(first.optimization_task_id!)!.declared_context.source_scope_authorization, undefined);
     assert.equal(f.service.get(id)!.source_scope_authorization, undefined);
     await f.restart();
-    const cliResume = await executeWorkflowCommand(f.api, ['resume', id, '--allow', 'kernel.c']);
-    assert.equal(cliResume.ok, true);
+    await f.api.resumeOptimizationWorkflow(id, { candidate_scope: { include: ['kernel.c'], exclude: [] } });
     const second = await f.wait('CANDIDATE_READY');
     assert.equal(second.source_scope_authorization?.kind, 'CONTINUATION');
     assert.equal(second.source_scope_authorization?.previous_candidate_id, first.candidate_id);

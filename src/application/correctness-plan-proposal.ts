@@ -110,9 +110,9 @@ that width or height equals 64. If parameters are absent, propose concrete sizes
 Cases should cover a small representative normal input, boundaries relevant to the API, and numerical/layout regimes.
 Use the same parameter names and value shapes for the same logical input across cases. State any case-specific inputs explicitly.
 Never change thread counts, CPU affinity, NUMA, sampling, random seed, performance workloads or the baseline.
-Do not describe or choose any resource profile or thread count in summary/cases/rationale: CorePilot expands
+Do not describe or choose any resource profile or thread count in summary/cases/rationale: Phyopt expands
 every correctness input over the SAVED execution matrix. A default per-input thread field does not limit that matrix.
-The supplied cases are LOGICAL inputs, NOT per-thread executions. CorePilot owns matrix expansion.
+The supplied cases are LOGICAL inputs, NOT per-thread executions. Phyopt owns matrix expansion.
 maximum_new_case_count applies only when proposing NEW inputs; existing logical inputs must all be preserved.
 Cover the user's requested scope, using only the cases needed; the capacity is not a target case count.
 Use only scalar case parameters and stable ASCII case IDs.

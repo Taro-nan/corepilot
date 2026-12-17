@@ -1,16 +1,11 @@
-import type { ReasoningEffort } from '../config/optimization-config.js';
+/** 模型思考开关。推理强度参数已移除：开启即使用服务端默认强度。 */
+export interface DeepSeekThinking { enabled: boolean }
 
-export const DEEPSEEK_EFFORTS = ['low', 'high', 'max'] as const;
-export type RuntimeReasoningEffort = ReasoningEffort | typeof DEEPSEEK_EFFORTS[number];
-export interface DeepSeekThinking {
-  enabled: boolean;
-  effort: typeof DEEPSEEK_EFFORTS[number];
-}
+export type ModelThinkingLevel = 'high';
 
 interface ModelSettings {
   endpoint: string;
   model_id: string;
-  reasoning_effort?: ReasoningEffort;
   deepseek_thinking?: Record<string, DeepSeekThinking>;
 }
 
@@ -27,13 +22,10 @@ export function supportsDeepSeekThinking(endpoint: string, id: string): boolean 
 
 export function deepSeekThinking(model: ModelSettings): DeepSeekThinking {
   const id = model.model_id.trim();
-  if (model.deepseek_thinking && Object.hasOwn(model.deepseek_thinking, id)) return model.deepseek_thinking[id];
-  const legacy = model.reasoning_effort;
-  return { enabled: !!legacy, effort: legacy === 'minimal' || legacy === 'low' ? 'low' : 'high' };
+  return model.deepseek_thinking?.[id] ?? { enabled: false };
 }
 
-export function modelReasoningEffort(model: ModelSettings): RuntimeReasoningEffort | undefined {
-  if (!supportsDeepSeekThinking(model.endpoint, model.model_id)) return model.reasoning_effort;
-  const setting = deepSeekThinking(model);
-  return setting.enabled ? setting.effort : undefined;
+/** 思考开启时固定使用 high；关闭时为 off。不再暴露强度选择。 */
+export function modelThinkingLevel(model: ModelSettings): ModelThinkingLevel | undefined {
+  return supportsDeepSeekThinking(model.endpoint, model.model_id) && deepSeekThinking(model).enabled ? 'high' : undefined;
 }

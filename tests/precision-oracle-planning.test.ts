@@ -96,7 +96,7 @@ test('one-shot planner uses the configured thinking model and validates fixed pe
     criterion_origin: 'LOCAL', criterion_scope: '只比较合法输入目标 ROI。',
     summary: { operation: '逐项平方', reference: '每个输入独立相乘。', pass: '目标 ROI 每项与参考值相等。' },
     reference_rule: '用整数运算计算每个输入的平方。', outputs: ['目标 ROI 内的输出。'],
-    pass_criteria: ['CorePilot 本地判据：逐项精确相等。'],
+    pass_criteria: ['Phyopt 本地判据：逐项精确相等。'],
     evidence: [{ source: '已审手册', path: 'manual.pdf', detail: 'fixture-details-kept-locally' }],
     unresolved: ['目标类型溢出行为另行核对。'],
     examples: [{ name: 'small fixture', symbol: 'square_i16', roi: { width: 1, height: 1 },
@@ -130,14 +130,14 @@ test('one-shot planner uses the configured thinking model and validates fixed pe
     assert.equal(init.redirect, 'error');
     return nativeFetch(loopback, init);
   });
-  const savedProxy = process.env.COREPILOT_MODEL_PROXY;
-  const savedKey = process.env.COREPILOT_MODEL_API_KEY;
-  process.env.COREPILOT_MODEL_API_KEY = 'fixture-secret';
-  delete process.env.COREPILOT_MODEL_PROXY;
+  const savedProxy = process.env.PHYOPT_MODEL_PROXY;
+  const savedKey = process.env.PHYOPT_MODEL_API_KEY;
+  process.env.PHYOPT_MODEL_API_KEY = 'fixture-secret';
+  delete process.env.PHYOPT_MODEL_PROXY;
   t.after(() => {
-    if (savedProxy !== undefined) process.env.COREPILOT_MODEL_PROXY = savedProxy;
-    if (savedKey !== undefined) process.env.COREPILOT_MODEL_API_KEY = savedKey;
-    else delete process.env.COREPILOT_MODEL_API_KEY;
+    if (savedProxy !== undefined) process.env.PHYOPT_MODEL_PROXY = savedProxy;
+    if (savedKey !== undefined) process.env.PHYOPT_MODEL_API_KEY = savedKey;
+    else delete process.env.PHYOPT_MODEL_API_KEY;
   });
 
   await t.test('one streamed completion covers all interfaces and retains grounded summaries and uncertainty', async () => {

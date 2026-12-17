@@ -1,9 +1,10 @@
+import { loginAsRoot } from './auth-fixture.js';
 import { expect, test } from '@playwright/test';
 import type { CreatePrecisionWorkInput, PrecisionMapping, PrecisionOracleBaseline, PrecisionWork } from '../../src/contracts/precision-agent.js';
 import { startWebFixture } from '../../tests/web-fixture.js';
 
 for (const count of [1, 2]) test(`generate one baseline-only plan for ${count} selected mapping(s)`, async ({ page }, testInfo) => {
-  const fixture = await startWebFixture({ webRoot: process.env.COREPILOT_PRECISION_WEBROOT });
+  const fixture = await startWebFixture({ webRoot: process.env.PHYOPT_PRECISION_WEBROOT });
   try {
     const project = fixture.projects.add({ name: 'IPPI-FT', repository_root: fixture.repo, config_path: fixture.configPath });
     const addAsset = async (name: string) => {
@@ -61,18 +62,17 @@ for (const count of [1, 2]) test(`generate one baseline-only plan for ${count} s
         const body: CreatePrecisionWorkInput = req.postDataJSON();
         expect(body).toEqual({ project_id: project.project_id, workflow: 'ORACLE_BASELINE', asset_ids: work.asset_ids, baseline_asset_ids: [baseline.asset_id],
           inventory_id: inventory, mapping_ids: selected.map(m => m.mapping_id), ...(candidate ? { candidate_asset_id: candidate.asset_id } : {}) });
-        expect(req.headers()['x-corepilot-control-guard']).toBe('1');
+        expect(req.headers()['x-phyopt-control-guard']).toBe('1');
         keys.push(req.headers()['idempotency-key']);
         if (count === 1 && keys.length === 1) return route.abort('failed');
         return route.fulfill({ status: 202, json: { work } });
       }
       if (req.method() === 'GET' && path === base + '/' + work.work_id) return route.fulfill({ json: { work } });
-      if (req.method() !== 'GET' && path !== '/v1/session') { unexpected.push(path); return route.abort(); }
+      if (req.method() !== 'GET' && path !== '/v1/auth/login') { unexpected.push(path); return route.abort(); }
       return route.continue();
     });
     await page.goto(fixture.url);
-    await page.getByLabel('管理员访问凭据').fill(fixture.token);
-    await page.getByRole('button', { name: '进入工作台' }).click();
+    await loginAsRoot(page);
     await page.getByRole('navigation').getByRole('button', { name: '精度对比', exact: true }).click();
     if (candidate) await page.getByRole('radio', { name: /待测库包 1.0/ }).check();
     await page.getByRole('checkbox', { name: /HMPPI/ }).check();
@@ -116,7 +116,7 @@ for (const count of [1, 2]) test(`generate one baseline-only plan for ${count} s
     await expect(first.locator('.precision-baseline-gap')).toHaveCount(0);
     await first.getByText('规则依据/说明').click();
     await expect(first.getByText('本次测试判据的来源', { exact: true })).toBeVisible();
-    await expect(first.getByText('CorePilot 选定的工程判据。 已审阅的参考规则。', { exact: true })).toBeVisible();
+    await expect(first.getByText('Phyopt 选定的工程判据。 已审阅的参考规则。', { exact: true })).toBeVisible();
     await expect(first.getByText('参考规则适用范围', { exact: true })).toBeVisible();
     await expect(first.getByText(rules[0].reference_profile!.scope!, { exact: true })).toBeVisible();
     await expect(first.getByText('本次测试判据适用范围', { exact: true })).toBeVisible();
@@ -226,7 +226,7 @@ for (const count of [1, 2]) test(`generate one baseline-only plan for ${count} s
       await expect(rgbRow.getByText('HMPPI_RGBToYUV_8u_C3R', { exact: true })).toBeVisible();
       await expect(rgbRow.getByText(baseline.asset_id, { exact: true })).toBeVisible();
       await expect(rgbRow.locator('details').getByText(sameNameAssetId, { exact: true })).toHaveCount(0);
-      await expect(rgbRow.getByText('CorePilot 选定的工程判据。 已审阅的参考规则。', { exact: true })).toBeVisible();
+      await expect(rgbRow.getByText('Phyopt 选定的工程判据。 已审阅的参考规则。', { exact: true })).toBeVisible();
       for (const evidence of rgb.evidence) await expect(rgbRow.getByText(evidence.detail, { exact: false })).toBeVisible();
       for (const criterion of rgb.pass_criteria) await expect(rgbRow.getByText(criterion, { exact: true })).toBeVisible();
       for (const gap of rgb.unresolved) await expect(rgbRow.getByText(gap, { exact: true })).toBeVisible();

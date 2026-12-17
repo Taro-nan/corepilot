@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { MachineCoordinator } from '../src/runner/machine-coordinator.js';
 
 test('concurrent processes cannot both acquire a machine lane, and an unconfirmed owner survives restart', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-machine-concurrent-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-machine-concurrent-'));
   const filename = path.join(root, 'machine.sqlite');
   const worker = path.resolve('tests/machine-coordinator-worker.ts');
   const run = (id: string) => new Promise<string>((resolve, reject) => {
@@ -34,7 +34,7 @@ test('concurrent processes cannot both acquire a machine lane, and an unconfirme
 });
 
 test('multiple fresh coordinator databases tolerate concurrent process initialization', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-machine-first-open-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-machine-first-open-'));
   const worker = path.resolve('tests/machine-coordinator-worker.ts');
   const run = (filename: string, id: string) => new Promise<string>((resolve, reject) => {
     const child = spawn(process.execPath, ['--import', 'tsx', worker, filename, id], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
@@ -51,7 +51,7 @@ test('multiple fresh coordinator databases tolerate concurrent process initializ
 });
 
 test('opening an existing WAL coordinator preserves its journal mode and owner', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-machine-existing-wal-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-machine-existing-wal-'));
   const filename = path.join(root, 'machine.sqlite');
   try {
     const initial = new MachineCoordinator(filename);

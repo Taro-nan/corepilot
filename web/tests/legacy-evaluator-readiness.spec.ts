@@ -1,3 +1,4 @@
+import { loginAsRoot } from './auth-fixture.js';
 import fs from 'node:fs';
 import { test, expect } from '@playwright/test';
 import { startWebFixture } from '../../tests/web-fixture.js';
@@ -11,8 +12,7 @@ test('historically qualified old adapter explains how to prepare a new plan befo
     const history = seedHistoricalQualification(f, r, true);
     const oldQualification = fs.readFileSync(history.qualificationPath);
     await page.goto(f.url);
-    await page.getByLabel('管理员访问凭据').fill(f.token);
-    await page.getByRole('button', { name: '进入工作台' }).click();
+    await loginAsRoot(page);
     await page.getByRole('button', { name: '创建优化任务', exact: true }).click();
     const task = page.getByRole('dialog', { name: '创建优化任务' });
     await expect(task.getByRole('radio', { name: /优化并自动验证/ })).toBeChecked();

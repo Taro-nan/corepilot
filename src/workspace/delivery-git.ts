@@ -62,7 +62,7 @@ export async function resolveDeliveryTarget(repository: string, branch?: string)
 
 function pinRef(operation: WorkflowDeliveryOperation): string {
   if (!/^[0-9a-f-]{36}$/.test(operation.operation_id)) throw new DeliveryGitError('交付操作身份无效，请核对保存的记录。');
-  return `refs/corepilot/deliveries/${operation.operation_id}`;
+  return `refs/phyopt/deliveries/${operation.operation_id}`;
 }
 
 async function pinnedCommit(operation: WorkflowDeliveryOperation): Promise<string | null> {

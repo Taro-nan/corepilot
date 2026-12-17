@@ -3,7 +3,7 @@ import test from 'node:test';
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
-import { startWebFixture, runFixtureCli } from './web-fixture.js';
+import { startWebFixture } from './web-fixture.js';
 import { BaselineBundleService } from '../src/application/baseline-bundle-service.js';
 import { loadOptimizationConfig } from '../src/config/optimization-config.js';
 import { packageBaselineBinding } from '../src/library-package/task-definition.js';
@@ -12,8 +12,9 @@ import { binaryBundleIdentitySha256, validateBinaryBundleBaselineDefinition } fr
 import { ApiClient } from '../src/client/api-client.js';
 import type { BaselineImportStatus } from '../src/contracts/baseline-bundle.js';
 import { validationBaselineHeaders } from '../src/application/validation-generation.js';
+import { uploadProjectBaselineBundle } from '../src/client/upload-baseline.js';
 
-test('CLI and browser API upload the same multi-file baseline, select its entry and preserve draft qualification', async () => {
+test('the shared baseline-bundle client and browser API upload the same multi-file baseline, select its entry and preserve draft qualification', async () => {
   const fixture = await startWebFixture();
   const machineHash = 'a'.repeat(64);
   const runner = http.createServer((req, res) => {
@@ -54,11 +55,9 @@ test('CLI and browser API upload the same multi-file baseline, select its entry 
     fs.mkdirSync(path.join(directory, 'include'), { recursive: true });
     fs.writeFileSync(path.join(directory, 'lib', 'libdemo.so'), 'fixture ELF bytes');
     fs.writeFileSync(path.join(directory, 'include', 'demo.h'), 'void demo(void);');
-    const cli = await runFixtureCli(fixture.url, fixture.token, ['project', 'baseline-bundle', project.project_id,
-      packageId, version, targetId, '--directory', directory, '--entry', 'lib/libdemo.so',
-      '--library-name', 'External fixture', '--library-version', '2.0']);
-    assert.equal(cli.code, 0, cli.stderr);
-    const bound = JSON.parse(cli.stdout) as { ok: boolean; baseline: { sha256: string }; artifact_path: string };
+    const bound = await uploadProjectBaselineBundle(fixture.url, project.project_id, { packageId, version, targetId,
+      library: 'External fixture', libraryVersion: '2.0', directory, entry: 'lib/libdemo.so' }, fixture.token) as
+      { ok: boolean; baseline: { sha256: string }; artifact_path: string; bundle_id: string };
     assert.equal(bound.ok, true);
     assert.equal(fs.readFileSync(bound.artifact_path, 'utf8'), 'fixture ELF bytes');
     const selected = fixture.projects.packageLoader.resolveSelection({ package_id: packageId,
@@ -76,7 +75,7 @@ test('CLI and browser API upload the same multi-file baseline, select its entry 
     aliases.libraries[1].sha256 = 'b'.repeat(64);
     aliases.sha256 = binaryBundleIdentitySha256(aliases);
     assert.throws(() => validateBinaryBundleBaselineDefinition(aliases), /conflicting bytes for SONAME/);
-    const response = await fetch(`${fixture.url}/v1/projects/${project.project_id}/baseline-bundles/${JSON.parse(cli.stdout).bundle_id}`,
+    const response = await fetch(`${fixture.url}/v1/projects/${project.project_id}/baseline-bundles/${bound.bundle_id}`,
       { headers: { authorization: `Bearer ${fixture.token}` } });
     assert.equal(response.status, 200);
     assert.deepEqual((await response.json() as { entries: string[] }).entries, ['lib/libdemo.so']);

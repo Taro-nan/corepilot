@@ -13,9 +13,10 @@ import { OptimizationRuntime } from '../src/core/optimization-runtime.js';
 import { initialOptimizationWorkflowRecord, SqliteOptimizationWorkflowStore } from '../src/workflow/optimization-workflow.js';
 import { hypothesisProposal } from './hypothesis-fixture.js';
 import { commandBuild } from '../src/config/build-command.js';
-import { startWebFixture, runFixtureCli } from './web-fixture.js';
+import { startWebFixture } from './web-fixture.js';
 import { validationSourceCommit } from '../src/application/validation-generation.js';
 import { precisionBuildToolchainFingerprint } from '../src/application/build-planning-service.js';
+import { addFixtureMachine } from './helpers/machine-fixture.js';
 
 test('concurrent matching build planning requests share the active activity', async () => {
   const f = await startWebFixture();
@@ -23,8 +24,7 @@ test('concurrent matching build planning requests share the active activity', as
   const gate = new Promise<void>(resolve => { release = resolve; });
   try {
     const project = f.projects.add({ name: 'Concurrent build plans', repository_root: f.repo, config_path: f.configPath, source_branch: 'main' });
-    const machine = f.projects.machines.save({ name: 'fixture machine', runner: { mode: 'rpc', endpoint: 'http://127.0.0.1:9', token: 'fixture-token' },
-      target: { ssh_alias: 'fixture', workspace_root: '/tmp/fixture' } });
+    const machine = addFixtureMachine(f.store, { name: 'fixture machine', runner: { endpoint: 'http://127.0.0.1:9', token: 'fixture-token' } });
     f.projects.bindMachine(project.project_id, machine.machine_id);
     let calls = 0;
     f.projects.buildPlanning.modelOptions = async () => { calls++; await gate; return { recent: null, recommended: null, message: 'fixture' }; };
@@ -147,13 +147,13 @@ test('planning rebuilds from checked preflights, distinguishes historical sugges
     saveResult();
     assert.equal((await plan()).recommended?.command, 'make new');
     assert.equal(f.modelRequests.inference, 4);
-    proposal.command = 'cmake -S . -B "$COREPILOT_BUILD_ROOT" && cmake --build "$COREPILOT_BUILD_ROOT" && ls -l .corepilot-build/lib';
-    await assert.rejects(plan(), /original CMake build path \.corepilot-build\/lib/);
+    proposal.command = 'cmake -S . -B "$PHYOPT_BUILD_ROOT" && cmake --build "$PHYOPT_BUILD_ROOT" && ls -l .phyopt-build/lib';
+    await assert.rejects(plan(), /original CMake build path \.phyopt-build\/lib/);
     assert.ok(f.modelRequests.inference <= 10, 'repeated invalid proposals should finish without a second planning loop');
   } finally { await f.close(); }
 });
 
-test('a new library is inspected through the shared API and CLI, persists evidence and generates its own unqualified draft', async () => {
+test('a new library is inspected through the shared API, persists evidence and generates its own unqualified draft', async () => {
   const f = await startWebFixture();
   try {
     const root = path.join(f.root, 'spectral-library');
@@ -179,12 +179,6 @@ test('a new library is inspected through the shared API and CLI, persists eviden
     assert.deepEqual(inspection.discovery?.benchmarks, ['benchmarks/transform.c']);
     const restored = await new ProjectSetupService(f.dataDir).status(project, f.projects.config(project.project_id));
     assert.equal(restored.discovery?.inspected_at, inspection.discovery?.inspected_at);
-    const cli = await runFixtureCli(f.url, f.token, ['project', 'setup', project.project_id]);
-    assert.equal(cli.code, 0, cli.stderr);
-    assert.equal(JSON.parse(cli.stdout).discovery.repository.name, 'spectral-library');
-    const rescan = await runFixtureCli(f.url, f.token, ['project', 'setup', project.project_id, '--inspect']);
-    assert.equal(rescan.code, 0, rescan.stderr);
-    assert.equal(JSON.parse(rescan.stdout).discovery.repository.name, 'spectral-library');
     const command = 'cmake -S . -B build -DCMAKE_BUILD_TYPE=Release\ncmake --build build --parallel 2';
     const draft = await api.projectAction(project.project_id, 'discover', { symbol: 'spectral_transform', build_command: command, build_cwd: '.' }) as { state: string; evidence: { generated: { package_id: string; version: string } } };
     assert.equal(draft.state, 'DRAFT');
@@ -323,12 +317,12 @@ test('build options use actual library history and source plus selected Runner f
     assert.equal(withoutMachine.recent, null); assert.equal(withoutMachine.recommended, null);
     runnerA = await startRunnerHttpServer({ host: '127.0.0.1', port: 0, token: 'planning-a', dbPath: path.join(f.root, 'runner-a.sqlite'), workspaceRoot: path.join(f.root, 'runner-a'), toolchainProbe: () => Promise.resolve(toolchain(runnerA!.runnerId, 'AVAILABLE')) });
     runnerB = await startRunnerHttpServer({ host: '127.0.0.1', port: 0, token: 'planning-b', dbPath: path.join(f.root, 'runner-b.sqlite'), workspaceRoot: path.join(f.root, 'runner-b'), toolchainProbe: () => Promise.resolve(toolchain(runnerB!.runnerId, 'MISSING')) });
-    const machineA = f.projects.machines.save({ name: 'ARM with CMake', runner: { mode: 'rpc', endpoint: runnerA.url, token: 'planning-a' }, target: { ssh_alias: 'fixture-a', workspace_root: '/tmp/a' } });
-    const machineB = f.projects.machines.save({ name: 'ARM without CMake', runner: { mode: 'rpc', endpoint: runnerB.url, token: 'planning-b' }, target: { ssh_alias: 'fixture-b', workspace_root: '/tmp/b' } });
+    const machineA = addFixtureMachine(f.store, { name: 'ARM with CMake', workspace_root: '/tmp/a', runner: { endpoint: runnerA.url, token: 'planning-a' } });
+    const machineB = addFixtureMachine(f.store, { name: 'ARM without CMake', workspace_root: '/tmp/b', runner: { endpoint: runnerB.url, token: 'planning-b' } });
     f.projects.bindMachine(project.project_id, machineA.machine_id);
     const available = await api.projectAction(project.project_id, 'build-options') as ProjectBuildOptions;
     assert.ok(available.recommended, available.message ?? 'recommendation missing');
-    assert.match(available.recommended?.command ?? '', /cmake -S \. -B \.corepilot-build/);
+    assert.match(available.recommended?.command ?? '', /cmake -S \. -B \.phyopt-build/);
     assert.match(available.recommended?.command ?? '', /-DCMAKE_CXX_STANDARD=17/);
     assert.match(available.recommended?.command ?? '', /-DENABLE_OPENMP=ON/);
     assert.match(available.recommended?.command ?? '', /--parallel 16/);
@@ -336,9 +330,6 @@ test('build options use actual library history and source plus selected Runner f
     assert.equal(available.recommended?.status, 'NOT_BUILT');
     assert.equal(available.recommended?.machine_id, machineA.machine_id);
     assert.equal(available.recommended?.evidence[0].path, 'CMakeLists.txt');
-    const cli = await runFixtureCli(f.url, f.token, ['project', 'build-options', project.project_id]);
-    assert.equal(cli.code, 0, cli.stderr);
-    assert.equal((JSON.parse(cli.stdout) as ProjectBuildOptions).recommended?.command, available.recommended?.command);
     const unavailable = await api.projectAction(project.project_id, `build-options?machine_id=${machineB.machine_id}`) as ProjectBuildOptions;
     assert.equal(unavailable.recommended, null);
 

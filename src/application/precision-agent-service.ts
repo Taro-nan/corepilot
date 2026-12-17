@@ -9,6 +9,7 @@ import type { TestingAsset, TestingTaskDetails, TestingTaskRecord } from '../con
 import type { PrecisionApiEntry, PrecisionApiEvidence, PrecisionBatchTask, PrecisionInventory, PrecisionMapping, PrecisionMappingMember, PrecisionReport, CreatePrecisionBatchInput, CreatePrecisionWorkInput, PrecisionSemanticContract, PrecisionBuildPreparation, PrecisionFormalOptions, PrecisionFormalPlan, PrecisionReferenceProgram, PrecisionRepair, PrecisionSampleCase, PrecisionSampleVerification, PrecisionWork, PrecisionWorkItem, PrecisionOracleBaseline } from '../contracts/precision-agent.js';
 import type { TestingPlanRef, CreateTestingTask } from '../contracts/testing.js';
 import { TestingStore } from '../storage/testing-store.js';
+import { writeFileAtomic } from '../storage/atomic-file.js';
 import { validationSourceCommit } from './validation-generation.js';
 import { resolveOptimizationApiKey, type OptimizationConfig } from '../config/optimization-config.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -29,7 +30,6 @@ import { ulpEvidence, validateUlpClaims } from './precision-ulp-claims.js';
 import { isLoadableLinuxSharedLibrary, repairCrlfBuildHelpers, suspiciousMakeArgumentExpansion, verifiedBuildArtifact } from './build-command-diagnostics.js';
 import { BuildPlanningNoProgressError, precisionBuildToolchainFingerprint } from './build-planning-service.js';
 import { modelErrorMessage } from '../model/model-error-message.js';
-import { supportsDeepSeekThinking } from '../model/model-reasoning.js';
 import { reportedModelTokens, type ModelUsageObservation } from '../contracts/model-usage.js';
 import { createPrecisionRecordReader } from './precision-result-evidence.js';
 import { createRepairHistoryReader } from './precision-repair-history.js';
@@ -175,16 +175,9 @@ function mappingDigest(mapping: PrecisionMapping): string {
   return digest({ ...identity, incompatible: _state === 'INCOMPATIBLE', evidence });
 }
 /** Apply an explicit analysis-only setting without altering the project's saved configuration. */
-export function precisionAnalysisModelConfig(config: OptimizationConfig, effort?: 'low' | 'high' | 'max'): OptimizationConfig {
-  if (!effort) return config;
-  const model = { ...config.model };
-  if (supportsDeepSeekThinking(model.endpoint, model.model_id)) {
-    model.deepseek_thinking = { ...model.deepseek_thinking, [model.model_id.trim()]: { enabled: true, effort } };
-  } else {
-    if (effort === 'max') throw new Error('当前模型不支持最高推理强度，请选择低、高或项目设置。');
-    model.reasoning_effort = effort;
-  }
-  return { ...config, model };
+/** 分析沿用项目模型配置；推理强度已移除，这里不再覆盖模型参数。 */
+export function precisionAnalysisModelConfig(config: OptimizationConfig): OptimizationConfig {
+  return config;
 }
 function rememberWorkGeneration(item: PrecisionWorkItem, stage: 'PLAN' | 'CODE', id?: string): void {
   if (!id) return;
@@ -222,8 +215,7 @@ function blockedComparison(work: PrecisionWork, mappingId: string, baselineId: s
 }
 function writeJson(filename: string, value: unknown): void {
   fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(filename + '.tmp', JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
-  fs.renameSync(filename + '.tmp', filename);
+  writeFileAtomic(filename, JSON.stringify(value, null, 2) + '\n');
 }
 function readJson<T>(filename: string): T {
   return JSON.parse(fs.readFileSync(filename, 'utf8')) as T;
@@ -250,7 +242,7 @@ function evidence(source: PrecisionApiEvidence['source'], file: string, detail?:
 }
 export function isRepairableHarnessFailure(failure: { code: string; stage: string; message: string } | null): boolean {
   if (failure?.stage === 'EVALUATOR_SETUP' && failure.code === 'COMMAND_FAILED' &&
-      failure.message.includes('COREPILOT_INPUT_PREFLIGHT_ERROR:')) return true;
+      failure.message.includes('PHYOPT_INPUT_PREFLIGHT_ERROR:')) return true;
   // An input builder may explicitly reject a saved case before it calls either
   // library. Use the originating frame as well as the exception to distinguish
   // that from an assertion about computed values or a library/loader failure.
@@ -258,8 +250,8 @@ export function isRepairableHarnessFailure(failure: { code: string; stage: strin
   const inputConstruction = /^[^"\n]*test-correctness\.py", line \d+, in (?:\w*_)?(?:recipe|inputs?|parameters?|params|cases?|dataset)(?:_\w+)?\s*\r?\n\s*raise (?:ValueError|RuntimeError)\b/.test(lastFrame) &&
     /\n(?:RuntimeError|ValueError):[^\n]*(?:recipe|inputs?|parameters?|params|cases?|dataset)\b/i.test(lastFrame);
   return !!failure && failure.stage === 'CORRECTNESS' && failure.code === 'COMMAND_FAILED' &&
-    (inputConstruction || /(?:IndexError|NameError|SyntaxError|IndentationError|KeyError|TypeError|AttributeError|UnboundLocalError|ImportError|ModuleNotFoundError|FileNotFoundError:[^\r\n]*corepilot_test\.py|ValueError: Unsupported scalar return type for captured comparison|ValueError: Capture (?:names must be nonempty and buffers must be ctypes arrays|buffer [^\r\n]* must be a ctypes array)|RuntimeError: test_inputs\.py exists but ctx\.build_inputs|RuntimeError: Large diagnostics require a Runner with file-backed diagnostics support|RuntimeError: reference index out of allocated buffer|RuntimeError: (?:logical element \d+ \(inc=-?\d+\)|pass pointer \(inc=-?\d+\)) outside allocated buffer|RuntimeError: (?:unknown|unrecognized|unsupported|missing) (?:input|case|parameter|pattern|stream)\b)/i.test(failure.message)) &&
-    /(?:test-correctness\.py|corepilot_test\.py)/.test(failure.message) &&
+    (inputConstruction || /(?:IndexError|NameError|SyntaxError|IndentationError|KeyError|TypeError|AttributeError|UnboundLocalError|ImportError|ModuleNotFoundError|FileNotFoundError:[^\r\n]*phyopt_test\.py|ValueError: Unsupported scalar return type for captured comparison|ValueError: Capture (?:names must be nonempty and buffers must be ctypes arrays|buffer [^\r\n]* must be a ctypes array)|RuntimeError: test_inputs\.py exists but ctx\.build_inputs|RuntimeError: Large diagnostics require a Runner with file-backed diagnostics support|RuntimeError: reference index out of allocated buffer|RuntimeError: (?:logical element \d+ \(inc=-?\d+\)|pass pointer \(inc=-?\d+\)) outside allocated buffer|RuntimeError: (?:unknown|unrecognized|unsupported|missing) (?:input|case|parameter|pattern|stream)\b)/i.test(failure.message)) &&
+    /(?:test-correctness\.py|phyopt_test\.py)/.test(failure.message) &&
     !/undefined symbol|no matching exported function|Cannot resolve API|symbol resolution/i.test(failure.message);
 }
 /** Retry only a confirmed transport failure before any Runner submission. */
@@ -275,7 +267,7 @@ export function nonFiniteProtocolOutput(details: TestingTaskDetails): string | n
   if (failure?.code !== 'FORMAL_CONTRACT_VIOLATION' || failure.stage !== 'CORRECTNESS' || failure.message !== 'measurement output contains invalid JSON' || !commandId) return null;
   const command = details.commands.find(item => item.command_execution_id === commandId && item.step === 'CORRECTNESS');
   const output = command?.stdout ?? '';
-  return output.includes('COREPILOT_MEASUREMENT ') && /(?:^|[\s,:\[])\-?(?:Infinity|NaN)(?=[\s,}\]])/.test(output) ? output : null;
+  return output.includes('PHYOPT_MEASUREMENT ') && /(?:^|[\s,:\[])\-?(?:Infinity|NaN)(?=[\s,}\]])/.test(output) ? output : null;
 }
 /** Numerical failures merit diagnosis, but are never by themselves evidence of a harness bug. */
 export function numericalFailureEvidence(details: TestingTaskDetails, reportedPrecallIssue = false): string | null {
@@ -379,7 +371,7 @@ export function failedInputPreflightOutput(details: TestingTaskDetails): string 
   const id = details.status?.failure?.command_execution_id;
   const command = details.commands?.find(item => item.command_execution_id === id && item.step === 'EVALUATOR_SETUP' &&
     item.exit_code !== null && item.exit_code !== 0 && item.args?.[1] === '--preflight-inputs');
-  const prefix = 'COREPILOT_INPUT_PREFLIGHT ';
+  const prefix = 'PHYOPT_INPUT_PREFLIGHT ';
   for (const line of (command?.stdout ?? '').split(/\r?\n/)) {
     if (!line.startsWith(prefix)) continue;
     try {
@@ -1367,7 +1359,7 @@ export class PrecisionAgentService {
     if (original.phase !== 'STOPPED' || !original.stop_requested) throw new Error('请先暂停原批次并确认模型和 Runner 已停止。');
     await this.checkWorkIdentity(original);
     const config = loadOptimizationConfig(this.projects.get(original.project_id).config_path).config;
-    precisionAnalysisModelConfig(config, input.reasoning_effort); // Validate before creating a durable request.
+    precisionAnalysisModelConfig(config); // Validate before creating a durable request.
     for (const generationId of original.paused_generation_ids ?? []) {
       const generation = this.projects.validationAssets.generations.get(original.project_id, generationId);
       if (['RUNNING', 'CANCELLING', 'UNKNOWN'].includes(generation.status)) throw new Error('原模型请求尚未确认停止。');
@@ -2181,7 +2173,7 @@ export class PrecisionAgentService {
       setup_script: draft.setup_script,
       test_plan: { ...draft.test_plan, candidate_api: symbols.candidate, baseline_api: symbols.comparison },
       supporting_files: [
-        { path: 'support/corepilot_test.py', content: VALIDATION_PYTHON_HARNESS },
+        { path: 'support/phyopt_test.py', content: VALIDATION_PYTHON_HARNESS },
         { path: 'support/test-correctness.py', content: script.script },
       ],
     });
@@ -2654,8 +2646,7 @@ export class PrecisionAgentService {
     if (work.phase === 'REPORTING') {
       work = this.workEvent(id, '模型正在汇总各接口的实际结果。', current => { current.phase = 'REPORT_IN_FLIGHT'; });
       try {
-        const config = precisionAnalysisModelConfig(loadOptimizationConfig(this.projects.get(work.project_id).config_path).config,
-          work.analysis_continuation?.reasoning_effort);
+        const config = precisionAnalysisModelConfig(loadOptimizationConfig(this.projects.get(work.project_id).config_path).config);
         const report = await writePrecisionWorkReport({ dataDir: this.projects.dataDir, config, work, testing: this.testing, signal,
           progress: message => { if (!signal.aborted) { this.requireWorkControl(work); this.workEvent(id, message); } } });
         await this.checkWorkIdentity(work);
@@ -2803,7 +2794,7 @@ export class PrecisionAgentService {
       change(row, current); row.message = message;
     });
     const project = this.projects.get(work.project_id), config = precisionAnalysisModelConfig(
-      loadOptimizationConfig(project.config_path).config, work.analysis_continuation?.reasoning_effort);
+      loadOptimizationConfig(project.config_path).config);
     const selection = { inventory_id: work.inventory_id, mapping_id: item.mapping_id, asset_ids: work.asset_ids,
       baseline_asset_ids: work.baseline_asset_ids, ...(work.candidate_asset_id ? { candidate_asset_id: work.candidate_asset_id } : {}) };
     try {

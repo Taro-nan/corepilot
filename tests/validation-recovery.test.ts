@@ -6,7 +6,6 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { startWebFixture } from './web-fixture.js';
 import { seedBlockedValidation } from './validation-recovery-fixture.js';
 import { ApiClient } from '../src/client/api-client.js';
-import { executeWorkflowCommand, isWorkflowFinished } from '../src/client/workflow-commands.js';
 import { runPublicAgentWorkflow } from '../src/workflow/public-agent-workflow.js';
 import { loadPublicOptimizationPreflight } from '../src/workflow/public-optimization.js';
 import type { RpcExperimentTransitionAdapter } from '../src/core/rpc-experiment-transition-adapter.js';
@@ -15,7 +14,7 @@ import { loadOptimizationConfig } from '../src/config/optimization-config.js';
 import { DEFAULT_STATISTICS } from '../src/contracts/performance-statistics.js';
 import type { RemoteValidationTransport } from '../src/workspace/validation-runner.js';
 import { PiOptimizationSession } from '../src/agent/pi-optimization-session.js';
-import { createPiModels, COREPILOT_PI_PROVIDER_ID } from '../src/model/pi-provider.js';
+import { createPiModels, PHYOPT_PI_PROVIDER_ID } from '../src/model/pi-provider.js';
 import http from 'node:http';
 import { packageValidationTestpack, resolveLibraryPackageTask } from '../src/library-package/task-definition.js';
 import { prepareReviewFixture } from './validation-review-fixture.js';
@@ -67,7 +66,6 @@ test('evaluator failure stops before another Agent turn and never counts rejecte
     assert.equal(persisted.evaluation!.correctness, 'INVALID');
     assert.equal(persisted.evaluation!.correctness_coverage!.passed, 0);
     assert.equal(f.store.listMeasurements(seeded.experiment.experiment_id).length, 0);
-    assert.equal(isWorkflowFinished({ ...f.service.get(seeded.workflowId)!, status: result.status }), true);
     const runtime = new OptimizationRuntime(f.store);
     const revalidation = runtime.startExperiment({ taskId: seeded.candidate.task_id, candidateId: seeded.candidate.candidate_id, type: 'REVALIDATION' });
     const invalid = { ...seeded.validation, runner_status: { ...seeded.validation.runner_status!, experiment_id: revalidation.experiment_id, type: 'REVALIDATION' as const } };
@@ -172,8 +170,8 @@ for (const checkpointLink of ['active-id', 'intent-only', 'intent-no-plan', 'int
       validation: { testpack: file }, runner: { mode: 'rpc', endpoint: `http://127.0.0.1:${address.port}`, token: 'fixture-runner' } });
     const seeded = await seedBlockedValidation(f, false, true);
     const credentiallessConfig = loadOptimizationConfig(f.configPath).config;
-    credentiallessConfig.model.api_key = '${COREPILOT_MISSING_RECOVERY_FIXTURE_KEY}';
-    assert.equal(process.env.COREPILOT_MISSING_RECOVERY_FIXTURE_KEY, undefined);
+    credentiallessConfig.model.api_key = '${PHYOPT_MISSING_RECOVERY_FIXTURE_KEY}';
+    assert.equal(process.env.PHYOPT_MISSING_RECOVERY_FIXTURE_KEY, undefined);
     fs.writeFileSync(f.configPath, JSON.stringify(credentiallessConfig));
     const original = f.store.getExperiment(seeded.experiment.experiment_id)!;
     const intent = { schema_version: 1 as const, experiment_id: original.experiment_id, candidate_id: seeded.candidate.candidate_id,
@@ -190,7 +188,7 @@ for (const checkpointLink of ['active-id', 'intent-only', 'intent-no-plan', 'int
     const model = loadOptimizationConfig(f.configPath).config.model;
     const models = createPiModels({ endpoint: model.endpoint, modelId: model.model_id, apiKey: model.api_key! });
     const session = await PiOptimizationSession.open({ id: record.agent_session!.id, directory: record.agent_session!.directory,
-      models, model: models.getModel(COREPILOT_PI_PROVIDER_ID, model.model_id)!, systemPrompt: 'RPC recovery fixture.' });
+      models, model: models.getModel(PHYOPT_PI_PROVIDER_ID, model.model_id)!, systemPrompt: 'RPC recovery fixture.' });
     await session.checkpoint({ ...seeded.saved, phase: 'VALIDATION', activeExperimentId: checkpointLink === 'active-id' ? original.experiment_id : null,
       ...(checkpointLink !== 'active-id' ? { experimentIntent: intent } : {}),
       pendingDecision: null, evaluationFeedback: null }); await session.close();
@@ -230,7 +228,7 @@ test(`public resume refuses an active experiment with a mismatched ${mismatch}`,
     const model = loadOptimizationConfig(f.configPath).config.model;
     const models = createPiModels({ endpoint: model.endpoint, modelId: model.model_id, apiKey: model.api_key! });
     const session = await PiOptimizationSession.open({ id: record.agent_session!.id, directory: record.agent_session!.directory,
-      models, model: models.getModel(COREPILOT_PI_PROVIDER_ID, model.model_id)!, systemPrompt: 'Offline corrupted checkpoint fixture.' });
+      models, model: models.getModel(PHYOPT_PI_PROVIDER_ID, model.model_id)!, systemPrompt: 'Offline corrupted checkpoint fixture.' });
     await session.checkpoint({ ...seeded.saved, phase: mismatch === 'type' ? 'REVALIDATION' : 'VALIDATION',
       activeExperimentId: seeded.experiment.experiment_id,
       candidateId: mismatch === 'candidate' ? 'candidate:other' : seeded.candidate.candidate_id,
@@ -261,8 +259,7 @@ test('public CLI/API retries the same frozen candidate with new experiments, no 
     const source = fs.readFileSync(path.join(seeded.workspace.editing, 'kernel.c'), 'utf8');
     await assert.rejects(api.resumeOptimizationWorkflow(seeded.workflowId), /retry-validation/);
     await assert.rejects(api.retryOptimizationValidation(seeded.workflowId, 'candidate:stale'), /候选已改变/);
-    const cli = await executeWorkflowCommand(api, ['retry-validation', seeded.workflowId, '--json']);
-    assert.equal(cli.ok, true);
+    await api.retryOptimizationValidation(seeded.workflowId);
     const duplicate = await api.retryOptimizationValidation(seeded.workflowId) as { status: string };
     assert.equal(duplicate.status, 'GENERATING');
     for (let count = 0; count < 500 && f.service.activeWorkflowIds().length; count++) await delay(20);
@@ -342,7 +339,7 @@ for (const phase of ['VALIDATION', 'REVALIDATION'] as const) {
       const model = loadOptimizationConfig(f.configPath).config.model;
       const models = createPiModels({ endpoint: model.endpoint, modelId: model.model_id, apiKey: model.api_key! });
       const session = await PiOptimizationSession.open({ id: record.agent_session!.id, directory: record.agent_session!.directory,
-        models, model: models.getModel(COREPILOT_PI_PROVIDER_ID, model.model_id)!, systemPrompt: 'Legacy recovery fixture.' });
+        models, model: models.getModel(PHYOPT_PI_PROVIDER_ID, model.model_id)!, systemPrompt: 'Legacy recovery fixture.' });
       await session.checkpoint({ ...seeded.saved, phase, activeExperimentId: original.experiment_id, validationOnly: false,
         pendingDecision: null, evaluationFeedback: null });
       await session.close();

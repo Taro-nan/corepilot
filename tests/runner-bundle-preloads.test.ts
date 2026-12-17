@@ -8,7 +8,7 @@ import path from 'node:path';
 import { inspectRunnerBaselineBundle } from '../src/runner/baseline-bundle-inspector.js';
 
 test('preload-aware inspection ignores unrelated unresolved symbols but verifies selected files', { skip: process.platform !== 'linux' }, async () => {
-  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-preload-inspection-'));
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-preload-inspection-'));
   try {
     const root = path.join(workspace, 'bundle');
     fs.mkdirSync(root);

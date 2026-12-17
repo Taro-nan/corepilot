@@ -51,7 +51,7 @@ function frozenTestFiles(root: string, expected: string) {
   const files = new Map<string, Buffer>();
   for (const name of ['scripts/run-correctness.sh', ...declared]) {
     const bytes = assets.get(name);
-    if (bytes && name !== 'support/corepilot_test.py' && bytes.length <= 500_000 && !bytes.includes(0) && isUtf8(bytes) && bytes.toString('utf8').length <= 200_000) files.set(name, bytes);
+    if (bytes && name !== 'support/phyopt_test.py' && bytes.length <= 500_000 && !bytes.includes(0) && isUtf8(bytes) && bytes.toString('utf8').length <= 200_000) files.set(name, bytes);
   }
   return files;
 }

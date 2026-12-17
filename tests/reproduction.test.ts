@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { startWebFixture, runFixtureCli } from './web-fixture.js';
+import { startWebFixture } from './web-fixture.js';
 import { prepareReproductionFixture } from './reproduction-fixture.js';
 import { ApiClient } from '../src/client/api-client.js';
 import type { OptimizationWorkflowRecord } from '../src/contracts/workflow.js';
@@ -19,16 +19,14 @@ async function finished(f: Awaited<ReturnType<typeof startWebFixture>>, id: stri
   assert.fail(JSON.stringify(f.service.get(id)?.reproduction));
 }
 
-test('public CLI/API rebuilds exact frozen source in a new Runner directory, appends evidence and never calls a model', async () => {
+test('public API rebuilds exact frozen source in a new Runner directory, appends evidence and never calls a model', async () => {
   const f = await startWebFixture();
   f.git('config', 'core.autocrlf', 'true');
   const r = await prepareReproductionFixture(f);
   try {
     const original = JSON.stringify(f.store.getExperiment(r.experiment.experiment_id));
     const api = new ApiClient(f.url, { token: f.token });
-    const cli = await runFixtureCli(f.url, f.token, ['workflow', 'reproduce', r.record.workflow_id, '--json']);
-    assert.equal(cli.code, 0, cli.stderr);
-    const first = JSON.parse(cli.stdout) as NonNullable<OptimizationWorkflowRecord['reproduction']>;
+    const first = await api.reproduceWorkflow(r.record.workflow_id) as NonNullable<OptimizationWorkflowRecord['reproduction']>;
     const duplicate = await api.reproduceWorkflow(r.record.workflow_id) as typeof first;
     assert.equal(duplicate.experiment_id, first.experiment_id);
     const done = await finished(f, r.record.workflow_id);
@@ -64,8 +62,8 @@ test('observation restart reconciles the same reproduction ID; unresolved cancel
     assert.equal(f.service.get(r.record.workflow_id)?.reproduction?.status, 'UNKNOWN');
     const resumed = await api.reproduceWorkflow(r.record.workflow_id) as typeof job;
     assert.equal(resumed.experiment_id, job.experiment_id);
-    const cancelled = await runFixtureCli(f.url, f.token, ['workflow', 'reproduce', r.record.workflow_id, '--cancel', '--json']);
-    assert.equal(cancelled.code, 0, cancelled.stderr);
+    const cancelled = await api.cancelReproduction(r.record.workflow_id) as { status: string };
+    assert.equal(cancelled.status, 'CANCEL_REQUESTED');
     for (let i = 0; i < 300 && (await r.client.getExperiment(job.experiment_id)).status !== 'UNKNOWN'; i++) await delay(25);
     const remote = await r.client.getExperiment(job.experiment_id);
     assert.equal(remote.status, 'UNKNOWN');
@@ -197,10 +195,6 @@ test('an unlinked historical reproduction is visible and blocks retries without 
     const manifest = await api.getReproduction(r.record.workflow_id) as { unlinked_reproductions: Array<{ experiment_id: string; status: string }> };
     assert.deepEqual(manifest.unlinked_reproductions.map(item => [item.experiment_id, item.status]), [[orphan.experiment_id, 'PENDING']]);
     await assert.rejects(api.reproduceWorkflow(r.record.workflow_id), new RegExp(`未关联的历史复现实验 ${orphan.experiment_id}`));
-    const cli = await runFixtureCli(f.url, f.token, ['workflow', 'reproduce', r.record.workflow_id, '--json']);
-    assert.notEqual(cli.code, 0);
-    assert.match(cli.stderr, /未关联的历史复现实验/);
-    assert.ok(cli.stderr.includes(orphan.experiment_id));
     assert.equal(f.store.getOptimizationWorkflowJson(r.record.workflow_id), original);
     assert.deepEqual(f.store.getExperiment(orphan.experiment_id), orphan);
     assert.equal(f.store.listExperiments(r.candidate.task_id).length, 2);

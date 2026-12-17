@@ -1,3 +1,4 @@
+import { loginAsRoot } from './auth-fixture.js';
 import { test, expect, type Page } from '@playwright/test';
 import { ApiClient, ApiClientError } from '../../src/client/api-client.js';
 import { startWebFixture } from '../../tests/web-fixture.js';
@@ -15,8 +16,7 @@ async function prepare(page: Page) {
   const f = fixture;
   f.projects.add({ name: 'Request recovery', repository_root: f.repo, config_path: f.configPath });
   await page.goto(f.url);
-  await page.getByLabel('管理员访问凭据').fill(f.token);
-  await page.getByRole('button', { name: '进入工作台' }).click();
+  await loginAsRoot(page);
   const dialog = await openComposer(page);
   await dialog.getByRole('radio', { name: /仅生成优化代码/ }).check();
   await dialog.getByLabel('优化函数').fill('kernel');
@@ -39,7 +39,7 @@ test('a lost response and refresh recover the created task without a second POST
   await dialog.getByRole('button', { name: '开始优化', exact: true }).click();
   await expect(dialog.getByRole('alert')).toContainText('提交结果尚未确认');
   expect(f.service.list()).toHaveLength(1);
-  const stored = await page.evaluate(() => Object.entries(localStorage).filter(([key]) => key.startsWith('corepilot-optimization-request:')));
+  const stored = await page.evaluate(() => Object.entries(localStorage).filter(([key]) => key.startsWith('phyopt-optimization-request:')));
   expect(stored).toHaveLength(1);
   expect(JSON.parse(stored[0][1])).toMatchObject({ version: 2, identity: { database_id: expect.any(String), data_root_id: expect.any(String) } });
   expect(JSON.stringify(stored)).not.toContain('kernel');
@@ -134,7 +134,7 @@ test('refuses to send when request identity cannot be persisted', async ({ page 
   await page.evaluate(() => {
     const original = Storage.prototype.setItem;
     Storage.prototype.setItem = function (key, value) {
-      if (key.startsWith('corepilot-optimization-request:')) throw new DOMException('quota', 'QuotaExceededError');
+      if (key.startsWith('phyopt-optimization-request:')) throw new DOMException('quota', 'QuotaExceededError');
       return original.call(this, key, value);
     };
   });
@@ -149,9 +149,8 @@ test('a legacy pending key does not inherit the current Control identity', async
   const f = fixture;
   const project = f.projects.add({ name: 'Legacy pending', repository_root: f.repo, config_path: f.configPath });
   await page.goto(f.url);
-  await page.getByLabel('管理员访问凭据').fill(f.token);
-  await page.getByRole('button', { name: '进入工作台' }).click();
-  await page.evaluate(id => localStorage.setItem(`corepilot-optimization-request:${id}:legacy-request`, '1'), project.project_id);
+  await loginAsRoot(page);
+  await page.evaluate(id => localStorage.setItem(`phyopt-optimization-request:${id}:legacy-request`, '1'), project.project_id);
   let protectedCalls = 0;
   page.on('request', request => { if (request.url().includes('/v1/control-identities/')) protectedCalls++; });
   let dialog = await openComposer(page);
@@ -163,7 +162,7 @@ test('a legacy pending key does not inherit the current Control identity', async
   await page.reload(); dialog = await openComposer(page);
   await expect(dialog.getByRole('button', { name: '开始优化', exact: true })).toBeDisabled();
   expect(protectedCalls).toBe(0);
-  expect(await page.evaluate(id => localStorage.getItem(`corepilot-optimization-request:${id}:legacy-request`), project.project_id)).toBe('1');
+  expect(await page.evaluate(id => localStorage.getItem(`phyopt-optimization-request:${id}:legacy-request`), project.project_id)).toBe('1');
   expect(f.service.list()).toHaveLength(0);
 });
 
@@ -174,7 +173,7 @@ test('a changed Control identity cannot clear an unresolved request', async ({ p
   let dialog = await prepare(page);
   await dialog.getByRole('button', { name: '开始优化', exact: true }).click();
   await expect(dialog.getByRole('alert')).toContainText('提交结果尚未确认');
-  const saved = await page.evaluate(() => Object.entries(localStorage).find(([key]) => key.startsWith('corepilot-optimization-request:')));
+  const saved = await page.evaluate(() => Object.entries(localStorage).find(([key]) => key.startsWith('phyopt-optimization-request:')));
   await dialog.getByRole('button', { name: '查询原任务', exact: true }).click();
   await expect(dialog.getByRole('alert')).toContainText('数据目录与原请求不同');
   await dialog.getByRole('button', { name: '关闭未创建的请求', exact: true }).click();

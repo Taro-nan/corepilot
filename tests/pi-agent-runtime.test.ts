@@ -8,7 +8,7 @@ import { Type } from 'typebox';
 import { createPiRuntimeStream, runPiAgentRuntime } from '../src/agent/pi-agent-runtime.js';
 import { FixedDraftExploration } from '../src/agent/fixed-draft-exploration.js';
 import { candidateDecisionTool } from '../src/agent/candidate-feedback-tool.js';
-import { COREPILOT_PI_PROVIDER_ID, createPiModels, createPiToolSubmissionStream } from '../src/model/pi-provider.js';
+import { PHYOPT_PI_PROVIDER_ID, createPiModels, createPiToolSubmissionStream } from '../src/model/pi-provider.js';
 import type { CandidateEvaluationFeedback } from '../src/contracts/candidate-evaluation-feedback.js';
 
 const model = {
@@ -366,7 +366,7 @@ test('precision repair reduces serialized provider requests and an evicted excer
       const chunk = (delta: object, finish_reason: string | null) => 'data: ' + JSON.stringify({ id: 'fixture', choices: [{ index: 0, delta, finish_reason }] }) + '\n\n';
       return new Response(chunk(delta, null) + chunk({}, 'tool_calls') + 'data: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
     };
-    const result = await runPiAgentRuntime(prompt, { systemPrompt: 'Retain the frozen plan.', model: models.getModel(COREPILOT_PI_PROVIDER_ID, 'fixture')!,
+    const result = await runPiAgentRuntime(prompt, { systemPrompt: 'Retain the frozen plan.', model: models.getModel(PHYOPT_PI_PROVIDER_ID, 'fixture')!,
       tools, streamFn: createPiToolSubmissionStream(models, fetcher), stopAfterSuccessfulTools: ['finish'], deduplicateReadTools: reads,
       draftFileContext: reduce ? { inspections: ['read_file'], edits: ['edit'], submit: 'submit', keepReads: ['read_record'] } : undefined });
     assert.equal(result.ok, true, result.error ?? undefined);

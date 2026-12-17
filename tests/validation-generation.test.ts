@@ -13,7 +13,8 @@ import { checkGeneratedPython } from '../src/application/validation-code-check.j
 import { hasCorrectnessRepair } from '../src/application/validation-assets-service.js';
 import { VALIDATION_PYTHON_HARNESS } from '../src/application/validation-python-harness.js';
 import type { ValidationGenerationRecord } from '../src/contracts/validation-assets.js';
-import { startWebFixture, runFixtureCli } from './web-fixture.js';
+import { startWebFixture } from './web-fixture.js';
+import { addFixtureMachine } from './helpers/machine-fixture.js';
 
 test('focused type evidence quotes only types used by the selected declarations', () => {
   const header = [
@@ -34,7 +35,7 @@ test('focused type evidence quotes only types used by the selected declarations'
 });
 
 test('repair cannot reuse an unchanged failed correctness program', () => {
-  const before = [{ path: 'support/test-correctness.py', content: 'old' }, { path: 'support/corepilot_test.py', content: 'platform' }];
+  const before = [{ path: 'support/test-correctness.py', content: 'old' }, { path: 'support/phyopt_test.py', content: 'platform' }];
   assert.equal(hasCorrectnessRepair(before, before), false);
   assert.equal(hasCorrectnessRepair(before, [...before, { path: 'support/known_bad/fixture.c', content: 'bad' }]), false);
   assert.equal(hasCorrectnessRepair(before, [{ ...before[0], content: 'changed' }, before[1]]), true);
@@ -59,7 +60,7 @@ test('invalid optional quality feedback can be discarded without losing generate
   const f = await startWebFixture({ validationReply: async request => {
     calls++;
     if (calls === 1) return { name: 'submit_validation_draft', args: { status: 'ready', quality: { coverage: [{ case: 'x' }], probes: [] },
-      supporting_files: [{ path: 'support/test-correctness.py', content: 'from corepilot_test import TestContext\nctx = TestContext.for_correctness(__file__)\nlib = ctx.load_library()\nctx.emit_correctness(lib.kernel() == 2)\n' }] } };
+      supporting_files: [{ path: 'support/test-correctness.py', content: 'from phyopt_test import TestContext\nctx = TestContext.for_correctness(__file__)\nlib = ctx.load_library()\nctx.emit_correctness(lib.kernel() == 2)\n' }] } };
     assert.match(JSON.stringify(request.messages), /可选测试辨别力方案无效/);
     return { name: 'submit_validation_draft', args: { status: 'ready', quality: null } };
   } });
@@ -147,10 +148,25 @@ test('draft reuse requires the complete matching identity and explicit regenerat
     assert.equal(reused.reused, true);
     assert.equal(calls, 1);
     const changed = runs.start({ ...input, reuse_key: 'different-source-or-assets' }, execute, text => text, true);
-    await runs.wait(input.project_id, changed.generation_id);
+    // 偶发失败时把 run 自己记录的状态、原始文件与底层拒绝原因带出来，否则 wait() 只暴露 GENERATION_FAILED 代码。
+    const waitTraced = async (generationId: string) => {
+      let underlying: Error | undefined;
+      void ((runs as unknown as { pending: Map<string, Promise<unknown>> }).pending.get(generationId))?.catch(error => { underlying = error as Error; });
+      try { return await runs.wait(input.project_id, generationId); }
+      catch (error) {
+        const record = runs.get(input.project_id, generationId);
+        const raw = fs.readFileSync(path.join(f.dataDir, 'projects', input.project_id, 'validation-generations', generationId + '.json'), 'utf8');
+        const internals = runs as unknown as { pending: Map<string, unknown>; controllers: Map<string, unknown> };
+        assert.fail(`${(error as Error).message} | ${JSON.stringify({ calls, status: record.status, phase: record.phase, message: record.message,
+          pending: internals.pending.has(generationId), controller: internals.controllers.has(generationId), checkpoint: record.checkpoint?.last_error,
+          raw_status: JSON.parse(raw).status, raw_message: JSON.parse(raw).message,
+          underlying: underlying && { name: underlying.name, message: underlying.message, stack: (underlying.stack ?? '').split('\n').slice(0, 4) } })}`);
+      }
+    };
+    await waitTraced(changed.generation_id);
     assert.notEqual(changed.generation_id, first.generation_id);
     const explicit = runs.start(input, execute, text => text, false);
-    await runs.wait(input.project_id, explicit.generation_id);
+    await waitTraced(explicit.generation_id);
     assert.notEqual(explicit.generation_id, first.generation_id);
     assert.equal(calls, 3);
   } finally { await f.close(); }
@@ -281,7 +297,7 @@ test('a direct code request fills draft correctness gaps in the same model call 
 
 test('a code-bearing model submission without status is treated as a draft and still validated', async () => {
   const f = await startWebFixture({ validationProposal: { correctness_script: 'exec python3 support/test-correctness.py',
-    supporting_files: [{ path: 'support/test-correctness.py', content: 'from corepilot_test import TestContext\nctx = TestContext.for_correctness(__file__)\nlib = ctx.load_library()\nctx.emit_correctness(lib.kernel() == 2)\n' }] } });
+    supporting_files: [{ path: 'support/test-correctness.py', content: 'from phyopt_test import TestContext\nctx = TestContext.for_correctness(__file__)\nlib = ctx.load_library()\nctx.emit_correctness(lib.kernel() == 2)\n' }] } });
   try {
     const x = await setup(f);
     const started = await x.api.projectAction(x.project.project_id, x.endpoint + '/generate', { scope: 'correctness', background: true }) as ValidationGenerationRecord;
@@ -296,9 +312,7 @@ test('the generation API reuses only an identical fixed draft request', async ()
   const f = await startWebFixture();
   try {
     const x = await setup(f);
-    const machine = f.projects.machines.save({ name: 'reuse target',
-      runner: { mode: 'rpc', endpoint: 'http://127.0.0.1:9', token: 'fixture-token' },
-      target: { ssh_alias: 'fixture', workspace_root: '/tmp/fixture' } });
+    const machine = addFixtureMachine(f.store, { name: 'reuse target', runner: { endpoint: 'http://127.0.0.1:9', token: 'fixture-token' } });
     f.projects.bindMachine(x.project.project_id, machine.machine_id);
     const input = { scope: 'correctness', background: true, reuse: true, instructions: 'stable request' };
     const first = await x.api.projectAction(x.project.project_id, x.endpoint + '/generate', input) as ValidationGenerationRecord;
@@ -314,7 +328,13 @@ test('the generation API reuses only an identical fixed draft request', async ()
       { ...input, instructions: 'different request' }) as ValidationGenerationRecord;
     assert.notEqual(different.generation_id, first.generation_id);
     assert.equal((await finish(f, x.project.project_id, different.generation_id)).status, 'SUCCEEDED');
-    assert.equal(f.modelRequests.validationBodies.length, calls + 1);
+    // 偶发失败时区分“服务端多跑一轮修复”与“客户端把同一请求重发一次”。
+    const bodies = f.modelRequests.validationBodies, runRecord = f.projects.validationAssets.generations.get(x.project.project_id, different.generation_id);
+    const lastBody = JSON.stringify(bodies.at(-1));
+    assert.equal(bodies.length, calls + 1, JSON.stringify({ calls, requests: bodies.length, rounds: runRecord.model.request_count,
+      same_body: bodies.length > 1 && lastBody === JSON.stringify(bodies.at(-2)),
+      io_retry: /EPERM|operation not permitted|rename/i.test(lastBody),
+      status: runRecord.status, message: runRecord.message, last_error: runRecord.checkpoint?.last_error }));
   } finally { await f.close(); }
 });
 
@@ -365,8 +385,7 @@ test('a cancelled drafting request resumes its matching unsaved code and model f
   const f = await startWebFixture({ validationSyntaxFix: true, validationRequestGate: request => request === 2 ? gate : Promise.resolve() });
   try {
     const x = await setup(f);
-    const machine = f.projects.machines.save({ name: 'checkpoint target', runner: { mode: 'rpc', endpoint: 'http://127.0.0.1:9', token: 'fixture-token' },
-      target: { ssh_alias: 'fixture', workspace_root: '/tmp/fixture' } });
+    const machine = addFixtureMachine(f.store, { name: 'checkpoint target', runner: { endpoint: 'http://127.0.0.1:9', token: 'fixture-token' } });
     f.projects.bindMachine(x.project.project_id, machine.machine_id);
     const input = { scope: 'correctness', background: true, reuse: true, instructions: 'resume the same test' };
     const first = await x.api.projectAction(x.project.project_id, x.endpoint + '/generate', input) as ValidationGenerationRecord;
@@ -459,7 +478,7 @@ test('Python missing-import feedback returns through Pi tools and the model repa
     assert.equal(result.model.request_count, 2);
     assert.match(JSON.stringify(f.modelRequests.validationBodies[1]), /undefined global ctypes/);
     assert.match(result.result!.correctness_script, /support\/test-correctness.py/);
-    assert.ok(result.result!.supporting_files!.some(file => file.path === 'support/corepilot_test.py'));
+    assert.ok(result.result!.supporting_files!.some(file => file.path === 'support/phyopt_test.py'));
   } finally { await f.close(); }
 });
 
@@ -577,19 +596,17 @@ test('unresolved semantics in plan drafting return specific questions without ac
   } finally { await f.close(); }
 });
 
-test('CLI proposal and adoption use the same persisted plan and API service', async () => {
+test('proposal and adoption use the same persisted plan and API service', async () => {
   const f = await startWebFixture();
   try {
     const x = await setup(f, false);
-    const args = ['project', 'validation', x.project.project_id, x.pkg, x.version, x.target];
-    const proposed = await runFixtureCli(f.url, f.token, [...args, '--propose']);
-    assert.equal(proposed.code, 0, proposed.stderr);
-    const plan = JSON.parse(proposed.stdout) as { kind: string; generation_id: string; expected_digest: string };
+    const plan = await x.api.projectAction(x.project.project_id, x.endpoint + '/generate', { purpose: 'CORRECTNESS_PLAN' }) as {
+      kind: string; generation_id: string; expected_digest: string };
     assert.equal(plan.kind, 'CORRECTNESS_PLAN');
     assert.equal(f.projects.validationAssets.get(x.project, x.pkg, x.version, x.target).evaluator_digest, plan.expected_digest);
-    const adopted = await runFixtureCli(f.url, f.token, [...args, '--accept-plan', plan.generation_id]);
-    assert.equal(adopted.code, 0, adopted.stderr);
-    assert.deepEqual(JSON.parse(adopted.stdout), f.projects.validationAssets.get(x.project, x.pkg, x.version, x.target));
+    const adopted = await x.api.projectAction(x.project.project_id,
+      x.endpoint + '/generations/' + encodeURIComponent(plan.generation_id) + '/adopt', { expected_digest: plan.expected_digest });
+    assert.deepEqual(adopted, f.projects.validationAssets.get(x.project, x.pkg, x.version, x.target));
     assert.equal(f.modelRequests.planBodies.length, 1);
   } finally { await f.close(); }
 });
@@ -609,7 +626,7 @@ test('drafting source context includes the function definition when discovery fi
   } finally { await f.close(); }
 });
 
-test('optional instructions reach the configured model through API and CLI and remain in generation receipts', async () => {
+test('optional instructions reach the configured model through the API and remain in generation receipts', async () => {
   const f = await startWebFixture();
   try {
     const x = await setup(f);
@@ -618,8 +635,7 @@ test('optional instructions reach the configured model through API and CLI and r
     const result = await finish(f, x.project.project_id, record.generation_id);
     assert.equal(result.status, 'SUCCEEDED', result.message); assert.equal(result.instructions, instructions);
     assert.ok(JSON.stringify(f.modelRequests.validationBodies.at(-1)).includes(instructions));
-    const cli = await runFixtureCli(f.url, f.token, ['project', 'validation', x.project.project_id, x.pkg, x.version, x.target, '--generate', '--prompt', 'Also print diagnostic outputs']);
-    assert.equal(cli.code, 0, cli.stderr);
+    await x.api.projectAction(x.project.project_id, x.endpoint + '/generate', { scope: 'correctness', instructions: 'Also print diagnostic outputs' });
     assert.match(JSON.stringify(f.modelRequests.validationBodies.at(-1)), /Also print diagnostic outputs/);
     const before = f.modelRequests.inference;
     for (const value of [42, null, 'x'.repeat(12001)]) {
@@ -713,7 +729,7 @@ test('model receives actual tracked paths when a guessed source file does not ex
 test('logical inputs stay distinct from matrix executions and missing data recipes survive saving and loading', async () => {
   const logical = Array.from({ length: 16 }, (_, i) => ({ case_id: `input-${i}`, parameters: { pattern: 'domain-pattern', n: 4 }, threads: 1 }));
   const f = await startWebFixture({ validationProposal: { status: 'ready', cases: logical.map(item => ({ ...item, input_generation: 'i=0..3: value=i/4, converted to the declared dtype. Padding is zero.' })),
-    supporting_files: [{ path: 'support/test-correctness.py', content: 'from corepilot_test import TestContext\nctx = TestContext.for_correctness(__file__)\nlib = ctx.load_library()\nctx.emit_correctness(lib.kernel() == 2)\n' }] } });
+    supporting_files: [{ path: 'support/test-correctness.py', content: 'from phyopt_test import TestContext\nctx = TestContext.for_correctness(__file__)\nlib = ctx.load_library()\nctx.emit_correctness(lib.kernel() == 2)\n' }] } });
   try {
     const x = await setup(f);
     const original = f.projects.validationAssets.get(x.project, x.pkg, x.version, x.target);
@@ -745,7 +761,7 @@ test('logical inputs stay distinct from matrix executions and missing data recip
 test('performance code is drafted before candidate build and fills empty workload details without saving or changing resources', async () => {
   const proposal = { status: 'ready', workloads: [{ workload_id: 'small-64', parameters: { size: 8 }, threads: 99, weight: 99, critical: false,
     input_generation: 'Eight integer values i=0..7; no random input.' }], benchmark_description: 'Time the kernel call only; identical inputs per role; report seconds per call.',
-    test_plan: { seed: 999 }, supporting_files: [{ path: 'support/test-performance.py', content: 'from corepilot_test import TestContext\nctx=TestContext.for_performance(__file__)\nlib=ctx.load_library()\n# Offline protocol fixture; no measurement or generated timing claim.\n' }] };
+    test_plan: { seed: 999 }, supporting_files: [{ path: 'support/test-performance.py', content: 'from phyopt_test import TestContext\nctx=TestContext.for_performance(__file__)\nlib=ctx.load_library()\n# Offline protocol fixture; no measurement or generated timing claim.\n' }] };
   const f = await startWebFixture({ validationProposal: proposal });
   try {
     const x = await setup(f);
@@ -777,14 +793,14 @@ test('performance code is drafted before candidate build and fills empty workloa
 });
 
 test('kernel timing rejects the observed Python call-loop and implicit workload defaults before accepting code', async () => {
-  const file = { path: 'support/test-performance.py', content: 'import time\nfrom corepilot_test import TestContext\nctx=TestContext.for_performance(__file__)\nlib=ctx.load_library()\np=ctx.parameters\nwidth=p.get("width",64)\nt0=time.perf_counter()\nfor i in range(ctx.inner_iterations):\n lib.kernel()\nseconds=(time.perf_counter()-t0)/ctx.inner_iterations\nctx.emit_performance(seconds)\n' };
+  const file = { path: 'support/test-performance.py', content: 'import time\nfrom phyopt_test import TestContext\nctx=TestContext.for_performance(__file__)\nlib=ctx.load_library()\np=ctx.parameters\nwidth=p.get("width",64)\nt0=time.perf_counter()\nfor i in range(ctx.inner_iterations):\n lib.kernel()\nseconds=(time.perf_counter()-t0)/ctx.inner_iterations\nctx.emit_performance(seconds)\n' };
   await assert.rejects(checkGeneratedPython([file], { timing_scope: 'kernel', parameter_names: ['width'] }), error => {
     assert.match((error as Error).message, /kernel timing includes Python\/ctypes overhead/);
     assert.match((error as Error).message, /silently default saved input parameter width/); return true;
   });
-  const repaired = { ...file, content: 'from corepilot_test import TestContext\nctx=TestContext.for_performance(__file__)\nlib=ctx.load_library()\nwidth=ctx.parameters["width"]\n# Clock and exact call loop are implemented inside the native adapter.\nseconds=lib.measure_kernel(width,ctx.inner_iterations)\nctx.emit_performance(seconds)\n' };
+  const repaired = { ...file, content: 'from phyopt_test import TestContext\nctx=TestContext.for_performance(__file__)\nlib=ctx.load_library()\nwidth=ctx.parameters["width"]\n# Clock and exact call loop are implemented inside the native adapter.\nseconds=lib.measure_kernel(width,ctx.inner_iterations)\nctx.emit_performance(seconds)\n' };
   await checkGeneratedPython([repaired], { timing_scope: 'kernel', parameter_names: ['width'] });
-  const native = { ...file, content: 'import ctypes\nfrom corepilot_test import TestContext\nctx=TestContext.for_performance(__file__)\nlib=ctx.load_library()\nadapter=ctypes.CDLL("timer.so")\ninner=int(ctx.inner_iterations)\nelapsed=adapter.measure_total(lib,inner)\nctx.emit_performance(elapsed)\n' };
+  const native = { ...file, content: 'import ctypes\nfrom phyopt_test import TestContext\nctx=TestContext.for_performance(__file__)\nlib=ctx.load_library()\nadapter=ctypes.CDLL("timer.so")\ninner=int(ctx.inner_iterations)\nelapsed=adapter.measure_total(lib,inner)\nctx.emit_performance(elapsed)\n' };
   await assert.rejects(checkGeneratedPython([native], { timing_scope: 'kernel', parameter_names: [] }), /TOTAL loop seconds.*explicit division/);
   await checkGeneratedPython([{ ...native, content: native.content.replace('ctx.emit_performance(elapsed)', 'ctx.emit_performance(elapsed/inner)') }], { timing_scope: 'kernel', parameter_names: [] });
 });
@@ -807,7 +823,7 @@ with mock.patch('subprocess.run',side_effect=AssertionError('C export must not i
 with mock.patch('subprocess.run',side_effect=[types.SimpleNamespace(stdout='000000 T _Z6kernelv\\n'),types.SimpleNamespace(stdout='kernel()\\n')]) as commands:
  lib=library({'_Z6kernelv':2})
  assert lib.kernel()==2
- assert lib.__dict__['_corepilot_api_resolutions']['kernel']['symbol']=='_Z6kernelv'
+ assert lib.__dict__['_phyopt_api_resolutions']['kernel']['symbol']=='_Z6kernelv'
  assert commands.call_count==2
 with mock.patch('subprocess.run',side_effect=[types.SimpleNamespace(stdout='000000 T _Z6kerneli\\n000001 T _Z6kernelv\\n'),types.SimpleNamespace(stdout='kernel(int)\\nkernel()\\n')]):
  try: library({'_Z6kerneli':1,'_Z6kernelv':2}).kernel()

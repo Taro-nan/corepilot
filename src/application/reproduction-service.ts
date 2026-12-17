@@ -50,7 +50,7 @@ export class ReproductionService {
       unlinked_reproductions: experiments.filter(row => row.declared_context.purpose === 'DELIVERY_REPRODUCTION'
         && ['PENDING', 'RUNNING', 'UNKNOWN'].includes(row.status) && row.experiment_id !== record.reproduction?.experiment_id)
         .map(row => ({ experiment_id: row.experiment_id, status: row.status, reproduction_of: row.declared_context.reproduction_of ?? null })),
-      command: `corepilot workflow reproduce ${workflowId}`,
+      command: `phyopt workflow reproduce ${workflowId}`,
       note: 'Reproduction creates a new independent REVALIDATION experiment, exports the frozen Git commit into a new Runner directory and builds there. It never calls a model or rewrites delivery/approval records. Saved baseline/evaluator identities are required.' });
   }
 
@@ -184,7 +184,7 @@ export class ReproductionService {
         const root = path.posix.join(target.workspace_root.replaceAll('\\', '/'), 'reproductions', id.replace(/[^A-Za-z0-9_-]/g, '_'),
           job.experiment_id.replace(/[^A-Za-z0-9_-]/g, '_'), randomUUID().replaceAll('-', ''));
         this.update(id, job.experiment_id, { status: 'PREPARING', phase: '导出冻结源码，准备全新构建目录', error: null });
-        const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-reproduce-'));
+        const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-reproduce-'));
         try {
           const source = await stageRpcSource({ repository: record.repository_root!, commit: job.source_commit, localDirectory: temporary,
             remoteRoot: root, runner: client, expectedSourceDigest: previous.candidate.source_sha256, signal });
@@ -218,7 +218,7 @@ export class ReproductionService {
             if (rejectedBeforeExecution) throw error;
           }
         } finally {
-          if (path.dirname(path.resolve(temporary)) !== path.resolve(os.tmpdir()) || !path.basename(temporary).startsWith('corepilot-reproduce-')) throw new Error('Unexpected reproduction temporary path');
+          if (path.dirname(path.resolve(temporary)) !== path.resolve(os.tmpdir()) || !path.basename(temporary).startsWith('phyopt-reproduce-')) throw new Error('Unexpected reproduction temporary path');
           fs.rmSync(temporary, { recursive: true, force: true });
         }
       }

@@ -108,7 +108,7 @@ export async function runSourceAgentWorkflow(input: {
     input.signal.throwIfAborted();
     checkScope();
     if (!state.checkpoint || state.workspace.candidate_commit !== state.checkpoint.commit || saved?.phase === 'COMPLETE') {
-      state.checkpoint = checkpointCandidate(state.workspace, 'corepilot unverified source candidate');
+      state.checkpoint = checkpointCandidate(state.workspace, 'phyopt unverified source candidate');
       state.candidate_id = null;
       await capture();
     }

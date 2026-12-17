@@ -501,7 +501,7 @@ function validationPlan(input: {
     candidateSourceRoot: input.staged.workspacePath,
     runtimeRoot: joinForTarget(
       input.staged.workspacePath,
-      `.corepilot-formal-evaluator/${`${bundle.manifest.evaluator_id}-${bundle.manifest.version}`.replace(/[^A-Za-z0-9_.-]/g, '_')}`,
+      `.phyopt-formal-evaluator/${`${bundle.manifest.evaluator_id}-${bundle.manifest.version}`.replace(/[^A-Za-z0-9_.-]/g, '_')}`,
     ),
     candidateArtifact: {
       artifactId: input.testpack.performance.baselines.current.id,

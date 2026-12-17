@@ -1,4 +1,4 @@
-import { modelReasoningEffort } from '../model/model-reasoning.js';
+import { modelThinkingLevel } from '../model/model-reasoning.js';
 import { budgetedFetch } from '../model/model-budget.js';
 import fs from 'node:fs';
 import { applyRepairEdits, failedTestLocation, numberedTestExcerpt, replaceDraftLines, verifyNumericalRepairEvidence } from './precision-repair-evidence.js';
@@ -21,7 +21,7 @@ import type { BinaryBundleBaselineDefinition, LibraryPackageManifest } from '../
 import { validateBinaryBundleBaselineDefinition } from '../library-package/loader.js';
 import { evaluatorContentSha256, loadFormalEvaluatorBundle } from '../evaluator/formal-evaluator.js';
 import { LibraryPackageLoader } from '../library-package/loader.js';
-import { createPiModels, createPiToolSubmissionStream, COREPILOT_PI_PROVIDER_ID } from '../model/pi-provider.js';
+import { createPiModels, createPiToolSubmissionStream, PHYOPT_PI_PROVIDER_ID } from '../model/pi-provider.js';
 import { FORMAL_EVALUATOR_DIGEST_ALGORITHM } from '../contracts/formal-evaluator.js';
 import { MEASUREMENT_PREFIX } from '../evaluator/measurement-protocol.js';
 import { parseValidationInputs } from '../evaluator/validation-inputs.js';
@@ -62,12 +62,12 @@ interface PrecisionGenerationContext {
 const execFileAsync = promisify(execFile);
 export function hasCorrectnessRepair(before: ValidationSourceFile[], after: ValidationSourceFile[]): boolean {
   const old = new Map(before.map(file => [file.path, file.content]));
-  return after.some(file => file.path !== 'support/corepilot_test.py' && !file.path.startsWith('support/known_bad/') &&
+  return after.some(file => file.path !== 'support/phyopt_test.py' && !file.path.startsWith('support/known_bad/') &&
     file.path !== 'support/test-performance.py' && file.path !== 'support/perf_timer.c' && old.get(file.path) !== file.content);
 }
 const CORRECTNESS_ARGS = 'case_id,artifact_path,threads,runtime_root';
 const PERFORMANCE_ARGS = 'phase,role,workload_id,artifact_path,iteration_index,threads,runtime_root';
-const TEST_PACKAGE_README = `# CorePilot test package
+const TEST_PACKAGE_README = `# Phyopt test package
 
 This is a versioned evaluator draft, not automatic qualification or optimization evidence.
 test-plan.json contains user-owned CPU/NUMA, sampling, seed, inner iterations, timing scope and API mappings.
@@ -76,10 +76,10 @@ correctness/input-generation.json, when present, contains deterministic data rec
 benchmark/input-generation.json contains equivalent performance input recipes for both library roles.
 manifest.json contains the oracle/tolerance and resource/sampling contract. support/ contains test sources.
 
-CorePilot CLI and browser submit this same package to Runner RPC; use project trial --compare to compare both libraries.
+Phyopt CLI and browser submit this same package to Runner RPC; use project trial --compare to compare both libraries.
 Runner applies taskset, NUMA CPU/memory binding and thread environment. It executes build-evaluator.sh before tests.
-COREPILOT_TEST_ASSETS_ROOT points to this immutable directory; the runtime_root argument is the writable build/output directory.
-COREPILOT_TEST_SEED, COREPILOT_INNER_ITERATIONS and COREPILOT_TIMING_SCOPE carry the exact saved settings.
+PHYOPT_TEST_ASSETS_ROOT points to this immutable directory; the runtime_root argument is the writable build/output directory.
+PHYOPT_TEST_SEED, PHYOPT_INNER_ITERATIONS and PHYOPT_TIMING_SCOPE carry the exact saved settings.
 
 Script positional arguments:
 - scripts/build-evaluator.sh: runtime_root
@@ -89,7 +89,7 @@ Script positional arguments:
 phase is warmup or sample, role is BASELINE or CANDIDATE. Both roles use the same seed, inputs and measurement method.
 Report positive seconds per call, dividing the timed inner loop by inner_iterations. Input preparation/conversion
 is excluded for kernel timing and included for end-to-end timing. Warmup must not emit retained samples.
-Measurements use one COREPILOT_MEASUREMENT JSON line per case/sample with exact inventory parameters,
+Measurements use one PHYOPT_MEASUREMENT JSON line per case/sample with exact inventory parameters,
 artifact_identity (sha256, input_path, resolved_symbol_path) and evaluator_binary_identity/benchmark_identity.
 CPU/thread/NUMA enforcement and actual command logs remain independently recorded by Runner.
 `;
@@ -104,7 +104,7 @@ function content(value: unknown, label: string, max = 96_000): string {
 function script(value: unknown, label: string, args: string): string {
   const body = content(value, label).trim();
   if (!body) throw new Error(`${label} is required`);
-  return `#!/bin/sh\n: COREPILOT_ARGUMENT_CONTRACT: ${args}\n${body.replace(/^#![^\n]*\n?/, '').replace(/^:\s*[A-Z][A-Z0-9_]*_ARGUMENT_CONTRACT:[^\n]*\n?/m, '')}\n`;
+  return `#!/bin/sh\n: PHYOPT_ARGUMENT_CONTRACT: ${args}\n${body.replace(/^#![^\n]*\n?/, '').replace(/^:\s*[A-Z][A-Z0-9_]*_ARGUMENT_CONTRACT:[^\n]*\n?/m, '')}\n`;
 }
 function relativeArtifact(value: unknown): string {
   const artifact = content(value, 'candidate_artifact', 500).trim().replaceAll('\\', '/');
@@ -231,8 +231,8 @@ export class ValidationAssetsService {
     const packageRoot = resolved.loaded.root;
     const namespaces = [resolved.bundle.manifest.correctness.command.measurement_prefix,
       resolved.bundle.manifest.performance.command.measurement_prefix].map(prefix => prefix.slice(0, -'_MEASUREMENT'.length));
-    const normalizeProtocol = (content: string): string => namespaces.reduce((text, namespace) => namespace === 'COREPILOT' ? text
-      : text.replace(new RegExp(`\\b${namespace}_(MEASUREMENT|ARGUMENT_CONTRACT|DECLARED_CPU_SET|DECLARED_NUMA_NODE|RESOURCE_ENFORCEMENT|ARTIFACT_SHA256|HARNESS_SHA256)\\b`, 'g'), 'COREPILOT_$1'), content);
+    const normalizeProtocol = (content: string): string => namespaces.reduce((text, namespace) => namespace === 'PHYOPT' ? text
+      : text.replace(new RegExp(`\\b${namespace}_(MEASUREMENT|ARGUMENT_CONTRACT|DECLARED_CPU_SET|DECLARED_NUMA_NODE|RESOURCE_ENFORCEMENT|ARTIFACT_SHA256|HARNESS_SHA256)\\b`, 'g'), 'PHYOPT_$1'), content);
     edit.correctness_script = normalizeProtocol(edit.correctness_script);
     edit.performance_script = normalizeProtocol(edit.performance_script);
     const testPlan = edit.test_plan ?? before.test_plan;
@@ -560,9 +560,9 @@ export class ValidationAssetsService {
     const canReadSource = !!sourceCommit && !selection?.candidate_asset_id;
     const key = resolveOptimizationApiKey(config).apiKey;
     const model = { endpoint: config.model.endpoint, modelId: config.model.model_id, apiKey: key,
-      reasoningEffort: modelReasoningEffort(config.model), maxOutputTokens: config.model.max_output_tokens };
+      maxOutputTokens: config.model.max_output_tokens };
     const models = createPiModels(model);
-    const selected = models.getModel(COREPILOT_PI_PROVIDER_ID, model.modelId);
+    const selected = models.getModel(PHYOPT_PI_PROVIDER_ID, model.modelId);
     if (!selected) throw new Error('configured model is unavailable');
     const transport = createModelTransport(resolveOptimizationProxy(config)?.proxy);
     try {
@@ -731,7 +731,7 @@ export class ValidationAssetsService {
       const completedDiagnostics: Array<{ experiment_id: string; hypothesis: string; output: string }> = [];
       const completedPrograms = new Map<string, string>();
       const runDiagnostic: AgentTool = { name: 'run_diagnostic_probe', label: '执行独立诊断实验',
-        description: 'Run your small Python diagnostic program separately for the candidate and baseline on the original Runner. In each process read COREPILOT_DIAGNOSTIC_LIBRARY, COREPILOT_DIAGNOSTIC_ROLE and COREPILOT_DIAGNOSTIC_API from the environment. Print concise actual observations. Results are untrusted diagnostic evidence, not correctness or qualification verdicts.',
+        description: 'Run your small Python diagnostic program separately for the candidate and baseline on the original Runner. In each process read PHYOPT_DIAGNOSTIC_LIBRARY, PHYOPT_DIAGNOSTIC_ROLE and PHYOPT_DIAGNOSTIC_API from the environment. Print concise actual observations. Results are untrusted diagnostic evidence, not correctness or qualification verdicts.',
         parameters: Type.Object({ hypothesis: Type.String({ minLength: 1, maxLength: 1000 }), python_code: Type.String({ minLength: 1, maxLength: 20000 }) }),
         execute: async (_id, value, toolSignal) => {
           if (!diagnosticProbe || diagnosticUncertain) throw new Error('Diagnostic is unavailable or an earlier execution is unconfirmed; do not duplicate an uncertain run.');
@@ -925,7 +925,7 @@ export class ValidationAssetsService {
         execute: async (_id, value) => {
           if (diagnosticUncertain) throw new Error('A diagnostic execution is unconfirmed; no test changes can be made.');
           const part = value as { path: string; mode: 'create' | 'append'; content: string; expected_sha256?: string };
-          if (part.path === 'support/corepilot_test.py') throw new Error('The platform protocol is provided by CorePilot and cannot be replaced.');
+          if (part.path === 'support/phyopt_test.py') throw new Error('The platform protocol is provided by Phyopt and cannot be replaced.');
           const current = workingFiles.get(part.path);
           if (part.mode === 'create' && current) throw new Error('File already exists. Read it before applying a targeted edit or appending with its SHA-256.');
           if (part.mode === 'append' && (!current || !part.expected_sha256 || sha(current.content) !== part.expected_sha256)) {
@@ -1005,7 +1005,7 @@ export class ValidationAssetsService {
       };
       const reusableHelper = (file: ValidationSourceFile) =>
         /^support\/(?:[^/]+\/)*[^/]+\.py$/.test(file.path) &&
-        !['support/corepilot_test.py', 'support/test-correctness.py', 'support/test-performance.py'].includes(file.path);
+        !['support/phyopt_test.py', 'support/test-correctness.py', 'support/test-performance.py'].includes(file.path);
       const reuseHelpers: AgentTool = {
         name: 'reuse_related_precision_helpers', label: '复用同组测试辅助代码',
         description: 'Copy selected verified same-group Python helpers into this unsaved draft. The current interface still needs its own entrypoint and independently checked reference.',
@@ -1038,7 +1038,7 @@ export class ValidationAssetsService {
             return { content: [{ type: 'text', text: JSON.stringify({ function_name: saved.function_name,
               cases: saved.cases.slice(offset, offset + 4), next_case_offset: offset + 4 < saved.cases.length ? offset + 4 : null,
               reference: saved.oracle_description, tolerance: { rule: saved.tolerance_rule, absolute: saved.tolerance_absolute, relative: saved.tolerance_relative },
-              files: saved.supporting_files.filter(file => file.path !== 'support/corepilot_test.py').map(file => file.path),
+              files: saved.supporting_files.filter(file => file.path !== 'support/phyopt_test.py').map(file => file.path),
               reusable_helpers: saved.supporting_files.filter(reusableHelper).map(file => file.path) }) }], details: {} };
           } },
         { name: 'read_related_precision_test', label: '读取同组测试程序', description: 'Read a saved same-group test draft by mapping_id and file path. Reuse is optional; verify this interface independently.',
@@ -1261,7 +1261,7 @@ export class ValidationAssetsService {
           }
           const supporting = new Map(workingFiles);
           if (proposed.supporting_files !== undefined) for (const file of parseSupportingFiles(proposed.supporting_files)) {
-            if (file.path === 'support/corepilot_test.py') throw new Error('corepilot_test.py is provided by the platform; implement library/reference logic in test-correctness.py or test-performance.py');
+            if (file.path === 'support/phyopt_test.py') throw new Error('phyopt_test.py is provided by the platform; implement library/reference logic in test-correctness.py or test-performance.py');
             supporting.set(file.path, file);
           }
           if (repairExecution && proposed.supporting_file_edits !== undefined) {
@@ -1283,7 +1283,7 @@ export class ValidationAssetsService {
           for (const kind of scope === 'both' ? ['correctness', 'performance'] : [scope]) {
             if (!supporting.has(`support/test-${kind}.py`)) throw new Error(`Provide support/test-${kind}.py using the supplied TestContext API. Do not implement protocol plumbing or placeholder scripts.`);
           }
-          supporting.set('support/corepilot_test.py', { path: 'support/corepilot_test.py', content: VALIDATION_PYTHON_HARNESS });
+          supporting.set('support/phyopt_test.py', { path: 'support/phyopt_test.py', content: VALIDATION_PYTHON_HARNESS });
           if (scope !== 'correctness' && proposed.setup_script === undefined && supporting.has('support/build-evaluator.sh') && !draft.setup_script.includes('support/build-evaluator.sh')) {
             throw new Error('support/build-evaluator.sh is not the Runner build entrypoint. Provide setup_script that invokes it (or builds the native adapter directly). Runner executes scripts/build-evaluator.sh, generated from setup_script; a supporting file alone will never build the timer.');
           }
@@ -1343,7 +1343,7 @@ export class ValidationAssetsService {
         catch (error) { retainedDraftCheck = (error as Error).message.slice(0, 3000); }
       }
       const resumedDraftFiles = fixedPrecisionDraft && checkpoint && (retainedSubmission || checkpoint.fixed_draft_stage === 'editing')
-        ? [...workingFiles.values()].filter(file => file.path !== 'support/corepilot_test.py') : [];
+        ? [...workingFiles.values()].filter(file => file.path !== 'support/phyopt_test.py') : [];
       const resumedDraftSnapshot = resumedDraftFiles.reduce((size, file) => size + Buffer.byteLength(file.content), 0) <= 48 * 1024
         ? resumedDraftFiles : [];
       const savedDraftAssessment = fixedPrecisionDraft && correctnessPlan && precisionEvidence ? assessSavedValidationDraft({
@@ -1353,7 +1353,7 @@ export class ValidationAssetsService {
       }) : undefined;
       let remainingDraftBytes = 48 * 1024;
       const currentDraftFiles = fixedPrecisionDraft ? [...workingFiles.values()]
-        .filter(file => !['support/corepilot_test.py', 'support/test-performance.py', 'support/perf_timer.c'].includes(file.path))
+        .filter(file => !['support/phyopt_test.py', 'support/test-performance.py', 'support/perf_timer.c'].includes(file.path))
         .sort((a, b) => {
           const priority = (name: string) => name === 'support/test-correctness.py' ? 0 : name === 'support/test_inputs.py' ? 1 : 2;
           return priority(a.path) - priority(b.path);
@@ -1400,7 +1400,7 @@ export class ValidationAssetsService {
           // hard-coded suggestion can prevent a user-requested test scope.
           ...(planning ? { maximum_new_case_count: Math.max(0, Math.floor(200 / (draft.test_plan.execution_matrix ? draft.test_plan.execution_matrix.thread_counts.length * draft.test_plan.execution_matrix.profiles.length : 1)) -
             draft.cases.filter(item => item.case_id !== 'review-required').length) } : {}),
-          input_layout: 'LOGICAL_INPUTS', execution_expansion: { owner: 'COREPILOT', logical_cases: codeDraft.cases.length,
+          input_layout: 'LOGICAL_INPUTS', execution_expansion: { owner: 'PHYOPT', logical_cases: codeDraft.cases.length,
             correctness_executions: correctnessPlan ? expandValidationInputs(codeDraft.cases, draft.test_plan).length : resolved.bundle.correctness.cases.length, performance_executions: resolved.bundle.workloads.workloads.length },
           ...(fixedPrecisionDraft ? {} : { cases: planning ? codeDraft.cases.filter(item => item.case_id !== 'review-required') : codeDraft.cases, oracle: codeDraft.oracle_description,
             tolerance_rule: codeDraft.tolerance_rule, tolerance_absolute: codeDraft.tolerance_absolute, tolerance_relative: codeDraft.tolerance_relative }),
@@ -1411,12 +1411,12 @@ export class ValidationAssetsService {
           runtime_artifacts: { phase: repairRoles ? 'REPAIR_AFTER_EXECUTION' : 'CODE_DRAFTING_BEFORE_EXECUTION', load_from: 'ctx.artifact_path (Runner runtime argument)',
             candidate: selection?.candidate_asset_id ? 'Runner stages the selected frozen candidate package and passes its target-side path' : 'Runner builds the selected source and passes its produced library path', baseline: 'Runner stages the frozen control-side baseline and passes its target-side path',
             timing_samples: 'Produced only when the generated program is later executed; no samples requested during drafting' },
-          ...(planning ? {} : { test_context_api: 'support/corepilot_test.py is supplied by CorePilot. Do not overwrite or load it by filesystem path. Use from corepilot_test import TestContext in the entrypoint.' + (scope !== 'performance' ? ' For new correctness code, provide support/corepilot-input-preflight-v1 with exact UTF-8 content COREPILOT_INPUT_PREFLIGHT_V1 followed by one newline, and provide support/test_inputs.py with build_inputs(ctx); import it with from test_inputs import build_inputs and use inputs = ctx.build_inputs(build_inputs) for the actual API call. Construct inputs there without loading the tested library. Inspect existing files and do not overwrite user assets; targeted repairs of legacy scripts need not introduce the hook. Input preflight is not correctness validation.' : ''),
+          ...(planning ? {} : { test_context_api: 'support/phyopt_test.py is supplied by Phyopt. Do not overwrite or load it by filesystem path. Use from phyopt_test import TestContext in the entrypoint.' + (scope !== 'performance' ? ' For new correctness code, provide support/phyopt-input-preflight-v1 with exact UTF-8 content PHYOPT_INPUT_PREFLIGHT_V1 followed by one newline, and provide support/test_inputs.py with build_inputs(ctx); import it with from test_inputs import build_inputs and use inputs = ctx.build_inputs(build_inputs) for the actual API call. Construct inputs there without loading the tested library. Inspect existing files and do not overwrite user assets; targeted repairs of legacy scripts need not introduce the hook. Input preflight is not correctness validation.' : ''),
           ...(scope === 'correctness' && selection ? { test_context_contract: {
             protocol_method_index: VALIDATION_PYTHON_HARNESS.split('\n').flatMap((line, index) => /^    def (?!_)/.test(line) ? [`${index + 1}: ${line.trim()}`] : []),
             initialize: 'ctx = TestContext.for_correctness(__file__); read ctx.parameters, ctx.input_id, ctx.input_generation, ctx.seed, ctx.tolerance and ctx.role',
-            input_builder: 'For new correctness code provide support/corepilot-input-preflight-v1 containing exactly COREPILOT_INPUT_PREFLIGHT_V1 and one newline, plus support/test_inputs.py with build_inputs(ctx); in test-correctness.py use from test_inputs import build_inputs followed by inputs = ctx.build_inputs(build_inputs), and use those returned inputs for the actual API call. Return the inputs in a container, including intentional null pointers or an empty container when no inputs are needed. Construct all case inputs there without loading or calling the tested library. Inspect and preserve any existing user-owned file; for a targeted repair preserve legacy scripts unless already opted in. Preflight checks construction only, not correctness.',
-            call: 'lib = ctx.load_library(); api = ctx.plan["baseline_api" if ctx.role == "BASELINE" else "candidate_api"]; set the real ctypes prototype on lib[api]. TestContext replaces these plan fields with COREPILOT_BASELINE_API and COREPILOT_CANDIDATE_API when those environment values are set. Verify each selected symbol and ABI; a saved API name alone is not proof.',
+            input_builder: 'For new correctness code provide support/phyopt-input-preflight-v1 containing exactly PHYOPT_INPUT_PREFLIGHT_V1 and one newline, plus support/test_inputs.py with build_inputs(ctx); in test-correctness.py use from test_inputs import build_inputs followed by inputs = ctx.build_inputs(build_inputs), and use those returned inputs for the actual API call. Return the inputs in a container, including intentional null pointers or an empty container when no inputs are needed. Construct all case inputs there without loading or calling the tested library. Inspect and preserve any existing user-owned file; for a targeted repair preserve legacy scripts unless already opted in. Preflight checks construction only, not correctness.',
+            call: 'lib = ctx.load_library(); api = ctx.plan["baseline_api" if ctx.role == "BASELINE" else "candidate_api"]; set the real ctypes prototype on lib[api]. TestContext replaces these plan fields with PHYOPT_BASELINE_API and PHYOPT_CANDIDATE_API when those environment values are set. Verify each selected symbol and ABI; a saved API name alone is not proof.',
             capture: 'ctx.capture_precision_call(function, args, inputs, outputs, comparison_rule=None, output_regions=None, return_kind=None, return_status_codes=None); inputs and outputs map stable names to actual ctypes arrays. output_regions may identify the actual comparison region by offset_bytes, row_bytes, row_stride_bytes and rows; without it the entire captured array is compared. Set return_kind to status or value only when known. For status, return_status_codes maps this library’s decimal code strings to established canonical meanings; without both libraries’ mappings status is unknown. Use ABS_PLUS_REL_BASELINE only for that explicit comparison formula.',
             emit: 'ctx.emit_correctness(bool_result, diagnostics); keep diagnostics small with reference values, errors and case facts. Actual call inputs and outputs are already recorded by capture_precision_call, so do not duplicate large arrays in diagnostics. Use search_test_protocol or a scoped request_test_context lookup for missing implementation details.',
           } } : { test_context_source: VALIDATION_PYTHON_HARNESS }),
@@ -1424,8 +1424,8 @@ export class ValidationAssetsService {
             performance_script: scope === 'correctness' ? '(omitted because performance is outside this request)' : draft.performance_script,
             supporting_files: repairExecution ? draft.supporting_files.map(file => ({ path: file.path, bytes: Buffer.byteLength(file.content) }))
               : fixedPrecisionDraft ? currentDraftFiles : scope === 'correctness'
-              ? draft.supporting_files.filter(file => !['support/corepilot_test.py', 'support/test-performance.py', 'support/perf_timer.c'].includes(file.path))
-              : draft.supporting_files.filter(file => file.path !== 'support/corepilot_test.py') } }) });
+              ? draft.supporting_files.filter(file => !['support/phyopt_test.py', 'support/test-performance.py', 'support/perf_timer.c'].includes(file.path))
+              : draft.supporting_files.filter(file => file.path !== 'support/phyopt_test.py') } }) });
       control.signal.throwIfAborted();
       control.progress('CALLING_MODEL', `正在请求 ${config.model.model_id} ${planning ? '起草正确性方案' : '生成测试代码'}`);
       const generationSystemPrompt = `${planning ? correctnessPlanPrompt : scope === 'correctness' ? validationCorrectnessGenerationPrompt : validationGenerationPrompt}\nIf source evidence is incomplete or a claimed contract conflicts with source, inspect the selected commit using the source tools before reporting a blocker. Distinguish the implementation under test from an unverified vendor specification.${relatedTests.length ? '\nEarlier same-group tests are available through related test tools. Reuse common setup when appropriate, but derive this interface’s arguments, independent reference and tolerances from its own evidence.' : ''}${!planning ? '\nIf submit_validation_draft reports a file or syntax error, the generated files are retained as unsaved drafts. Use read_generated_test_file at the reported line, then edit_generated_test_file to make a small exact replacement, and submit_validation_draft with status ready and without resending complete files. Do not regenerate the whole test.' : ''}${incrementalDraft ? '\nYou can build a test incrementally with write_generated_test_file: create a short first part, then append further parts using the returned SHA-256. Each part is saved before the next request. Avoid designing or emitting the entire program in one response. When all files are complete, submit_validation_draft with status ready and no repeated file contents.' : ''}${repairRoles ? '\nThe authoritative_original_task_roles are fixed facts from the original task: do not swap CANDIDATE and BASELINE, and do not substitute stale references from test code, earlier hypotheses, project defaults or model prose. Match diagnostic observations by role and library hash. Diagnostic programs and their expectations can contain bugs; analyze the raw numeric output before trusting their interpretation.' : ''}${diagnosticProbe ? '\nReuse earlier_diagnostic_observations_untrusted before requesting another probe. Design focused diagnostics and avoid repeating an unchanged experiment. If a focused execution can distinguish competing hypotheses, design a minimal diagnostic and call run_diagnostic_probe. Use identical deterministic inputs for both roles and print inputs, outputs and the interpretation needed to assess the hypothesis. Never claim diagnostic output is a formal precision pass. If a run status is unknown, stop and report it; never resubmit.' : ''}${repairExecution ? '\nStart by searching the existing support/test-correctness.py for the failed case IDs or relevant helper with search_generated_test_file. Read the actual surrounding lines and use replace_generated_test_lines with the returned SHA-256 for a minimal fix. Do not guess filenames or text anchors, and do not rewrite unrelated passing cases. The system will retest the failed cases first, then run the full suite.' : ''}${numericalRepair ? '\nA numerical failure alone does not prove a test bug. Before submitting changed code, identify a specific error in the original test and provide repair_evidence with source_key (an inspected frozen source/header key, a referenced source hint, or a supplied saved_plan_evidence key for a plan implementation error), verbatim source_quote, test_path, verbatim test_quote and explanation. Preserve the saved cases, input recipe, oracle definition, tolerance and selected libraries; fix code that misimplements those saved conditions. Never suppress failed checks. If evidence is insufficient or a library defect is plausible without a proven test error, submit needs_input with concise Chinese blockers. Evidence quotations establish provenance, not truth; the new result needs independent validation.' : ''}${reviseOracle ? '\nThe user explicitly requested a revision: you may propose a corrected complete proposed oracle_description for review, while preserving saved inputs and tolerances. Do not retain a known incorrect reference merely because it is saved. No changes are saved until review.' : ''}${precisionEvidence ? '\nUse precision_selection_evidence for the selected package roles and declared APIs. Use the selected-header tools when more type or ABI context is needed. A declaration does not prove behavioral semantics or compatibility; do not infer an ABI from the library name. If required ABI evidence cannot be established, report needs_input. If the candidate is a package, project source is not evidence of its implementation; cite the candidate declaration evidence_id or package:<asset_id>/<header_path> for a header inspected with read_selected_header.' : ''}`;
@@ -1551,7 +1551,7 @@ export class ValidationAssetsService {
         const direct = await runPiAgentRuntime(JSON.stringify({ ...JSON.parse(prompt), current_editable_file: failedFile }), {
           systemPrompt: 'Repair the recorded generated test exception. current_editable_file is the complete current file, including every helper. Use failed_saved_inputs and failing_test_frame. Preserve all passing cases, the independent reference and tolerances. Use submit_validation_draft with status ready and supporting_file_edits (unique exact old_text and new_text). If external evidence is needed, use request_repair_context and state the specific fact. A library defect may be reported as needs_input.',
           model: selected, tools: [tool, requestContext], streamFn: createPiToolSubmissionStream(models, observedFetch),
-          thinkingLevel: modelReasoningEffort(config.model) ?? 'off', signal: config.model.timeout_ms > 0 ? AbortSignal.any([control.signal, AbortSignal.timeout(config.model.timeout_ms)]) : control.signal,
+          thinkingLevel: modelThinkingLevel(config.model) ?? 'off', signal: config.model.timeout_ms > 0 ? AbortSignal.any([control.signal, AbortSignal.timeout(config.model.timeout_ms)]) : control.signal,
           maxTurns: 1, stopAfterSuccessfulTools: [tool.name, requestContext.name], onEvent: observeTool });
         control.signal.throwIfAborted();
         if (needsInput) throw new ValidationGenerationNeedsInput(needsInput);
@@ -1568,7 +1568,7 @@ export class ValidationAssetsService {
       let reply = await runPiAgentRuntime(investigation, { systemPrompt: focusedRepair + focusedDraft + generationSystemPrompt + repairClarification + sourceNavigation + evidenceNavigation + batchGuidance + repairGuidance,
         model: selected, tools: [...(canReadSource ? [readSource, searchSource, listSourceFiles] : []), ...selectedHeaderTools, ...relatedTools, ...helperTools, ...evidenceTools, ...(diagnosticProbe ? [runDiagnostic] : []), ...(planning ? [editPlanCases] : [readProtocol, searchProtocol, ...(fixedPrecisionDraft ? [requestDraftContext] : []), searchDraftFile, readDraftFile, editDraftFile, replaceDraftFileLines, ...(incrementalDraft ? [writeDraftFile] : [])]), tool],
         deduplicateReadTools: [...readToolNames, searchDraftFile.name, readDraftFile.name], draftFileContext, fixedDraftEvidence,
-        streamFn: createPiToolSubmissionStream(models, observedFetch, tool.name), thinkingLevel: modelReasoningEffort(config.model) ?? 'off',
+        streamFn: createPiToolSubmissionStream(models, observedFetch, tool.name), thinkingLevel: modelThinkingLevel(config.model) ?? 'off',
         signal: config.model.timeout_ms > 0 ? AbortSignal.any([control.signal, AbortSignal.timeout(config.model.timeout_ms)]) : control.signal,
         // The user's configured timeout and budget govern the session; a
         // hard-coded turn count must not interrupt an active investigation.
@@ -1583,7 +1583,7 @@ export class ValidationAssetsService {
           systemPrompt: `${generationSystemPrompt}${evidenceNavigation}${batchGuidance}\n${planning ? 'Use supplied and already inspected evidence first; inspect a specific missing fact if needed, then submit the reviewable plan or report the concrete missing contract.' : ''}`, model: selected, tools: [...(canReadSource ? [readSource, searchSource, listSourceFiles] : []), ...selectedHeaderTools, ...relatedTools, ...helperTools, ...evidenceTools, ...(diagnosticProbe ? [runDiagnostic] : []), ...(planning ? [editPlanCases] : [readProtocol, searchProtocol, searchDraftFile, readDraftFile, editDraftFile, replaceDraftFileLines, ...(incrementalDraft ? [writeDraftFile] : [])]), tool],
           deduplicateReadTools: [...readToolNames, searchDraftFile.name, readDraftFile.name], draftFileContext, fixedDraftEvidence,
           streamFn: createPiToolSubmissionStream(models, observedFetch, tool.name),
-          thinkingLevel: modelReasoningEffort(config.model) ?? 'off',
+          thinkingLevel: modelThinkingLevel(config.model) ?? 'off',
           signal: config.model.timeout_ms > 0 ? AbortSignal.any([control.signal, AbortSignal.timeout(config.model.timeout_ms)]) : control.signal,
           maxTurns: Infinity, maxToolCalls: Infinity, stopAfterSuccessfulTools: [tool.name], requireSuccessfulStopTool: true,
           onEvent: observeTool,

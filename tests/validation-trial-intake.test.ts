@@ -11,7 +11,7 @@ import { ValidationTrialService } from '../src/application/validation-trial-serv
 import { RUNNER_PROTOCOL_VERSION } from '../src/contracts/runner-rpc.js';
 import { publishTrialRecord, trialRequestIdentity } from '../src/storage/validation-trial-intake.js';
 import { generatedTestEntrypoint, VALIDATION_PYTHON_HARNESS } from '../src/application/validation-python-harness.js';
-import { startWebFixture, runFixtureCli } from './web-fixture.js';
+import { startWebFixture } from './web-fixture.js';
 import { fixtureRunnerStoreId, guardFixtureRunnerRequest } from './guarded-runner-fixture.js';
 
 test('HTTP trial intake survives concurrent requests, restart, mutable defaults and a close race', async () => {
@@ -120,14 +120,14 @@ console.log(JSON.stringify(await service.start(data.project,i.package_id,i.packa
     await assert.rejects(api.startProjectTrial(project.project_id, input, 'never-arrived'),
       (error: unknown) => error instanceof ApiClientError && error.code === 'TRIAL_REQUEST_CLOSED');
 
-    const cliArgs = ['project', 'baseline-branch', project.project_id, packageId, version, targetId, '--branch', 'main', '--request-id', 'cli-request'];
+    const reusedInput = { package_id: packageId, package_version: version, target_id: targetId, source_branch: 'main', purpose: 'BASELINE_BUILD' as const };
     const futureId = trialRequestIdentity(project.project_id, 'cli-request').trialId.slice('validation:'.length);
     const staleTemp = path.join(trialsRoot, `${futureId}.json.interrupted.tmp`);
     fs.writeFileSync(staleTemp, 'partial temporary data');
-    const cliOne = await runFixtureCli(f.url, f.token, cliArgs); assert.equal(cliOne.code, 0, cliOne.stderr);
-    const cliTwo = await runFixtureCli(f.url, f.token, cliArgs); assert.equal(cliTwo.code, 0, cliTwo.stderr);
-    assert.equal(JSON.parse(cliOne.stdout).trial_id, JSON.parse(cliTwo.stdout).trial_id);
-    assert.notEqual(JSON.parse(cliOne.stdout).trial_id, first.trial_id);
+    const repeatedOne = await api.startProjectTrial(project.project_id, reusedInput, 'cli-request') as { trial_id: string };
+    const repeatedTwo = await api.startProjectTrial(project.project_id, reusedInput, 'cli-request') as { trial_id: string };
+    assert.equal(repeatedOne.trial_id, repeatedTwo.trial_id);
+    assert.notEqual(repeatedOne.trial_id, first.trial_id);
     assert.equal(fs.readFileSync(staleTemp, 'utf8'), 'partial temporary data');
     for (let i = 0; i < 200 && submissions < 2; i++) await delay(20);
     assert.equal(submissions, 2);
@@ -182,9 +182,9 @@ test('new generated trials validate only the executed APIs, while build-only and
     (f.projects as unknown as { validationTrials: ValidationTrialService }).validationTrials = trials;
     const api = new ApiClient(f.url, { token: f.token });
     const original = f.readyValidation(project, packageId, version, targetId);
-    const support = [{ path: 'support/corepilot_test.py', content: VALIDATION_PYTHON_HARNESS },
-      { path: 'support/test-correctness.py', content: 'from corepilot_test import TestContext\n' },
-      { path: 'support/test-performance.py', content: 'from corepilot_test import TestContext\n' }];
+    const support = [{ path: 'support/phyopt_test.py', content: VALIDATION_PYTHON_HARNESS },
+      { path: 'support/test-correctness.py', content: 'from phyopt_test import TestContext\n' },
+      { path: 'support/test-performance.py', content: 'from phyopt_test import TestContext\n' }];
     let draft = f.projects.validationAssets.save(project, packageId, version, targetId, { ...original, source: 'edited', expected_digest: original.evaluator_digest,
       correctness_script: generatedTestEntrypoint('correctness'), performance_script: generatedTestEntrypoint('performance'), supporting_files: support,
       test_plan: { ...original.test_plan, resources: { cpu_set: '0', numa_node: 0 }, candidate_api: 'candidate_wrapper', baseline_api: 'baseline_wrapper' } });
@@ -212,7 +212,7 @@ test('new generated trials validate only the executed APIs, while build-only and
     draft = f.projects.validationAssets.save(project, packageId, version, targetId, { ...draft, source: 'edited', expected_digest: draft.evaluator_digest,
       test_plan: { ...draft.test_plan, baseline_api: 'candidate_wrapper' } });
     await assert.rejects(api.startProjectTrial(project.project_id, { ...input, mode: 'calibration' }), /重复测量/);
-    const oldSupport = support.map(file => file.path === 'support/corepilot_test.py' ? { ...file,
+    const oldSupport = support.map(file => file.path === 'support/phyopt_test.py' ? { ...file,
       content: 'class TestContext:\n def emit(self):\n  return {"input_path": self.artifact_path, "resolved_symbol_path": self.artifact_path}\n' } : file);
     draft = f.projects.validationAssets.save(project, packageId, version, targetId, { ...draft, source: 'edited', expected_digest: draft.evaluator_digest,
       supporting_files: oldSupport, test_plan: { ...draft.test_plan, baseline_api: 'baseline_wrapper' } });

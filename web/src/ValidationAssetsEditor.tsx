@@ -279,7 +279,7 @@ export function ValidationAssetsEditor({ projectId, packageId, version, targetId
   }
   async function downloadPackage(trialVersion = false) {
     await downloadProjectTestPackage(projectId, trialVersion ? `validation-trials/${encodeURIComponent(trialId)}/download` : `${action}/download`,
-      trialVersion ? 'corepilot-trial-tests.tar.gz' : 'corepilot-test-package.tar.gz');
+      trialVersion ? 'phyopt-trial-tests.tar.gz' : 'phyopt-test-package.tar.gz');
   }
   async function reviewed() {
     const pending = validationDrafts?.get(url);

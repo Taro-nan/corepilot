@@ -1,9 +1,10 @@
+import { loginAsRoot } from './auth-fixture.js';
 import { test, expect } from '@playwright/test';
 import { startWebFixture } from '../../tests/web-fixture.js';
 import { TestingStore } from '../../src/storage/testing-store.js';
 
 test('a stopped mixed batch retries only Sub and reuses its request identity after a lost response', async ({ page }) => {
-  const fixture = await startWebFixture({ webRoot: process.env.COREPILOT_TEST_WEB_ROOT });
+  const fixture = await startWebFixture({ webRoot: process.env.PHYOPT_TEST_WEB_ROOT });
   try {
     const id = 'd'.repeat(64), now = '2026-01-01T00:00:00.000Z';
     const add = { mapping_id: 'add', function_name: 'Add', phase: 'CODE', message: '重复读取后已暂停',
@@ -21,15 +22,14 @@ test('a stopped mixed batch retries only Sub and reuses its request identity aft
     await page.route(`**/precision-agent/work/${id}/usage`, route => route.fulfill({ json: { usage: { rows: [], missing_records: 0, limitations: [] } } }));
     await page.route(`**/precision-agent/work/${id}/retry`, async route => {
       requests.push({ body: route.request().postDataJSON(), key: route.request().headers()['idempotency-key'],
-        guard: route.request().headers()['x-corepilot-control-guard'] });
+        guard: route.request().headers()['x-phyopt-control-guard'] });
       if (requests.length === 1) return route.abort('failed');
       work = { ...work, phase: 'RUNNING', stop_requested: false, active_mapping_ids: ['sub'], message: '仅继续 Sub',
         items: [{ ...work.items[0], phase: 'PLAN', message: '等待继续' }, ...work.items.slice(1)] };
       return route.fulfill({ json: { work } });
     });
     await page.goto(fixture.url);
-    await page.getByLabel('管理员访问凭据').fill(fixture.token);
-    await page.getByRole('button', { name: '进入工作台' }).click();
+    await loginAsRoot(page);
     await page.goto(`${fixture.url}/#/testing/new?precision_work=${id}`);
     const section = page.locator('section.precision-card').filter({ has: page.getByRole('heading', { name: '接口进度' }) });
     const sub = section.getByRole('row').filter({ hasText: 'Sub' });
@@ -57,7 +57,7 @@ test('a stopped mixed batch retries only Sub and reuses its request identity aft
 });
 
 test('the browser sends selective retry to the real work API without advancing paused Add', async ({ page }) => {
-  const fixture = await startWebFixture({ webRoot: process.env.COREPILOT_TEST_WEB_ROOT });
+  const fixture = await startWebFixture({ webRoot: process.env.PHYOPT_TEST_WEB_ROOT });
   fixture.precisionAgent.stopBackground();
   try {
     const project = fixture.projects.add({ name: 'browser selective retry', repository_root: fixture.repo, config_path: fixture.configPath });
@@ -79,8 +79,7 @@ test('the browser sends selective retry to the real work API without advancing p
       ({ generation_id: generationId, status: generationId === 'sub-failed' ? 'FAILED' : 'CANCELLED' });
     await page.route(`**/precision-agent/work/${id}/usage`, route => route.fulfill({ json: { usage: { rows: [], missing_records: 0, limitations: [] } } }));
     await page.goto(fixture.url);
-    await page.getByLabel('管理员访问凭据').fill(fixture.token);
-    await page.getByRole('button', { name: '进入工作台' }).click();
+    await loginAsRoot(page);
     await page.goto(`${fixture.url}/#/testing/new?precision_work=${id}`);
     const section = page.locator('section.precision-card').filter({ has: page.getByRole('heading', { name: '接口进度' }) });
     const response = page.waitForResponse(value => value.url().endsWith(`/precision-agent/work/${id}/retry`) && value.request().method() === 'POST');

@@ -46,7 +46,7 @@ test('the script drives the shared harness instead of assuming its API', () => {
   assert.match(script, /ctx\.emit_correctness\(produced == expected,/);
   assert.match(script, /return library\[candidate\]/);
   assert.match(script, /function\.argtypes = types/);
-  assert.equal(script.includes('from corepilot_test import TestContext'), true);
+  assert.equal(script.includes('from phyopt_test import TestContext'), true);
 });
 
 test('the reference program is embedded once, at module level', () => {

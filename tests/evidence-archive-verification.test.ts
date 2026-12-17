@@ -17,7 +17,7 @@ const hash = (value: Buffer | string) => createHash('sha256').update(value).dige
 const json = (value: unknown) => Buffer.from(JSON.stringify(value));
 
 function fixture() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-evidence-verifier-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-evidence-verifier-'));
   const commit = 'a'.repeat(40), tree = 'b'.repeat(40);
   const evidence = { record_type: 'OPTIMIZATION_EVIDENCE_FREEZE', schema_version: 1, task_id: 'task:fixture', candidate_id: 'candidate:fixture',
     candidate_commit: commit, candidate_tree: tree, first_formal_experiment_id: 'experiment:formal', revalidation_experiment_id: 'experiment:repeat' };
@@ -47,9 +47,9 @@ function fixture() {
   }
   const cli = (args: string[]) => spawnSync(process.execPath,
     ['--import', pathToFileURL(path.resolve('node_modules/tsx/dist/loader.mjs')).href, path.resolve('src/entry.ts'), 'evidence', 'verify', archive, ...args],
-    { cwd: root, encoding: 'utf8', windowsHide: true, env: { ...process.env, COREPILOT_SERVER_URL: 'http://127.0.0.1:1' } });
+    { cwd: root, encoding: 'utf8', windowsHide: true, env: { ...process.env, PHYOPT_SERVER_URL: 'http://127.0.0.1:1' } });
   function close() {
-    if (path.dirname(root) !== path.resolve(os.tmpdir()) || !path.basename(root).startsWith('corepilot-evidence-verifier-')) throw new Error('unexpected fixture path');
+    if (path.dirname(root) !== path.resolve(os.tmpdir()) || !path.basename(root).startsWith('phyopt-evidence-verifier-')) throw new Error('unexpected fixture path');
     fs.rmSync(root, { recursive: true, force: true });
   }
   return { root, artifact, archive, base, altered, replace, cli, close };

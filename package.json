@@ -1,15 +1,14 @@
 {
-  "name": "corepilot",
-  "version": "0.4.0",
+  "name": "phyopt",
+  "version": "0.1.0",
   "private": true,
-  "description": "CorePilot - agent-driven performance engineering for CPU algorithm libraries.",
+  "description": "Phyopt - agent-driven performance engineering for CPU algorithm libraries.",
   "type": "module",
   "engines": {
     "node": ">=22.19.0"
   },
   "bin": {
-    "corepilot": "./dist/entry.js",
-    "corepilot-runner": "./dist/runner-entry.js"
+    "phyopt-runner": "./dist/runner-entry.js"
   },
   "scripts": {
     "build": "tsc && node scripts/prune-dist.mjs && vite build --config web/vite.config.ts",
@@ -26,9 +25,6 @@
     "@types/node": "^24.0.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
-    "@types/vscode": "^1.136.0",
-    "@vscode/test-electron": "^3.1.0",
-    "@vscode/vsce": "3.9.2",
     "esbuild": "0.28.2",
     "tsx": "^4.19.0",
     "typescript": "^5.6.0",
@@ -38,6 +34,7 @@
     "@earendil-works/pi-agent-core": "0.85.1",
     "@earendil-works/pi-ai": "0.85.1",
     "@earendil-works/pi-session-backend-sqlite-node": "0.85.1",
+    "fflate": "^0.8.2",
     "ink": "^7.1.1",
     "react": "^19.3.0",
     "react-dom": "^19.3.1",

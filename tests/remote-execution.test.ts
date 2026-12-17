@@ -14,7 +14,7 @@ import { startWebFixture } from './web-fixture.js';
 import { prepareReviewFixture } from './validation-review-fixture.js';
 import { seedBlockedValidation } from './validation-recovery-fixture.js';
 import { PiOptimizationSession } from '../src/agent/pi-optimization-session.js';
-import { COREPILOT_PI_PROVIDER_ID, createPiModels } from '../src/model/pi-provider.js';
+import { PHYOPT_PI_PROVIDER_ID, createPiModels } from '../src/model/pi-provider.js';
 import { loadOptimizationConfig } from '../src/config/optimization-config.js';
 import { startRunnerHttpServer } from '../src/runner/http-server.js';
 
@@ -24,10 +24,10 @@ const build = commandBuild('cmake -S . -B build -DCMAKE_BUILD_TYPE=Release\ncmak
 test('target builds use a fresh CMake tree and resolve the declared output into the same tree', () => {
   const configured = remoteWorkspaceBuild({ build, cwdRelative: '.', sourceRoot: '/runner/task/candidate',
     buildRoot: '/runner/task/build', artifactPath: '/runner/task/candidate/build/lib/libkernel.so' });
-  assert.match(configured.command.args.at(-1)!, /-B "\$COREPILOT_BUILD_ROOT"/);
+  assert.match(configured.command.args.at(-1)!, /-B "\$PHYOPT_BUILD_ROOT"/);
   assert.match(configured.command.args.at(-1)!, /--target kernel -j2/);
-  assert.equal(configured.command.environment.COREPILOT_SOURCE_ROOT, '/runner/task/candidate');
-  assert.equal(configured.command.environment.COREPILOT_BUILD_ROOT, '/runner/task/build');
+  assert.equal(configured.command.environment.PHYOPT_SOURCE_ROOT, '/runner/task/candidate');
+  assert.equal(configured.command.environment.PHYOPT_BUILD_ROOT, '/runner/task/build');
   assert.equal(configured.artifactPath, '/runner/task/build/lib/libkernel.so');
   assert.match(build.args.at(-1)!, /-B build/, 'the declared build and evaluator remain unchanged');
 });
@@ -52,7 +52,7 @@ test('development benchmarks use the staged baseline, relocated candidate and sa
     testPlan: { seed: 42, inner_iterations: 17, timing_scope: 'kernel' } as ValidationTestPlan,
     workloads: [{ workload_id: 'small', parameters: {}, threads: 1, critical: false, weight: 1 }],
     evaluatorSetup: { executable: 'sh', script: 'scripts/build-evaluator.sh' },
-    performanceCommand: { executable: 'sh', script: 'scripts/run-performance.sh', measurement_prefix: 'COREPILOT_MEASUREMENT',
+    performanceCommand: { executable: 'sh', script: 'scripts/run-performance.sh', measurement_prefix: 'PHYOPT_MEASUREMENT',
       arguments: ['phase', 'role', 'workload_id', 'artifact_path', 'iteration_index', 'threads', 'runtime_root'] },
     async prepareWorkspace() { return prepared; },
   });
@@ -62,11 +62,11 @@ test('development benchmarks use the staged baseline, relocated candidate and sa
   const measurement = plan.steps.at(-1)!.command;
   assert.match(measurement.args.at(-1)!, /\/runner\/task\/baseline\/artifact\.so/);
   assert.match(measurement.args.at(-1)!, /\/runner\/task\/candidate\.build\/lib\/libkernel\.so/);
-  assert.equal(measurement.environment.COREPILOT_TEST_ASSETS_ROOT, '/runner/task/assets');
-  assert.equal(measurement.environment.COREPILOT_TEST_SEED, '42');
-  assert.equal(measurement.environment.COREPILOT_INNER_ITERATIONS, '17');
+  assert.equal(measurement.environment.PHYOPT_TEST_ASSETS_ROOT, '/runner/task/assets');
+  assert.equal(measurement.environment.PHYOPT_TEST_SEED, '42');
+  assert.equal(measurement.environment.PHYOPT_INNER_ITERATIONS, '17');
   assert.equal(measurement.environment.LD_LIBRARY_PATH, '/runner/task/baseline/lib');
-  assert.equal(plan.steps[1].command.environment.COREPILOT_TEST_ASSETS_ROOT, '/runner/task/assets');
+  assert.equal(plan.steps[1].command.environment.PHYOPT_TEST_ASSETS_ROOT, '/runner/task/assets');
   assert.equal(plan.build_directory, '/runner/task/candidate.build');
   assert.ok(path.posix.relative(prepared.candidate.workspace_path, plan.steps[1].command.args[1]).startsWith('..'), 'generated evaluator outputs stay outside the source identity');
   await investigation.runDevBenchmark({ workloadId: 'small', samples: 1 });
@@ -90,7 +90,7 @@ test('a development experiment with unknown stop keeps its plan and blocks anoth
     candidateArtifactRelativePath: 'build/libkernel.so', baseline: { id: 'reference', details: { path: '/runner/baseline.so' } },
     resources: { cpuSet: '0', numaNode: 0 }, workloads: [{ workload_id: 'small', parameters: {}, threads: 1, weight: 1, critical: false }],
     evaluatorSetup: { executable: 'sh', script: 'scripts/build-evaluator.sh' },
-    performanceCommand: { executable: 'sh', script: 'scripts/run-performance.sh', arguments: [], measurement_prefix: 'COREPILOT_MEASUREMENT' },
+    performanceCommand: { executable: 'sh', script: 'scripts/run-performance.sh', arguments: [], measurement_prefix: 'PHYOPT_MEASUREMENT' },
     idFactory: () => 'unknown', onPlan: plan => { saved = plan; }, onCompleted: () => { saved = null; },
     async prepareWorkspace() { return { candidate: { candidate_id: 'candidate', commit: 'commit', tree: 'tree', source_sha256: 'a'.repeat(64),
       workspace_path: '/runner/development/source' }, assetsRoot: '/runner/development/assets' }; },
@@ -158,7 +158,7 @@ test(`public RPC ${recovery} recovery performs no remote staging while an experi
     const model = loadOptimizationConfig(f.configPath).config.model;
     const models = createPiModels({ endpoint: model.endpoint, modelId: model.model_id, apiKey: model.api_key! });
     const session = await PiOptimizationSession.open({ id: record.agent_session!.id, directory: record.agent_session!.directory,
-      models, model: models.getModel(COREPILOT_PI_PROVIDER_ID, model.model_id)!, systemPrompt: 'Offline RPC recovery fixture.' });
+      models, model: models.getModel(PHYOPT_PI_PROVIDER_ID, model.model_id)!, systemPrompt: 'Offline RPC recovery fixture.' });
     await session.checkpoint({ ...seeded.saved, phase: recovery !== 'unlinked' ? 'VALIDATION' : 'AGENT', validationOnly: true,
       activeExperimentId: recovery !== 'unlinked' ? previous.experiment_id : null, pendingDecision: null, evaluationFeedback: null });
     await session.close();
@@ -195,7 +195,7 @@ test('development build failures become Candidate repair feedback while infrastr
     candidateArtifactRelativePath: 'build/libkernel.so', baseline: { id: 'reference', details: { path: '/runner/baseline.so' } },
     resources: { cpuSet: '0', numaNode: 0 }, workloads: [{ workload_id: 'small', parameters: {}, threads: 1, weight: 1, critical: false }],
     evaluatorSetup: { executable: 'sh', script: 'scripts/build-evaluator.sh' },
-    performanceCommand: { executable: 'sh', script: 'scripts/run-performance.sh', arguments: [], measurement_prefix: 'COREPILOT_MEASUREMENT' },
+    performanceCommand: { executable: 'sh', script: 'scripts/run-performance.sh', arguments: [], measurement_prefix: 'PHYOPT_MEASUREMENT' },
     async prepareWorkspace() { return { candidate: { candidate_id: 'candidate', commit: 'commit', tree: 'tree', source_sha256: 'a'.repeat(64),
       workspace_path: '/runner/development/source' }, assetsRoot: '/runner/development/assets' }; },
   });

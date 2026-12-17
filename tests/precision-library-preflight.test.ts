@@ -40,7 +40,7 @@ test('ordered package preloads run after CPU binding and are verified before ent
   assert.equal(command.executable, 'taskset');
   assert.deepEqual(command.args.slice(0, 5), ['-c', '1', 'env',
     `LD_PRELOAD=/runner/precision-library-preflight/${workId}/asset-0/source/other/core.so`, 'python3']);
-  assert.deepEqual(JSON.parse(command.environment.COREPILOT_EXPECTED_PRELOADS),
+  assert.deepEqual(JSON.parse(command.environment.PHYOPT_EXPECTED_PRELOADS),
     [`/runner/precision-library-preflight/${workId}/asset-0/source/other/core.so`]);
   assert.equal(command.environment.LD_PRELOAD, '');
   assert.match(LOAD_PROBE, /required preloads were not loaded/);

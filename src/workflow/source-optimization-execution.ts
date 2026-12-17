@@ -1,10 +1,10 @@
-import { modelReasoningEffort } from '../model/model-reasoning.js';
+import { modelThinkingLevel } from '../model/model-reasoning.js';
 import path from 'node:path';
 import { PiOptimizationSession, withContinuationInstruction } from '../agent/pi-optimization-session.js';
 import { resolveOptimizationBudget } from '../contracts/optimization-session.js';
 import type { OptimizationWorkflowRecord } from '../contracts/workflow.js';
 import type { OptimizationRuntime } from '../core/optimization-runtime.js';
-import { createPiModels, COREPILOT_PI_PROVIDER_ID } from '../model/pi-provider.js';
+import { createPiModels, PHYOPT_PI_PROVIDER_ID } from '../model/pi-provider.js';
 import { createModelTransport, type ModelTransport } from '../model/model-transport.js';
 import { verifyToolCalling } from '../model/tool-verification.js';
 import { buildOptimizationReport, renderOptimizationReport } from '../report/optimization-report.js';
@@ -54,16 +54,16 @@ export async function executeSourceOptimization(input: {
     transport = createModelTransport(preflight.model_proxy);
     const modelConfig = {
       modelId: preflight.config.config.model.model_id, endpoint: preflight.config.config.model.endpoint,
-      apiKey: preflight.credential.apiKey, reasoningEffort: modelReasoningEffort(preflight.config.config.model),
+      apiKey: preflight.credential.apiKey, reasoningEffort: modelThinkingLevel(preflight.config.config.model),
       maxOutputTokens: preflight.config.config.model.max_output_tokens,
     };
     const models = createPiModels(modelConfig);
-    const model = models.getModel(COREPILOT_PI_PROVIDER_ID, modelConfig.modelId);
+    const model = models.getModel(PHYOPT_PI_PROVIDER_ID, modelConfig.modelId);
     if (!model) throw new Error(`模型未加载：${modelConfig.modelId}`);
     session = await PiOptimizationSession.open({
       id: record.agent_session?.id ?? runId, directory: record.agent_session?.directory ?? path.join(outputDir, 'agent'),
       models, model, fetch: transport.fetch, thinkingLevel: modelConfig.reasoningEffort ?? 'off', timeoutMs: preflight.config.config.model.timeout_ms,
-      systemPrompt: '你是 CorePilot 性能工程 Agent。本次仅调查并优化源码，生成一个完整的未验证候选补丁。使用现有源码工具调查，记录假设后编辑，完成后调用 submit_candidate。没有依据时调用 finish_optimization。本任务没有构建、测试、测量、批准或交付权限；不能声称正确性或性能已通过。声明的硬件信息未经本次探测。',
+      systemPrompt: '你是 Phyopt 性能工程 Agent。本次仅调查并优化源码，生成一个完整的未验证候选补丁。使用现有源码工具调查，记录假设后编辑，完成后调用 submit_candidate。没有依据时调用 finish_optimization。本任务没有构建、测试、测量、批准或交付权限；不能声称正确性或性能已通过。声明的硬件信息未经本次探测。',
       onEvent: async event => {
         const message = event.type === 'turn_start' ? 'Agent 正在分析下一步'
           : event.type === 'tool_start' ? `正在调用 ${event.toolName}`
@@ -84,7 +84,7 @@ export async function executeSourceOptimization(input: {
     const result = await runSourceAgentWorkflow({
       preflight, runtime, store: input.store, taskId, repository: prepared.repository, baselineCommit,
       worktreeRoot: localWorktreeRoot(prepared.repository, input.worktreeRoot), runId,
-      agentIdentity: { provider_id: COREPILOT_PI_PROVIDER_ID, model_id: modelConfig.modelId, verification_mode: 'source_only' },
+      agentIdentity: { provider_id: PHYOPT_PI_PROVIDER_ID, model_id: modelConfig.modelId, verification_mode: 'source_only' },
       ...(saved ? { resumeFrom: saved } : {}), signal,
       saveCheckpoint: checkpoint => session!.checkpoint(checkpoint),
       onProgress: async (phase, message, state) => {

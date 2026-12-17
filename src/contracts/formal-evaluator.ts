@@ -1,5 +1,5 @@
 export const FORMAL_EVALUATOR_SCHEMA_VERSION = 1;
-export const FORMAL_EVALUATOR_DIGEST_ALGORITHM = 'corepilot-evaluator-content-sha256-v1';
+export const FORMAL_EVALUATOR_DIGEST_ALGORITHM = 'phyopt-evaluator-content-sha256-v1';
 export type EvaluatorContentDigestAlgorithm = `${string}-evaluator-content-sha256-v1`;
 
 export type EvaluatorQualificationState =

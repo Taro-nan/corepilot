@@ -42,7 +42,7 @@ test('HTTP selective retry resumes failed Sub only and retains paused Add across
     internal.preparationControl = () => control;
     const url = `${f.url}/v1/control-identities/${control.database_id}/${control.data_root_id}/precision-agent/work/${id}/retry`;
     const request = (mapping: string, key: string) => fetch(url, { method: 'POST', headers: { authorization: `Bearer ${f.token}`,
-      'content-type': 'application/json', 'x-corepilot-control-guard': '1', 'idempotency-key': key }, body: JSON.stringify({ mapping_ids: [mapping] }) });
+      'content-type': 'application/json', 'x-phyopt-control-guard': '1', 'idempotency-key': key }, body: JSON.stringify({ mapping_ids: [mapping] }) });
     const [first, duplicate] = await Promise.all([request('sub', 'sub-resume'), request('sub', 'sub-resume')]);
     assert.equal(first.status, 202, await first.clone().text());
     assert.equal(duplicate.status, 202, await duplicate.clone().text());
@@ -184,7 +184,7 @@ test('concurrent service instances cannot silently replace the selected interfac
 });
 
 test('a late nonselected repair submission is cancelled without stopping the selected interface', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-selective-recovery-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-selective-recovery-'));
   try {
     const control = { database_id: 'control', data_root_id: 'data' }, id = 'f'.repeat(64), now = new Date().toISOString();
     const input = { analysis_project_id: 'project', machine_id: 'machine', mode: 'correctness',

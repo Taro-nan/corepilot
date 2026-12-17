@@ -59,7 +59,7 @@ export function TestingResult({ details, precisionBatchId = '', back, refresh, n
     <div className="page-heading">
       <div><div className="title-row"><h1>{task.name}</h1><Badge value={task.execution.status} /></div></div>
       <div className="actions">
-        <button onClick={() => download('corepilot-test-result.json', JSON.stringify(details, null, 2))}><Icon name="download" size={16} />下载结果</button>
+        <button onClick={() => download('phyopt-test-result.json', JSON.stringify(details, null, 2))}><Icon name="download" size={16} />下载结果</button>
         {active && <button disabled={busy || localOnly || task.execution.cancel_requested} onClick={() => void cancel()}>{task.execution.cancel_requested ? '等待停止确认' : '取消测试'}</button>}
         {!active && source && <button className="primary" disabled={localOnly} onClick={() => optimize(source.project_id, source.branch, task.plan.function_name)}>优化待测源码<Icon name="arrow" size={15} /></button>}
       </div>

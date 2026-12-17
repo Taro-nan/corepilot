@@ -17,7 +17,7 @@ export default defineConfig({
   use: {
     viewport: { width: 1440, height: 1100 },
     headless: true,
-    launchOptions: { executablePath: process.env.COREPILOT_BROWSER_PATH ?? windowsBrowser },
+    launchOptions: { executablePath: process.env.PHYOPT_BROWSER_PATH ?? windowsBrowser },
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
   },

@@ -14,13 +14,13 @@ function read(bundle: LoadedFormalEvaluatorBundle, relative: string): string {
 /** Identify the platform-generated entrypoints without imposing their contract on custom evaluators. */
 export function generatedHarnessUsage(bundle: LoadedFormalEvaluatorBundle): { correctness: boolean; performance: boolean } {
   const uses = (kind: 'correctness' | 'performance') => read(bundle, bundle.manifest[kind].command.script).includes(`support/test-${kind}.py`)
-    && /(?:from|import)\s+corepilot_test\b/.test(read(bundle, `support/test-${kind}.py`));
+    && /(?:from|import)\s+phyopt_test\b/.test(read(bundle, `support/test-${kind}.py`));
   return { correctness: uses('correctness'), performance: uses('performance') };
 }
 
 /** Identify the known old adapter without changing its qualification or archived content. */
 export function generatedHarnessResolutionIssue(bundle: LoadedFormalEvaluatorBundle): string | null {
-  const harness = read(bundle, 'support/corepilot_test.py');
+  const harness = read(bundle, 'support/phyopt_test.py');
   if (!harness.includes('class TestContext:') ||
       !/["']input_path["']\s*:\s*self\.artifact_path\s*,\s*["']resolved_symbol_path["']\s*:\s*self\.artifact_path/.test(harness)) return null;
   const uses = generatedHarnessUsage(bundle);
@@ -53,8 +53,8 @@ export function assertGeneratedHarnessApis(bundle: LoadedFormalEvaluatorBundle, 
 /** Dual-role independent execution never changes the frozen evaluator in place. */
 export function assertGeneratedHarnessIndependent(bundle: LoadedFormalEvaluatorBundle, correctness: boolean, apiSelection: boolean): void {
   const uses = generatedHarnessUsage(bundle);
-  const harness = read(bundle, 'support/corepilot_test.py');
-  if (correctness && uses.correctness && !harness.includes('COREPILOT_CORRECTNESS_ROLE')) {
+  const harness = read(bundle, 'support/phyopt_test.py');
+  if (correctness && uses.correctness && !harness.includes('PHYOPT_CORRECTNESS_ROLE')) {
     throw new Error('此测试方案的生成适配器不支持双库正确性执行；请新建或更新草稿并重新生成测试代码，确认两端 API 后再运行。');
   }
   if (correctness && uses.correctness && !apiSelection && !readValidationTestPlan(bundle.root, bundle.manifest).baseline_api.trim()) {

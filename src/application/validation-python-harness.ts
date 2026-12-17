@@ -28,8 +28,8 @@ def _json_safe_diagnostics(value):
     return value
 
 def _input_preflight_enabled(root):
-    marker = root / 'support' / 'corepilot-input-preflight-v1'
-    return marker.is_file() and marker.read_bytes() == b'COREPILOT_INPUT_PREFLIGHT_V1\\n'
+    marker = root / 'support' / 'phyopt-input-preflight-v1'
+    return marker.is_file() and marker.read_bytes() == b'PHYOPT_INPUT_PREFLIGHT_V1\\n'
 
 def _symbol_library_path(function):
     """Report the loader's owner for a symbol pointer; this does not prove it was called."""
@@ -75,21 +75,21 @@ class _Library(ctypes.CDLL):
         except AttributeError as original:
             if not isinstance(name, str) or name.startswith('_'):
                 raise
-            if '_corepilot_cpp_symbols' not in self.__dict__:
+            if '_phyopt_cpp_symbols' not in self.__dict__:
                 try:
                     exported = subprocess.run(['nm', '-D', '--defined-only', str(self._name)], text=True, capture_output=True, check=True, timeout=15)
                     symbols = sorted(set(line.split()[-1].split('@', 1)[0] for line in exported.stdout.splitlines() if line.split() and line.split()[-1].startswith('_Z')))
                     demangled = subprocess.run(['c++filt'], input='\\n'.join(symbols) + '\\n', text=True, capture_output=True, check=True, timeout=15).stdout.splitlines()
-                    self.__dict__['_corepilot_cpp_symbols'] = list(zip(symbols, demangled))
+                    self.__dict__['_phyopt_cpp_symbols'] = list(zip(symbols, demangled))
                 except (OSError, subprocess.SubprocessError) as error:
                     raise RuntimeError('Cannot resolve API ' + name + ': no C export; C++ export inspection needs nm and c++filt or an explicit C ABI adapter') from error
-            matches = [(symbol, declaration) for symbol, declaration in self.__dict__['_corepilot_cpp_symbols'] if declaration.startswith(name + '(')]
+            matches = [(symbol, declaration) for symbol, declaration in self.__dict__['_phyopt_cpp_symbols'] if declaration.startswith(name + '(')]
             if len(matches) != 1:
                 detail = 'ambiguous C++ overloads' if matches else 'no matching exported function'
                 raise RuntimeError('Cannot resolve API ' + name + ': ' + detail + '; use an explicit ABI adapter for this signature') from original
             symbol, declaration = matches[0]
             function = super().__getitem__(symbol)
-            self.__dict__.setdefault('_corepilot_api_resolutions', {})[name] = {'symbol': symbol, 'declaration': declaration}
+            self.__dict__.setdefault('_phyopt_api_resolutions', {})[name] = {'symbol': symbol, 'declaration': declaration}
             return function
 
 class TestContext:
@@ -101,7 +101,7 @@ class TestContext:
         self.input_preflight = _input_preflight
         if correctness:
             self.subject_id, artifact, threads, runtime = args
-            self.phase, self.role, self.sample_index = "sample", os.environ.get("COREPILOT_CORRECTNESS_ROLE", "EVALUATOR"), None
+            self.phase, self.role, self.sample_index = "sample", os.environ.get("PHYOPT_CORRECTNESS_ROLE", "EVALUATOR"), None
             if self.role not in ("EVALUATOR", "CANDIDATE", "BASELINE"):
                 raise ValueError("Invalid correctness role")
         else:
@@ -111,10 +111,10 @@ class TestContext:
         self.script_path = str(pathlib.Path(script_file).resolve(strict=True))
         self.runtime_root = pathlib.Path(runtime)
         self.threads = int(threads)
-        self.assets_root = pathlib.Path(os.environ["COREPILOT_TEST_ASSETS_ROOT"])
+        self.assets_root = pathlib.Path(os.environ["PHYOPT_TEST_ASSETS_ROOT"])
         self.plan = json.loads((self.assets_root / "test-plan.json").read_text())
         for role in ("CANDIDATE", "BASELINE"):
-            selected = os.environ.get("COREPILOT_" + role + "_API")
+            selected = os.environ.get("PHYOPT_" + role + "_API")
             if selected:
                 self.plan[role.lower() + "_api"] = selected
         manifest = json.loads((self.assets_root / "manifest.json").read_text())
@@ -128,9 +128,9 @@ class TestContext:
         recipe_file = self.assets_root / ("correctness/input-generation.json" if correctness else "benchmark/input-generation.json")
         recipes = json.loads(recipe_file.read_text())["inputs"] if recipe_file.is_file() else {}
         self.input_generation = recipes.get(self.input_id, "")
-        self.seed = int(os.environ["COREPILOT_TEST_SEED"])
-        self.inner_iterations = int(os.environ["COREPILOT_INNER_ITERATIONS"])
-        self.timing_scope = os.environ["COREPILOT_TIMING_SCOPE"]
+        self.seed = int(os.environ["PHYOPT_TEST_SEED"])
+        self.inner_iterations = int(os.environ["PHYOPT_INNER_ITERATIONS"])
+        self.timing_scope = os.environ["PHYOPT_TIMING_SCOPE"]
 
     @classmethod
     def for_correctness(cls, script_file):
@@ -143,7 +143,7 @@ class TestContext:
     def load_library(self):
         if self.input_preflight:
             raise RuntimeError('Input preflight cannot load the tested library')
-        _corepilot_verify_preloads()
+        _phyopt_verify_preloads()
         self._library = _Library(self.artifact_path)
         return self._library
 
@@ -158,7 +158,7 @@ class TestContext:
         return result
 
     def _store_precision_bytes(self, raw):
-        if os.environ.get('COREPILOT_PRECISION_CAPTURE_FILES') != '1':
+        if os.environ.get('PHYOPT_PRECISION_CAPTURE_FILES') != '1':
             raise RuntimeError('Large precision records require a Runner with file-backed capture support')
         digest = hashlib.sha256(raw).hexdigest()
         directory = self.runtime_root / 'precision-captures'
@@ -362,7 +362,7 @@ class TestContext:
         if self.correctness:
             raw_diagnostics = json.dumps(diagnostics, allow_nan=False, ensure_ascii=False).encode('utf-8')
             if len(raw_diagnostics) > 65536:
-                if os.environ.get('COREPILOT_PRECISION_DIAGNOSTIC_FILES') != '1':
+                if os.environ.get('PHYOPT_PRECISION_DIAGNOSTIC_FILES') != '1':
                     raise RuntimeError('Large diagnostics require a Runner with file-backed diagnostics support')
                 stored = self._store_precision_bytes(raw_diagnostics)
                 summary = {key: value for key, value in diagnostics.items()
@@ -375,10 +375,10 @@ class TestContext:
             "symbol_resolution": {"api": api, "method": "ctypes_lookup_at_emit"},
             "evaluator_binary_identity" if self.correctness else "benchmark_identity": {"sha256": self.sha256_file(self.script_path)},
             "diagnostics": diagnostics}
-        payload['api_resolutions'] = self._library.__dict__.get('_corepilot_api_resolutions', {})
+        payload['api_resolutions'] = self._library.__dict__.get('_phyopt_api_resolutions', {})
         if self.correctness and hasattr(self, '_precision_call'):
             payload['precision_call'] = self._precision_call
-        print("COREPILOT_MEASUREMENT " + json.dumps({"kind": "CORRECTNESS_CASE" if self.correctness else "PERFORMANCE_SAMPLE",
+        print("PHYOPT_MEASUREMENT " + json.dumps({"kind": "CORRECTNESS_CASE" if self.correctness else "PERFORMANCE_SAMPLE",
             "role": self.role, "subject_id": self.subject_id, "sample_index": self.sample_index, "value": value,
             "unit": None if self.correctness else "seconds", "validity": "VALID", "domain_payload": payload}, allow_nan=False))
 
@@ -388,7 +388,7 @@ def preflight_correctness_inputs(artifact, threads, runtime, selected=None):
     The correctness script must use the same hook for its actual inputs. This is
     cooperative validation of input construction, not isolation of arbitrary code.
     """
-    root = pathlib.Path(os.environ['COREPILOT_TEST_ASSETS_ROOT'])
+    root = pathlib.Path(os.environ['PHYOPT_TEST_ASSETS_ROOT'])
     hook_file = root / 'support' / 'test_inputs.py'
     if not _input_preflight_enabled(root):
         return {'schema_version': 1, 'status': 'UNSUPPORTED', 'cases': []}
@@ -437,19 +437,19 @@ def preflight_correctness_inputs(artifact, threads, runtime, selected=None):
 
 if __name__ == '__main__':
     if len(sys.argv) not in (5, 6) or sys.argv[1] != '--preflight-inputs':
-        raise SystemExit('Usage: corepilot_test.py --preflight-inputs ARTIFACT THREADS RUNTIME_ROOT [CASE_IDS_JSON]')
+        raise SystemExit('Usage: phyopt_test.py --preflight-inputs ARTIFACT THREADS RUNTIME_ROOT [CASE_IDS_JSON]')
     try:
         result = preflight_correctness_inputs(*sys.argv[2:5], json.loads(sys.argv[5]) if len(sys.argv) == 6 else None)
     except Exception:
         traceback.print_exc()
-        print('COREPILOT_INPUT_PREFLIGHT_ERROR: input preflight could not complete', file=sys.stderr)
+        print('PHYOPT_INPUT_PREFLIGHT_ERROR: input preflight could not complete', file=sys.stderr)
         raise SystemExit(1)
-    print('COREPILOT_INPUT_PREFLIGHT ' + json.dumps(result, ensure_ascii=False, allow_nan=False))
+    print('PHYOPT_INPUT_PREFLIGHT ' + json.dumps(result, ensure_ascii=False, allow_nan=False))
     if result['status'] == 'FAIL':
         for item in result['cases']:
             if item['status'] == 'FAIL':
                 print(item['traceback'], file=sys.stderr)
-        print('COREPILOT_INPUT_PREFLIGHT_ERROR: input construction failed; see structured stdout', file=sys.stderr)
+        print('PHYOPT_INPUT_PREFLIGHT_ERROR: input construction failed; see structured stdout', file=sys.stderr)
         raise SystemExit(1)
 `;
 
@@ -457,7 +457,7 @@ export function generatedTestEntrypoint(kind: 'correctness' | 'performance'): st
   return `#!/bin/sh
 set -eu
 if [ "$#" -ne ${kind === 'correctness' ? 4 : 7} ]; then printf '%s\\n' 'Invalid ${kind} arguments' >&2; exit 2; fi
-: "\${COREPILOT_TEST_ASSETS_ROOT:?Test assets directory is required}"
-exec python3 "$COREPILOT_TEST_ASSETS_ROOT/support/test-${kind}.py" "$@"
+: "\${PHYOPT_TEST_ASSETS_ROOT:?Test assets directory is required}"
+exec python3 "$PHYOPT_TEST_ASSETS_ROOT/support/test-${kind}.py" "$@"
 `;
 }

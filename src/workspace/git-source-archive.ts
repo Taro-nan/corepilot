@@ -10,9 +10,9 @@ const execute = promisify(execFile);
 
 async function withEditingTree<T>(workspace: CandidateWorkspaceState, index: 'head' | 'current',
   useTree: (tree: string, git: (args: string[]) => Promise<string>) => Promise<T>, signal?: AbortSignal): Promise<T> {
-  const temporary = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'corepilot-source-index-'));
+  const temporary = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'phyopt-source-index-'));
   const env = { ...process.env, GIT_INDEX_FILE: path.join(temporary, 'index'),
-    GIT_AUTHOR_NAME: 'CorePilot', GIT_AUTHOR_EMAIL: 'corepilot@localhost', GIT_COMMITTER_NAME: 'CorePilot', GIT_COMMITTER_EMAIL: 'corepilot@localhost',
+    GIT_AUTHOR_NAME: 'Phyopt', GIT_AUTHOR_EMAIL: 'phyopt@localhost', GIT_COMMITTER_NAME: 'Phyopt', GIT_COMMITTER_EMAIL: 'phyopt@localhost',
     GIT_AUTHOR_DATE: '2000-01-01T00:00:00Z', GIT_COMMITTER_DATE: '2000-01-01T00:00:00Z' };
   const gitOutput = async (args: string[]) => (await execute('git', ['-C', workspace.editing, ...args],
     { env, windowsHide: true, timeout: 120_000, maxBuffer: 16 * 1024 * 1024, signal })).stdout;
@@ -65,7 +65,7 @@ export async function snapshotEditingTree(workspace: CandidateWorkspaceState, si
 /** Snapshot development edits using a temporary index; neither HEAD nor the real index changes. */
 export async function snapshotEditingSource(workspace: CandidateWorkspaceState) {
   return withEditingTree(workspace, 'head', async (tree, git) => {
-    const commit = await git(['commit-tree', tree, '-p', 'HEAD', '-m', 'CorePilot development source snapshot']);
+    const commit = await git(['commit-tree', tree, '-p', 'HEAD', '-m', 'Phyopt development source snapshot']);
     return { commit, tree };
   });
 }

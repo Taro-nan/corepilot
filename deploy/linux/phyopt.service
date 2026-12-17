@@ -1,0 +1,20 @@
+[Unit]
+Description=Phyopt web workbench
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=phyopt
+Group=phyopt
+WorkingDirectory=/var/lib/phyopt
+EnvironmentFile=/etc/phyopt/phyopt.env
+ExecStart=/usr/bin/node /opt/phyopt/current/dist/entry.js web --host 127.0.0.1 --port 4317 --data-dir /var/lib/phyopt
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=90
+KillMode=mixed
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

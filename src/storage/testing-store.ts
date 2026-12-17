@@ -13,7 +13,7 @@ type RequestDecision = { state: 'NOT_FOUND' } | { state: 'CLOSED' } | { state: '
 
 export function testingRequestIdentity(requestId: string): { keyDigest: string; taskId: string } {
   if (typeof requestId !== 'string' || !requestId.trim() || requestId.length > 160) throw new ApiError(400, 'INVALID_REQUEST_ID', '请求标识应为 1 到 160 个字符。');
-  const keyDigest = createHash('sha256').update('corepilot-testing-request-v1\0').update(requestId).digest('hex');
+  const keyDigest = createHash('sha256').update('phyopt-testing-request-v1\0').update(requestId).digest('hex');
   const variant = ((Number.parseInt(keyDigest[16], 16) & 3) | 8).toString(16);
   const uuid = `${keyDigest.slice(0, 8)}-${keyDigest.slice(8, 12)}-8${keyDigest.slice(13, 16)}-${variant}${keyDigest.slice(17, 20)}-${keyDigest.slice(20, 32)}`;
   return { keyDigest, taskId: `testing:${uuid}` };

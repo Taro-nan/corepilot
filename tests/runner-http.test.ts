@@ -68,7 +68,7 @@ test('Runner serves only recorded precision files and the client verifies their 
     const observation = { kind: 'CORRECTNESS_CASE', role: 'CANDIDATE', subject_id: 'case', sample_index: null, value: 'PASS', unit: null, validity: 'VALID',
       domain_payload: { precision_call: { input_buffers: [], output_buffers: [capture] }, diagnostics: { full_record_file:
         { sha256: diagnosticDigest, file_sha256: diagnosticDigest, size: diagnosticBytes.length, format: 'json-utf8' } } } };
-    const run = plan(item.root, 'capture:recorded', `console.log(${JSON.stringify('COREPILOT_MEASUREMENT ' + JSON.stringify(observation))})`, { measurements: true });
+    const run = plan(item.root, 'capture:recorded', `console.log(${JSON.stringify('PHYOPT_MEASUREMENT ' + JSON.stringify(observation))})`, { measurements: true });
     run.output_directory = path.join(runRoot, 'logs'); run.experiment.declared_context = { classification: 'INDEPENDENT_TEST' };
     const capabilities = (await item.client.probe()).health.capabilities;
     assert.equal(capabilities?.precision_capture_files_v1, 1);
@@ -94,12 +94,12 @@ test('Runner executes both real fixture libraries through the generated adapter'
   try {
     const root = item.root, support = path.join(root, 'support');
     fs.mkdirSync(support); fs.mkdirSync(path.join(root, 'correctness'));
-    fs.writeFileSync(path.join(support, 'corepilot_test.py'), VALIDATION_PYTHON_HARNESS);
+    fs.writeFileSync(path.join(support, 'phyopt_test.py'), VALIDATION_PYTHON_HARNESS);
     fs.writeFileSync(path.join(root, 'test-plan.json'), JSON.stringify({ candidate_api: 'unused', baseline_api: 'unused' }));
     fs.writeFileSync(path.join(root, 'manifest.json'), JSON.stringify({ correctness: { tolerance: {} } }));
     fs.writeFileSync(path.join(root, 'correctness', 'cases.json'), JSON.stringify({ cases: [{ case_id: 'fixed', parameters: { n: 4 } }] }));
     const script = path.join(support, 'test.py');
-    fs.writeFileSync(script, `import os\nfrom corepilot_test import TestContext\nc=TestContext.for_correctness(__file__)\nl=c.load_library()\na=c.plan['baseline_api'] if c.role=='BASELINE' else c.plan['candidate_api']\nv=l[a]()\nc.emit_correctness(v==9, {'actual':v,'pid':os.getpid()})\n`);
+    fs.writeFileSync(script, `import os\nfrom phyopt_test import TestContext\nc=TestContext.for_correctness(__file__)\nl=c.load_library()\na=c.plan['baseline_api'] if c.role=='BASELINE' else c.plan['candidate_api']\nv=l[a]()\nc.emit_correctness(v==9, {'actual':v,'pid':os.getpid()})\n`);
     const run = plan(root, 'independent:loaded-pair', '');
     run.experiment.declared_context = { classification: 'INDEPENDENT_TEST' };
     run.steps = (['CANDIDATE', 'BASELINE'] as const).map((role, index) => {
@@ -110,8 +110,8 @@ test('Runner executes both real fixture libraries through the generated adapter'
       assert.equal(compiled.status, 0, compiled.stderr);
       return { step: 'CORRECTNESS' as const, independent_correctness: true as const,
         command: { executable: python, args: [script, 'fixed', artifact, '1', root], cwd: root, timeout_ms: 5000,
-          environment: { COREPILOT_TEST_ASSETS_ROOT: root, COREPILOT_TEST_SEED: '5', COREPILOT_INNER_ITERATIONS: '1', COREPILOT_TIMING_SCOPE: 'kernel',
-            COREPILOT_CORRECTNESS_ROLE: role, COREPILOT_CANDIDATE_API: 'candidate_symbol', COREPILOT_BASELINE_API: 'other_symbol' } },
+          environment: { PHYOPT_TEST_ASSETS_ROOT: root, PHYOPT_TEST_SEED: '5', PHYOPT_INNER_ITERATIONS: '1', PHYOPT_TIMING_SCOPE: 'kernel',
+            PHYOPT_CORRECTNESS_ROLE: role, PHYOPT_CANDIDATE_API: 'candidate_symbol', PHYOPT_BASELINE_API: 'other_symbol' } },
         formal_context: { phase: 'CORRECTNESS_CASE' as const, subject_id: 'fixed', role, iteration_index: null, parameters: { n: 4 },
           artifact: { artifact_id: role, path: artifact, sha256: createHash('sha256').update(fs.readFileSync(artifact)).digest('hex') }, resources: { threads: 1, cpu_set: '0', numa_node: 0 } } };
     });
@@ -131,7 +131,7 @@ test('Runner executes both real fixture libraries through the generated adapter'
 });
 
 for (const affected of ['CANDIDATE', 'BASELINE'] as const) test(`SIGILL on ${affected} preserves healthy cases and stops later commands for the affected side`, async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-sigill-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-sigill-'));
   const store = new SqliteRunnerStore(path.join(root, 'runner.sqlite'));
   const executor = new ExperimentExecutor(store, { workspaceRoot: root, resourceEnforcement: 'REQUIRED',
     formalResourceCommandRunner: async (command, resources) => {
@@ -145,7 +145,7 @@ for (const affected of ['CANDIDATE', 'BASELINE'] as const) test(`SIGILL on ${aff
       return { result: { command: command.executable, args: command.args, cwd: root, timeout_ms: 1000,
         start_time: '', end_time: '', duration_ms: 1, ok: !crashed, timed_out: false, cancelled: false,
         // The crashed command even printed a plausible measurement.
-        stdout: 'COREPILOT_MEASUREMENT ' + JSON.stringify(observation), stderr: '',
+        stdout: 'PHYOPT_MEASUREMENT ' + JSON.stringify(observation), stderr: '',
         exit_code: !crashed ? 0 : affected === 'BASELINE' ? 132 : null,
         ...(crashed && affected === 'CANDIDATE' ? { signal: 'SIGILL' } : {}) }, resourceContext };
     } });
@@ -192,7 +192,7 @@ test('independent correctness retains both roles after a reported FAIL and skips
         domain_payload: { parameters: { n: 3 }, artifact_identity: { sha256: digest, input_path: artifact, resolved_symbol_path: artifact },
           evaluator_binary_identity: { sha256: 'a'.repeat(64) }, diagnostics: { output: index ? 9 : 7 } } };
       return { step: 'CORRECTNESS' as const, independent_correctness: true as const,
-        command: { executable: process.execPath, args: ['-e', `console.log(${JSON.stringify('COREPILOT_MEASUREMENT ' + JSON.stringify(observation))});${index ? '' : 'process.exit(1)'}`], cwd: item.root, environment: {}, timeout_ms: 5000 },
+        command: { executable: process.execPath, args: ['-e', `console.log(${JSON.stringify('PHYOPT_MEASUREMENT ' + JSON.stringify(observation))});${index ? '' : 'process.exit(1)'}`], cwd: item.root, environment: {}, timeout_ms: 5000 },
         formal_context: { phase: 'CORRECTNESS_CASE' as const, subject_id: 'case', role, iteration_index: null, parameters: { n: 3 },
           artifact: { artifact_id: role, path: artifact, sha256: digest }, resources: { threads: 1, cpu_set: '0', numa_node: 0 } } };
     });
@@ -219,7 +219,7 @@ test('unchanged correctness code executes known-bad implementations; valid FAIL 
     fs.writeFileSync(script, `const fs=require('fs'),crypto=require('crypto');const artifact=process.argv[2];
 const values=Array.from({length:17},(_,i)=>i+1), result=require(artifact)(values);
 const passed=result.length===values.length && result.every((x,i)=>x===values[i]*2);
-console.log('COREPILOT_MEASUREMENT '+JSON.stringify({kind:'CORRECTNESS_CASE',role:'EVALUATOR',subject_id:'tail17',sample_index:null,value:passed?'PASS':'FAIL',unit:null,validity:'VALID',domain_payload:{parameters:{length:17},artifact_identity:{sha256:crypto.createHash('sha256').update(fs.readFileSync(artifact)).digest('hex'),input_path:artifact,resolved_symbol_path:artifact},evaluator_binary_identity:{sha256:'${'c'.repeat(64)}'}}}));`);
+console.log('PHYOPT_MEASUREMENT '+JSON.stringify({kind:'CORRECTNESS_CASE',role:'EVALUATOR',subject_id:'tail17',sample_index:null,value:passed?'PASS':'FAIL',unit:null,validity:'VALID',domain_payload:{parameters:{length:17},artifact_identity:{sha256:crypto.createHash('sha256').update(fs.readFileSync(artifact)).digest('hex'),input_path:artifact,resolved_symbol_path:artifact},evaluator_binary_identity:{sha256:'${'c'.repeat(64)}'}}}));`);
     for (const [id, artifact, expected] of [['correct', good, 'MISSED'], ['fault', bad, 'DETECTED']] as const) {
       const run = plan(item.root, `sensitivity:${id}`, '');
       run.steps[0] = { step: 'CORRECTNESS', command: { executable: process.execPath, args: [script, artifact], cwd: item.root, environment: {}, timeout_ms: 5000 },
@@ -260,7 +260,7 @@ console.log('COREPILOT_MEASUREMENT '+JSON.stringify({kind:'CORRECTNESS_CASE',rol
       assert.equal((await item.client.getMeasurements(lateCrash.experiment.experiment_id)).measurements.length, 0);
       const commands = (await item.client.getCommandExecutions(lateCrash.experiment.experiment_id)).command_executions;
       assert.equal(commands[0].exit_code, code);
-      assert.match(commands[0].stdout, /COREPILOT_MEASUREMENT/);
+      assert.match(commands[0].stdout, /PHYOPT_MEASUREMENT/);
     }
     fs.writeFileSync(script, `${source}\nprocess.stdout.write('x'.repeat(2200000));`);
     const truncated = structuredClone(crash);
@@ -313,7 +313,7 @@ test('Runner RPC stages pinned source bytes and exports live logs plus new build
 });
 
 test('Git archive exports committed long paths without a Control checkout or index mutation', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-archive-long-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-archive-long-'));
   try {
     execFileSync('git', ['init', '--initial-branch=main', root], { windowsHide: true });
     const git = (...args: string[]) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', windowsHide: true }).trim();
@@ -338,7 +338,7 @@ test('SSH transport preserves bash -lc scripts as one quoted remote argv', () =>
 });
 
 test('unqualified development comparisons enforce declared resources and reject changed workload parameters', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-controlled-draft-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-controlled-draft-'));
   const artifact = path.join(root, 'artifact.so'); fs.writeFileSync(artifact, 'fixture artifact');
   const digest = createHash('sha256').update(fs.readFileSync(artifact)).digest('hex');
   let enforced = 0;
@@ -362,7 +362,7 @@ test('unqualified development comparisons enforce declared resources and reject 
       const id = `draft-parameters-${length}`;
       const observation = { kind: 'PERFORMANCE_SAMPLE', role: 'BASELINE', subject_id: 'length-64', sample_index: 0, value: 0.1, unit: 'seconds', validity: 'VALID',
         domain_payload: { parameters: { length }, artifact_identity: { sha256: digest, input_path: artifact, resolved_symbol_path: artifact }, benchmark_identity: { sha256: 'a'.repeat(64) } } };
-      const execution = plan(root, id, `console.log(${JSON.stringify('COREPILOT_MEASUREMENT ' + JSON.stringify(observation))})`, { measurements: true });
+      const execution = plan(root, id, `console.log(${JSON.stringify('PHYOPT_MEASUREMENT ' + JSON.stringify(observation))})`, { measurements: true });
       execution.steps[0].step = 'PERFORMANCE';
       execution.steps[0].formal_context = { phase: 'PERFORMANCE_SAMPLE', subject_id: 'length-64', role: 'BASELINE', iteration_index: 0,
         parameters: { length: 64, threads: 2 }, artifact: { artifact_id: 'baseline', path: artifact, sha256: digest }, resources: { threads: 2, cpu_set: '2-3', numa_node: 1 } };
@@ -397,7 +397,7 @@ interface Harness {
 }
 
 async function harness(existing?: { root: string; dbPath: string }, requireResources = false): Promise<Harness> {
-  const root = existing?.root ?? fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-runner-'));
+  const root = existing?.root ?? fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-runner-'));
   const dbPath = existing?.dbPath ?? path.join(root, 'runner.sqlite');
   const server = await startRunnerHttpServer({
     host: '127.0.0.1',
@@ -484,7 +484,7 @@ test('Runner owns one durable FIFO lane across builds and measurements, queued c
 });
 
 test('separate Runner databases coordinate a shared machine lane and preserve unknown ownership', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-shared-machine-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-shared-machine-'));
   const common = { host: '127.0.0.1', port: 0, token: TOKEN, workspaceRoot: root, machineCoordinatorPath: path.join(root, 'machine.sqlite') };
   const first = await startRunnerHttpServer({ ...common, dbPath: path.join(root, 'runner-a.sqlite') });
   const second = await startRunnerHttpServer({ ...common, dbPath: path.join(root, 'runner-b.sqlite') });
@@ -523,7 +523,7 @@ test('separate Runner databases coordinate a shared machine lane and preserve un
 });
 
 test('a crash after shared lane acquisition preserves the pending job as unknown until confirmation', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-machine-recovery-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-machine-recovery-'));
   const dbPath = path.join(root, 'runner.sqlite'), machinePath = path.join(root, 'machine.sqlite');
   const store = new SqliteRunnerStore(dbPath); store.init();
   const pending = plan(root, 'machine:interrupted', "console.log('must not run')");
@@ -545,7 +545,7 @@ test('a crash after shared lane acquisition preserves the pending job as unknown
 });
 
 test('a configured Runner cannot restart without its original coordinator database identity', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-machine-binding-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-machine-binding-'));
   const dbPath = path.join(root, 'runner.sqlite'), machinePath = path.join(root, 'machine.sqlite');
   const common = { host: '127.0.0.1', port: 0, token: TOKEN, workspaceRoot: root, dbPath };
   let server = await startRunnerHttpServer({ ...common, machineCoordinatorPath: machinePath });
@@ -562,7 +562,7 @@ test('a configured Runner cannot restart without its original coordinator databa
 });
 
 test('a terminal job with a stale machine claim requires an audited human stop confirmation', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-machine-terminal-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-machine-terminal-'));
   const dbPath = path.join(root, 'runner.sqlite'), machinePath = path.join(root, 'machine.sqlite');
   const store = new SqliteRunnerStore(dbPath); store.init();
   const saved = plan(root, 'machine:completed-stale', "console.log('already completed')");
@@ -593,7 +593,7 @@ test('a terminal job with a stale machine claim requires an audited human stop c
 });
 
 test('loss of the shared claim during a command preserves facts and blocks the local queue', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-machine-claim-loss-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-machine-claim-loss-'));
   const machinePath = path.join(root, 'machine.sqlite'), marker = path.join(root, 'started');
   const server = await startRunnerHttpServer({ host: '127.0.0.1', port: 0, token: TOKEN, workspaceRoot: root,
     dbPath: path.join(root, 'runner.sqlite'), machineCoordinatorPath: machinePath });
@@ -642,7 +642,7 @@ test('a second live Runner cannot take over the same database or rewrite its run
 });
 
 test('Runner ownership blocks another process and permits recovery only after its owner exits', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-runner-owner-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-runner-owner-'));
   const dbPath = path.join(root, 'runner.sqlite');
   const child = spawn(process.execPath, ['--import', 'tsx', path.resolve('tests/runner-owner-worker.ts'), root],
     { cwd: process.cwd(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -676,7 +676,7 @@ test('Runner ownership blocks another process and permits recovery only after it
 });
 
 test('simultaneous Runner processes cannot both acquire the same database', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-runner-owner-race-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-runner-owner-race-'));
   const store = new SqliteRunnerStore(path.join(root, 'runner.sqlite')); store.init(); store.close();
   const children = [0, 1].map(() => spawn(process.execPath, ['--import', 'tsx', path.resolve('tests/runner-owner-worker.ts'), root],
     { cwd: process.cwd(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }));
@@ -707,7 +707,7 @@ test('Runner refuses an unverified owner without clearing or rewriting its datab
   if (process.platform === 'linux') { try { pidNamespace = fs.readlinkSync('/proc/self/ns/pid'); } catch { /* explicitly unknown */ } }
   const missingToken = JSON.stringify({ version: 1, pid: 2147483647, hostname: os.hostname(), platform: process.platform, pid_namespace: pidNamespace });
   for (const owner of ['{broken', JSON.stringify({ version: 1, token: 'old', pid: 1, hostname: 'another-host-for-test', platform: process.platform }), missingToken]) {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-unknown-owner-'));
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-unknown-owner-'));
     const dbPath = path.join(root, 'runner.sqlite');
     const store = new SqliteRunnerStore(dbPath); store.init(); store.close();
     const db = new DatabaseSync(dbPath);
@@ -729,7 +729,7 @@ test('Runner refuses an unverified owner without clearing or rewriting its datab
 });
 
 for (const priorStatus of ['RUNNING', 'UNKNOWN'] as const) test(`${priorStatus} process ownership blocks recovered pending work until an explicit stopped receipt, without rewriting historical failure`, async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-queue-restart-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-queue-restart-'));
   const dbPath = path.join(root, 'runner.sqlite');
   const store = new SqliteRunnerStore(dbPath); store.init();
   const unknown = plan(root, 'queue:unknown', "console.log('never replay')");
@@ -752,7 +752,7 @@ for (const priorStatus of ['RUNNING', 'UNKNOWN'] as const) test(`${priorStatus} 
 });
 
 test('acquired pending work becomes UNKNOWN on restart and blocks the queue until stopped confirmation', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-queue-acquired-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-queue-acquired-'));
   const dbPath = path.join(root, 'runner.sqlite');
   const store = new SqliteRunnerStore(dbPath); store.init();
   const acquired = plan(root, 'queue:acquired-before-start', "console.log('must not replay')");
@@ -785,7 +785,7 @@ test('acquired pending work becomes UNKNOWN on restart and blocks the queue unti
 });
 
 for (const preflightFails of [false, true]) test(`pending cancellation survives asynchronous candidate preflight ${preflightFails ? 'failure' : 'success'}`, async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-cancel-preflight-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-cancel-preflight-'));
   const store = new SqliteRunnerStore(path.join(root, 'runner.sqlite'));
   const executor = new ExperimentExecutor(store, { workspaceRoot: root });
   let release!: () => void;
@@ -824,7 +824,7 @@ for (const preflightFails of [false, true]) test(`pending cancellation survives 
 });
 
 test('shutdown during asynchronous preflight retains UNKNOWN ownership until explicit reconciliation', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-shutdown-preflight-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-shutdown-preflight-'));
   const store = new SqliteRunnerStore(path.join(root, 'runner.sqlite'));
   const executor = new ExperimentExecutor(store, { workspaceRoot: root });
   let release!: () => void;
@@ -892,7 +892,7 @@ test('POST returns while the command is RUNNING, then retains command output and
     "const fs=require('node:fs')",
     `const release=${JSON.stringify(release)}`,
     "console.log('command-started')",
-    "const timer=setInterval(()=>{if(fs.existsSync(release)){clearInterval(timer);console.log('COREPILOT_MEASUREMENT '+JSON.stringify(" + JSON.stringify(measurement) + "));console.error('retained-stderr')}},20)",
+    "const timer=setInterval(()=>{if(fs.existsSync(release)){clearInterval(timer);console.log('PHYOPT_MEASUREMENT '+JSON.stringify(" + JSON.stringify(measurement) + "));console.error('retained-stderr')}},20)",
   ].join(';');
   try {
     const submitted = await item.client.submitExperiment(plan(item.root, 'experiment:async', script, { measurements: true }));
@@ -913,7 +913,7 @@ test('POST returns while the command is RUNNING, then retains command output and
     const commands = await item.client.getCommandExecutions(submitted.experiment_id);
     assert.equal(commands.command_executions.length, 1);
     assert.match(commands.command_executions[0].stdout, /command-started/);
-    assert.match(commands.command_executions[0].stdout, /COREPILOT_MEASUREMENT/);
+    assert.match(commands.command_executions[0].stdout, /PHYOPT_MEASUREMENT/);
     assert.match(commands.command_executions[0].stderr, /retained-stderr/);
     assert.equal(commands.command_executions[0].exit_code, 0);
 

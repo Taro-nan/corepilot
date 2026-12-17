@@ -1,21 +1,21 @@
+import { loginAsRoot } from './auth-fixture.js';
 import { test, expect, type Page } from '@playwright/test';
 import { startWebFixture } from '../../tests/web-fixture.js';
 import { seedBlockedValidation } from '../../tests/validation-recovery-fixture.js';
 import { PiOptimizationSession } from '../../src/agent/pi-optimization-session.js';
-import { COREPILOT_PI_PROVIDER_ID, createPiModels } from '../../src/model/pi-provider.js';
+import { PHYOPT_PI_PROVIDER_ID, createPiModels } from '../../src/model/pi-provider.js';
 import { loadOptimizationConfig } from '../../src/config/optimization-config.js';
 
-async function login(page: Page, url: string, token: string) {
+async function login(page: Page, url: string) {
   await page.goto(url);
-  await page.getByLabel('管理员访问凭据').fill(token);
-  await page.getByRole('button', { name: '进入工作台' }).click();
+  await loginAsRoot(page);
 }
 
 test('verified task without a Package shows the same source authorization in preflight and intake', async ({ page }) => {
   const f = await startWebFixture();
   try {
     f.projects.add({ name: '显式源码授权', repository_root: f.repo, config_path: f.configPath, source_branch: 'main' });
-    await login(page, f.url, f.token);
+    await login(page, f.url);
     await page.getByRole('button', { name: '创建优化任务', exact: true }).click();
     const dialog = page.getByRole('dialog', { name: '创建优化任务' });
     await dialog.getByRole('radio', { name: /优化并自动验证/ }).check();
@@ -39,7 +39,7 @@ test('a Package keeps its own scope and does not ask for a second authorization'
     f.projects.saveConfig(project.project_id, { ...f.projects.config(project.project_id),
       validation: { library_package: { package_id: 'ftblas', package_version: '1.0.0', target_id: 'sgemv-n' }, baseline_artifact: '/fixture/baseline.so' },
       runner: { mode: 'rpc', endpoint: 'http://127.0.0.1:4327', token: 'fixture-token' } });
-    await login(page, f.url, f.token);
+    await login(page, f.url);
     await page.getByRole('button', { name: '创建优化任务', exact: true }).click();
     const dialog = page.getByRole('dialog', { name: '创建优化任务' });
     await dialog.getByRole('radio', { name: /优化并自动验证/ }).check();
@@ -56,7 +56,7 @@ test('historical verified session asks for continuation scope before editing', a
     const old = f.service.get(seeded.workflowId)!;
     old.status = 'INTERRUPTED'; old.candidate_evaluation_feedback = null;
     f.store.saveOptimizationWorkflowJson(old.workflow_id, JSON.stringify(old));
-    await login(page, f.url, f.token);
+    await login(page, f.url);
     await page.getByRole('button', { name: '优化任务', exact: true }).click();
     await page.getByRole('row').filter({ hasText: 'kernel' }).click();
     await expect(page.getByText('历史任务未记录修改授权')).toBeVisible();
@@ -81,10 +81,10 @@ test('historical unresolved experiment can be checked without source authorizati
     const model = loadOptimizationConfig(f.configPath).config.model;
     const models = createPiModels({ endpoint: model.endpoint, modelId: model.model_id, apiKey: model.api_key! });
     const session = await PiOptimizationSession.open({ id: old.agent_session!.id, directory: old.agent_session!.directory,
-      models, model: models.getModel(COREPILOT_PI_PROVIDER_ID, model.model_id)!, systemPrompt: 'Browser recovery fixture.' });
+      models, model: models.getModel(PHYOPT_PI_PROVIDER_ID, model.model_id)!, systemPrompt: 'Browser recovery fixture.' });
     await session.checkpoint({ ...seeded.saved, phase: 'VALIDATION', activeExperimentId: running.experiment_id,
       pendingDecision: null, evaluationFeedback: null }); await session.close();
-    await login(page, f.url, f.token);
+    await login(page, f.url);
     await page.getByRole('button', { name: '优化任务', exact: true }).click();
     await page.getByRole('row').filter({ hasText: 'kernel' }).click();
     await page.getByRole('button', { name: '核对原实验', exact: true }).click();

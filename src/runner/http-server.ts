@@ -15,7 +15,7 @@ import { stageRunnerSourceArchive } from './source-archive.js';
 import { stagePrecisionLibraryContent } from './precision-library-staging.js';
 
 const MAX_BODY_BYTES = 1024 * 1024;
-export const COREPILOT_RUNNER_VERSION = '0.4.0';
+export const PHYOPT_RUNNER_VERSION = '0.4.0';
 
 export interface RunnerHttpServerOptions {
   toolchainProbe?: () => Promise<RunnerToolchain>;
@@ -130,7 +130,7 @@ async function handle(
     const response: RunnerHealth = {
       runner_id: executor.runnerId,
       store_instance_id: storeInstanceId,
-      version: COREPILOT_RUNNER_VERSION,
+      version: PHYOPT_RUNNER_VERSION,
       protocol_version: RUNNER_PROTOCOL_VERSION,
       status: 'READY',
       resource_enforcement: executor.resourceEnforcementMode,

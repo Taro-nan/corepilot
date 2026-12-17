@@ -5,6 +5,7 @@ import path from 'node:path';
 import { loadOptimizationConfig } from '../src/config/optimization-config.js';
 import type { PrecisionGenerationSelection } from '../src/contracts/precision-agent.js';
 import { startWebFixture, type ValidationFixtureRequest } from './web-fixture.js';
+import { addFixtureMachine } from './helpers/machine-fixture.js';
 
 test('fixed-plan code generation receives the actual definition and can submit in one model request', async () => {
   let codeCalls = 0;
@@ -18,10 +19,10 @@ test('fixed-plan code generation receives the actual definition and can submit i
     assert.ok(prompt.correctness_plan_to_implement.cases.length);
     assert.match(JSON.stringify(body.messages), /do not repeatedly search a missing file/);
     return { name: 'submit_validation_draft', args: { status: 'ready', supporting_files: [
-      { path: 'support/corepilot-input-preflight-v1', content: 'COREPILOT_INPUT_PREFLIGHT_V1\n' },
+      { path: 'support/phyopt-input-preflight-v1', content: 'PHYOPT_INPUT_PREFLIGHT_V1\n' },
       { path: 'support/test_inputs.py', content: 'def build_inputs(ctx):\n    return {}\n' },
       { path: 'support/test-correctness.py', content: [
-        'import ctypes', 'from corepilot_test import TestContext', 'from test_inputs import build_inputs',
+        'import ctypes', 'from phyopt_test import TestContext', 'from test_inputs import build_inputs',
         'ctx = TestContext.for_correctness(__file__)', 'inputs = ctx.build_inputs(build_inputs)',
         'lib = ctx.load_library()', 'api = ctx.plan["baseline_api" if ctx.role == "BASELINE" else "candidate_api"]',
         'function = lib[api]', 'function.argtypes = []', 'function.restype = ctypes.c_int',
@@ -100,10 +101,10 @@ test('fixed CODE starts from saved files, handles bounded protocol lookups and r
     const cases = Array.from({ length: 17 }, (_, index) => ({ case_id: `case-${index}`, parameters: { size: index + 1 }, threads: 1,
       input_generation: `Use deterministic fixture input ${index}.` }));
     const files = [
-      { path: 'support/corepilot-input-preflight-v1', content: 'COREPILOT_INPUT_PREFLIGHT_V1\n' },
+      { path: 'support/phyopt-input-preflight-v1', content: 'PHYOPT_INPUT_PREFLIGHT_V1\n' },
       { path: 'support/test_inputs.py', content: 'def build_inputs(ctx):\n    return {}  # EXISTING_BUILDER_MARKER\n' },
-      { path: 'support/test-correctness.py', content: 'from corepilot_test import TestContext\nfrom test_inputs import build_inputs\nctx = TestContext.for_correctness(__file__)\ninputs = ctx.build_inputs(build_inputs)\nlib = ctx.load_library()\nctx.emit_correctness(lib.kernel() == 2)\n' },
-      { path: 'support/corepilot_test.py', content: '# saved older helper\n' },
+      { path: 'support/test-correctness.py', content: 'from phyopt_test import TestContext\nfrom test_inputs import build_inputs\nctx = TestContext.for_correctness(__file__)\ninputs = ctx.build_inputs(build_inputs)\nlib = ctx.load_library()\nctx.emit_correctness(lib.kernel() == 2)\n' },
+      { path: 'support/phyopt_test.py', content: '# saved older helper\n' },
     ];
     service.save(project, pkg.package_id, pkg.version, target, { ...ready, source: 'edited', expected_digest: ready.evaluator_digest,
       cases, supporting_files: files, test_plan: { ...ready.test_plan, baseline_api: 'older_symbol' } });
@@ -116,8 +117,7 @@ test('fixed CODE starts from saved files, handles bounded protocol lookups and r
     f.precisionAgent.confirmMapping(project.project_id, mapping.mapping_id);
     const selection: PrecisionGenerationSelection = { inventory_id: inventory.inventory_id, mapping_id: mapping.mapping_id,
       asset_ids: [asset.asset_id], baseline_asset_ids: [asset.asset_id] };
-    const machine = f.projects.machines.save({ name: 'reuse target', runner: { mode: 'rpc', endpoint: 'http://127.0.0.1:9', token: 'fixture-token' },
-      target: { ssh_alias: 'fixture', workspace_root: '/tmp/fixture' } });
+    const machine = addFixtureMachine(f.store, { name: 'reuse target', runner: { endpoint: 'http://127.0.0.1:9', token: 'fixture-token' } });
     f.projects.bindMachine(project.project_id, machine.machine_id);
     const config = loadOptimizationConfig(f.configPath).config;
     const plan = await service.startGeneration(project, config, pkg.package_id, pkg.version, target,
@@ -194,8 +194,7 @@ test('copying a related helper as the first edit is checkpointed and resumed', {
     f.precisionAgent.confirmMapping(project.project_id, mapping.mapping_id);
     const selection: PrecisionGenerationSelection = { inventory_id: inventory.inventory_id, mapping_id: mapping.mapping_id,
       asset_ids: [asset.asset_id], baseline_asset_ids: [asset.asset_id] };
-    const machine = f.projects.machines.save({ name: 'helper target', runner: { mode: 'rpc', endpoint: 'http://127.0.0.1:9', token: 'fixture-token' },
-      target: { ssh_alias: 'fixture', workspace_root: '/tmp/fixture' } });
+    const machine = addFixtureMachine(f.store, { name: 'helper target', runner: { endpoint: 'http://127.0.0.1:9', token: 'fixture-token' } });
     f.projects.bindMachine(project.project_id, machine.machine_id);
     const config = loadOptimizationConfig(f.configPath).config;
     const plan = await service.startGeneration(project, config, pkg.package_id, pkg.version, target,

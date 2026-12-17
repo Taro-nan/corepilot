@@ -7,7 +7,7 @@ export interface FrozenEvidenceArtifactIdentity {
   archive_sha256: string;
   manifest_path: string;
   /** Absent on historical archives whose format was recorded externally. */
-  archive_format?: 'COREPILOT_EVIDENCE_JSON_GZIP_V1';
+  archive_format?: 'PHYOPT_EVIDENCE_JSON_GZIP_V1';
 }
 
 /** A frozen snapshot of the exact evidence offered for human review. */

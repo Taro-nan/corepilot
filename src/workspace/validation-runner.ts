@@ -566,7 +566,7 @@ export async function stageRemoteCandidate(input: {
   signal?: AbortSignal;
 }): Promise<RemoteValidationSession> {
   input.signal?.throwIfAborted();
-  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-source-'));
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-source-'));
   const archive = path.join(tempRoot, 'candidate.tar');
   try {
     const exported = exportCandidateSourceArchive(input.workspace, archive);
@@ -607,7 +607,7 @@ export async function stageRemoteEvaluator(input: {
   if (!remoteWorkspace.startsWith('/')) throw new Error('remote evaluator workspace must be absolute');
   if (!input.transport.uploadFile) throw new Error('validation transport does not support evaluator upload');
 
-  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-evaluator-'));
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-evaluator-'));
   const archive = path.join(tempRoot, 'evaluator.tar');
   try {
     const packed = spawnSync('tar', ['-cf', archive, '-C', evaluatorRoot, '.'], { encoding: 'utf8', windowsHide: true });

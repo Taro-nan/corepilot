@@ -67,9 +67,9 @@ export function isolateCmakeBuildCommand(command: string, cwd = '.'): string {
       const relative = literalPath(argument.raw);
       if (!relative) continue;
       if (kind === '-S') {
-        if (relative === '.' && /^\.(?:\/)?$/.test(cwd)) add(argument, '"$COREPILOT_SOURCE_ROOT"');
+        if (relative === '.' && /^\.(?:\/)?$/.test(cwd)) add(argument, '"$PHYOPT_SOURCE_ROOT"');
       } else {
-        if (!directories.has(relative)) directories.set(relative, directories.size === 0 ? '"$COREPILOT_BUILD_ROOT"' : `"$COREPILOT_BUILD_ROOT/tree-${directories.size + 1}"`);
+        if (!directories.has(relative)) directories.set(relative, directories.size === 0 ? '"$PHYOPT_BUILD_ROOT"' : `"$PHYOPT_BUILD_ROOT/tree-${directories.size + 1}"`);
         add(argument, directories.get(relative)!);
       }
     }
@@ -98,7 +98,7 @@ function configuresRunnerRoot(commands: ShellWord[][]): boolean {
     if (!word.raw.startsWith('-B')) return false;
     const raw = word.raw === '-B' ? words[i + 1]?.raw : word.raw.slice(2);
     const value = raw?.replace(/^"(.*)"$/, '$1').replace(/\/+$/, '');
-    return value === '$COREPILOT_BUILD_ROOT' || value === '${COREPILOT_BUILD_ROOT}';
+    return value === '$PHYOPT_BUILD_ROOT' || value === '${PHYOPT_BUILD_ROOT}';
   }));
 }
 
@@ -126,7 +126,7 @@ export function unrelocatedCmakePath(build: OptimizationConfig['build'], artifac
     for (const word of words.slice(1)) {
       const relative = literalPath(word.raw);
       if (relative && (isolatedCmakeArtifact(build, `${build.cwd}/${relative}/__path_check__`) !== null ||
-          explicitRoot && /^\.corepilot-build(?:\/|$)/.test(relative))) {
+          explicitRoot && /^\.phyopt-build(?:\/|$)/.test(relative))) {
         if (executable !== 'rm') return relative;
         cleanup ??= relative;
       }

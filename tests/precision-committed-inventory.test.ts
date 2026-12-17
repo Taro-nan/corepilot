@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { PrecisionInventory } from '../src/contracts/precision-agent.js';
 import { startWebFixture } from './web-fixture.js';
+import { addFixtureMachine } from './helpers/machine-fixture.js';
 
 test('precision inventory scans the selected commit, ignores dirty checkout and preserves mappings and snapshots', async () => {
   const f = await startWebFixture();
@@ -20,7 +21,7 @@ test('precision inventory scans the selected commit, ignores dirty checkout and 
     fs.writeFileSync(header, 'int dirty_only(void);\n');
     fs.writeFileSync(path.join(f.repo, 'untracked.h'), 'int untracked_only(void);\n');
     const beforeStatus = f.git('status', '--porcelain');
-    const machine = f.projects.machines.save({ name: 'offline fixture', runner: { mode: 'rpc', endpoint: 'http://127.0.0.1:9', token: 'fixture' }, target: { ssh_alias: 'fixture', workspace_root: '/tmp/fixture' } });
+    const machine = addFixtureMachine(f.store, { name: 'offline fixture', runner: { endpoint: 'http://127.0.0.1:9', token: 'fixture' } });
     const config = JSON.parse(fs.readFileSync(f.configPath, 'utf8'));
     config.runner = { mode: 'rpc', machine_id: machine.machine_id };
     fs.writeFileSync(f.configPath, JSON.stringify(config));

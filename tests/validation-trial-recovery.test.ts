@@ -31,7 +31,7 @@ for (const [purpose, maskedStatus] of [['BASELINE_BUILD', 503], ['VALIDATION_DRA
     const submittedIds: string[] = [];
     const proxy = http.createServer((req, res) => {
       const url = new URL(req.url ?? '/', 'http://proxy');
-      const route = url.pathname.replace(/^\/_corepilot\/runner-stores\/[^/]+/, '');
+      const route = url.pathname.replace(/^\/_phyopt\/runner-stores\/[^/]+/, '');
       if (guardUnavailable && route !== url.pathname) {
         req.resume(); res.writeHead(404, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ error: { code: 'NOT_FOUND', message: 'fixture proxy does not route guard' } })); return;

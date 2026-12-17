@@ -14,7 +14,7 @@ export function previewTestingPlan(catalog: LibraryPackageLoader, ref: TestingPl
     const filename = path.join(bundle.root, relative);
     if (!fs.existsSync(filename)) { issues.push(`缺少测试文件：${relative}`); return false; }
     const source = fs.readFileSync(filename, 'utf8');
-    if (!source.trim() || /DRAFT evaluator is not executable|COREPILOT_TODO|REVIEW_REQUIRED|NO_TRUSTED_ORACLE/.test(source)) {
+    if (!source.trim() || /DRAFT evaluator is not executable|PHYOPT_TODO|REVIEW_REQUIRED|NO_TRUSTED_ORACLE/.test(source)) {
       issues.push(`测试代码尚待完成：${relative}`); return false;
     }
     return true;

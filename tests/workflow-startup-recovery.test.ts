@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { TaskHost } from '../src/core/task-host.js';
 import { OptimizationRuntime } from '../src/core/optimization-runtime.js';
+import { TEST_ACCESS_TOKEN, testAuthorization, fixtureAccountService } from './auth-fixture.js';
 import { createHttpServer } from '../src/http/server.js';
 import { SqliteTaskStore } from '../src/storage/sqlite-task-store.js';
 import { OptimizationWorkflowService } from '../src/workflow/optimization-workflow-service.js';
@@ -17,7 +18,7 @@ import type { OptimizationTaskStatus } from '../src/contracts/optimization-domai
 import type { OptimizationWorkflowRecord } from '../src/contracts/workflow.js';
 
 function fixture() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-workflow-recovery-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-workflow-recovery-'));
   const store = new SqliteTaskStore(path.join(root, 'control.sqlite')); store.init();
   const runtime = new OptimizationRuntime(store);
   function seed(id: string, status: OptimizationWorkflowRecord['status'], taskStatus: OptimizationTaskStatus, session = true) {
@@ -96,14 +97,14 @@ test('startup recovers older detached sessions and reproduction jobs without alt
     assert.deepEqual(service.get(alreadyDone.workflow_id), alreadyDone);
     assert.deepEqual(service.get(draft.workflow_id), draft);
 
-    server = createHttpServer(new TaskHost(f.store), { host: '127.0.0.1', port: 0, workflowService: service });
+    server = createHttpServer(new TaskHost(f.store), { host: '127.0.0.1', port: 0, workflowService: service, auth: await fixtureAccountService(f.store, f.root), accessToken: TEST_ACCESS_TOKEN });
     await new Promise<void>(resolve => server!.once('listening', resolve));
     const address = server.address(); assert.ok(address && typeof address === 'object');
-    const response = await fetch(`http://127.0.0.1:${address.port}/v1/workflows/${generating.workflow_id}`);
+    const response = await fetch(`http://127.0.0.1:${address.port}/v1/workflows/${generating.workflow_id}`, { headers: testAuthorization });
     assert.equal(response.status, 200);
     const body = await response.json() as { workflow: OptimizationWorkflowRecord; execution_attached: boolean };
     assert.equal(body.workflow.status, 'INTERRUPTED'); assert.equal(body.execution_attached, false);
-    const reproductionResponse = await fetch(`http://127.0.0.1:${address.port}/v1/workflows/${reproducing.workflow_id}`);
+    const reproductionResponse = await fetch(`http://127.0.0.1:${address.port}/v1/workflows/${reproducing.workflow_id}`, { headers: testAuthorization });
     const reproductionBody = await reproductionResponse.json() as { workflow: OptimizationWorkflowRecord };
     assert.equal(reproductionBody.workflow.reproduction?.status, 'UNKNOWN');
 

@@ -212,7 +212,7 @@ sha256sum -- "$p"`;
     if (!dual || step.step !== 'CORRECTNESS') return [step];
     const withRole = (item: ExperimentExecutionStep, role: 'CANDIDATE' | 'BASELINE'): ExperimentExecutionStep => ({
       ...item, independent_correctness: true, formal_context: { ...item.formal_context!, role },
-      command: { ...item.command, environment: { ...item.command.environment, COREPILOT_CORRECTNESS_ROLE: role } },
+      command: { ...item.command, environment: { ...item.command.environment, PHYOPT_CORRECTNESS_ROLE: role } },
     });
     return [withRole(step, 'CANDIDATE'), withRole(baselineCorrectness[baselineIndex++], 'BASELINE')];
   });
@@ -230,20 +230,20 @@ sha256sum -- "$p"`;
       const command = step.step === 'CORRECTNESS' || step.step === 'PERFORMANCE'
         ? commandForTestingSubject(step.command, subject) : step.command;
       return { ...step, execution_domain: undefined, command: { ...command, environment: { ...command.environment,
-      COREPILOT_TEST_ASSETS_ROOT: record.workspace.assets_root,
-      ...(probe.health.capabilities?.precision_capture_files_v1 === 1 ? { COREPILOT_PRECISION_CAPTURE_FILES: '1' } : {}),
-      ...(probe.health.capabilities?.precision_diagnostic_files_v1 === 1 ? { COREPILOT_PRECISION_DIAGNOSTIC_FILES: '1' } : {}),
-      COREPILOT_CANDIDATE_ARTIFACT: candidate.artifact_path,
-      COREPILOT_BASELINE_ARTIFACT: record.subjects.baseline ? baseline.artifact_path : '',
-      ...(record.input.api_selection ? { COREPILOT_CANDIDATE_API: record.input.api_selection.candidate, COREPILOT_BASELINE_API: record.input.api_selection.baseline } : {}),
-      ...(candidate.source ? { COREPILOT_CANDIDATE_SOURCE_ROOT: candidate.source.workspace } : {}),
-      ...(baseline.source ? { COREPILOT_BASELINE_SOURCE_ROOT: baseline.source.workspace } : {}) } } };
+      PHYOPT_TEST_ASSETS_ROOT: record.workspace.assets_root,
+      ...(probe.health.capabilities?.precision_capture_files_v1 === 1 ? { PHYOPT_PRECISION_CAPTURE_FILES: '1' } : {}),
+      ...(probe.health.capabilities?.precision_diagnostic_files_v1 === 1 ? { PHYOPT_PRECISION_DIAGNOSTIC_FILES: '1' } : {}),
+      PHYOPT_CANDIDATE_ARTIFACT: candidate.artifact_path,
+      PHYOPT_BASELINE_ARTIFACT: record.subjects.baseline ? baseline.artifact_path : '',
+      ...(record.input.api_selection ? { PHYOPT_CANDIDATE_API: record.input.api_selection.candidate, PHYOPT_BASELINE_API: record.input.api_selection.baseline } : {}),
+      ...(candidate.source ? { PHYOPT_CANDIDATE_SOURCE_ROOT: candidate.source.workspace } : {}),
+      ...(baseline.source ? { PHYOPT_BASELINE_SOURCE_ROOT: baseline.source.workspace } : {}) } } };
     })];
   // Only the frozen, exact protocol marker opts in. Each command inherits the exact
   // role, environment, artifact and thread count of its correctness step.
-  const preflightMarker = path.join(localAssets, 'support', 'corepilot-input-preflight-v1');
+  const preflightMarker = path.join(localAssets, 'support', 'phyopt-input-preflight-v1');
   if (record.input.mode !== 'performance' && fs.existsSync(preflightMarker) &&
-      fs.readFileSync(preflightMarker).equals(Buffer.from('COREPILOT_INPUT_PREFLIGHT_V1\n'))) {
+      fs.readFileSync(preflightMarker).equals(Buffer.from('PHYOPT_INPUT_PREFLIGHT_V1\n'))) {
     const available = probe.health.capabilities?.input_preflight_resources_v1 === 1;
     record = context.store.updateTask(context.taskId, task => { task.input_preflight = available ? 'PLANNED' : 'UNAVAILABLE_RUNNER'; });
     if (available) {
@@ -251,9 +251,9 @@ sha256sum -- "$p"`;
       const checks: ExperimentExecutionStep[] = correctness.map(step => {
         const context = step.formal_context!;
         const role = context.role;
-        step.command.environment.COREPILOT_CORRECTNESS_ROLE = role;
+        step.command.environment.PHYOPT_CORRECTNESS_ROLE = role;
         return { step: 'EVALUATOR_SETUP', input_preflight_resources: { ...context.resources }, command: { executable: 'python3',
-          args: [path.posix.join(record.workspace.assets_root, 'support', 'corepilot_test.py'), '--preflight-inputs',
+          args: [path.posix.join(record.workspace.assets_root, 'support', 'phyopt_test.py'), '--preflight-inputs',
             context.artifact.path, String(context.resources.threads), record.workspace.runtime_root, JSON.stringify([context.subject_id])],
           cwd: step.command.cwd, environment: { ...step.command.environment }, timeout_ms: step.command.timeout_ms } };
       });

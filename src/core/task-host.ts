@@ -102,7 +102,15 @@ export class TaskHost {
       if (!lease || lease.owner_id !== this.ownerId) { this.leaseFailure = 'LOST'; return 'LOST'; }
       const expiry = Date.parse(lease.expires_at);
       if (!Number.isFinite(expiry)) return 'UNKNOWN';
-      if (expiry <= Date.now()) { this.leaseFailure = 'LOST'; return 'LOST'; }
+      if (expiry <= Date.now()) {
+        // 系统休眠/进程暂停可能让心跳错过窗口，但租约仍在本进程名下，说明没有其他 host 接管。
+        // 此时直接续租即可；若已被其他 host 接管，上面的 owner_id 检查已经判定为 LOST。
+        if (!this.store.renewLease(this.ownerId, this.options.leaseTtlMs)) {
+          this.leaseFailure = 'LOST';
+          return 'LOST';
+        }
+        this.lastLeaseRenew = Date.now();
+      }
       return 'HELD';
     } catch { return 'UNKNOWN'; }
   }
@@ -443,7 +451,7 @@ export class TaskHost {
         await this.tickOnce();
       } catch (err) {
         // log and keep going; the loop is the background worker
-        console.error('[corepilot-host] scheduler error:', (err as Error).message);
+        console.error('[phyopt-host] scheduler error:', (err as Error).message);
       }
       await this.interruptibleSleep(this.options.tickMs);
     }
@@ -837,7 +845,7 @@ export class TaskHost {
     try { renewed = this.store.renewLease(this.ownerId, this.options.leaseTtlMs); }
     catch {
       this.leaseFailure = 'UNKNOWN';
-      console.error('[corepilot-host] unable to confirm lease; stopping scheduling');
+      console.error('[phyopt-host] unable to confirm lease; stopping scheduling');
       return;
     }
     if (renewed) {
@@ -845,11 +853,11 @@ export class TaskHost {
       return;
     }
 
-    // The lease is gone (taken over or expired without us). Stop claiming
-    // work and enter an unhealthy state; never schedule a Runner again.
+    // The lease is no longer owned by this host (another host took over or the
+    // lease row was removed). Stop claiming work and enter an unhealthy state.
     this.leaseFailure = 'LOST';
     console.error(
-      `[corepilot-host] lease lost for owner ${this.ownerId}; entering unhealthy state and stopping scheduling`,
+      `[phyopt-host] lease lost for owner ${this.ownerId}; entering unhealthy state and stopping scheduling`,
     );
   }
 

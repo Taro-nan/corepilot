@@ -22,21 +22,21 @@ test('a precision test distinguishes shared objects from static archives', () =>
 });
 
 test('relative and already isolated CMake plans validate the actual tree and declared artifact', () => {
-  const check = (command: string, artifact = '.corepilot-build/lib/libexample.so') => unrelocatedCmakePath(
+  const check = (command: string, artifact = '.phyopt-build/lib/libexample.so') => unrelocatedCmakePath(
     commandBuild(command, { executable: '', args: [], environment: {}, cwd: '.', timeout_ms: 1000 }), artifact);
-  for (const dir of ['.corepilot-build', '"$COREPILOT_BUILD_ROOT"']) {
-    const build = `rm -rf .corepilot-build && cmake -S . -B ${dir} -G Ninja && cmake --build ${dir} --target example`;
-    assert.equal(check(build + ' && ls -l .corepilot-build/lib'), '.corepilot-build/lib');
-    assert.equal(check(build + '\nif [ -f .corepilot-build/lib/libexample.so ]; then echo built; fi'), '.corepilot-build/lib/libexample.so');
+  for (const dir of ['.phyopt-build', '"$PHYOPT_BUILD_ROOT"']) {
+    const build = `rm -rf .phyopt-build && cmake -S . -B ${dir} -G Ninja && cmake --build ${dir} --target example`;
+    assert.equal(check(build + ' && ls -l .phyopt-build/lib'), '.phyopt-build/lib');
+    assert.equal(check(build + '\nif [ -f .phyopt-build/lib/libexample.so ]; then echo built; fi'), '.phyopt-build/lib/libexample.so');
   }
-  const explicit = 'cmake -S "$COREPILOT_SOURCE_ROOT" -B "$COREPILOT_BUILD_ROOT" && cmake --build "$COREPILOT_BUILD_ROOT"';
-  assert.equal(check(explicit), '.corepilot-build/lib/libexample.so');
-  assert.equal(check(explicit + '\ncp "$COREPILOT_BUILD_ROOT/lib/libexample.so" libexample.so', 'libexample.so'), undefined);
-  assert.equal(check('cmake -S . -B .corepilot-build && cmake --build .corepilot-build && ls "$COREPILOT_BUILD_ROOT/lib"'), undefined);
+  const explicit = 'cmake -S "$PHYOPT_SOURCE_ROOT" -B "$PHYOPT_BUILD_ROOT" && cmake --build "$PHYOPT_BUILD_ROOT"';
+  assert.equal(check(explicit), '.phyopt-build/lib/libexample.so');
+  assert.equal(check(explicit + '\ncp "$PHYOPT_BUILD_ROOT/lib/libexample.so" libexample.so', 'libexample.so'), undefined);
+  assert.equal(check('cmake -S . -B .phyopt-build && cmake --build .phyopt-build && ls "$PHYOPT_BUILD_ROOT/lib"'), undefined);
 });
 
 test('CRLF repair checks the staged shebang and changes only the diagnosed helper', () => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-crlf-'));
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-crlf-'));
   try {
     const shell = '#!/bin/sh\r\necho built\r\n';
     const broken = '/bin/sh: ./c_check：/bin/sh^M：解释器错误';

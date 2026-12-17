@@ -9,23 +9,23 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { SqliteTaskStore } from '../src/storage/sqlite-task-store.js';
 import { TaskHost } from '../src/core/task-host.js';
 import { OptimizationWorkflowService } from '../src/workflow/optimization-workflow-service.js';
+import { TEST_ACCESS_TOKEN, fixtureAccountService } from './auth-fixture.js';
 import { createHttpServer } from '../src/http/server.js';
 import { ApiClient } from '../src/client/api-client.js';
-import { WorkbenchContext } from '../src/cli-interactive/context.js';
-import { runCommand, type CommandIO } from '../src/cli-interactive/commands.js';
+import { checkOptimization } from '../src/workflow/check-optimization.js';
 import { hypothesisProposal } from './hypothesis-fixture.js';
 
 /** Protocol fixture model + real Git/worktrees/child commands/SQLite/HTTP/reporting.
  * Sample values below are deterministic fixtures, never real hardware speedup claims.
  */
 test('guided optimization reaches independent revalidation and automatically exports a report via the existing runtime', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-report-flow-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-report-flow-'));
   const repo = path.join(root, 'repo'); fs.mkdirSync(repo);
   function git(...args: string[]): string {
     const result = spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8', windowsHide: true });
     assert.equal(result.status, 0, result.stderr); return result.stdout.trim();
   }
-  git('init', '--initial-branch=main'); git('config', 'user.email', 'fixture@example.invalid'); git('config', 'user.name', 'CorePilot Fixture');
+  git('init', '--initial-branch=main'); git('config', 'user.email', 'fixture@example.invalid'); git('config', 'user.name', 'Phyopt Fixture');
   fs.writeFileSync(path.join(repo, 'kernel.c'), 'int kernel(void) { return 1 + 1; }\n');
   git('add', '.'); git('commit', '-m', 'fixture baseline');
   const originalCommit = git('rev-parse', 'HEAD');
@@ -35,8 +35,8 @@ test('guided optimization reaches independent revalidation and automatically exp
     request.on('data', chunk => chunks.push(Buffer.from(chunk)));
     request.on('end', () => {
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-      const isProbe = body.tools?.some((tool: { function?: { name: string } }) => tool.function?.name === 'corepilot_probe');
-      const name = isProbe ? 'corepilot_probe' : ++turn === 1 ? 'record_hypothesis' : turn >= 3 ? 'submit_candidate' : 'replace_text';
+      const isProbe = body.tools?.some((tool: { function?: { name: string } }) => tool.function?.name === 'phyopt_probe');
+      const name = isProbe ? 'phyopt_probe' : ++turn === 1 ? 'record_hypothesis' : turn >= 3 ? 'submit_candidate' : 'replace_text';
       const args = isProbe ? { ready: true } : name === 'record_hypothesis'
         ? { ...hypothesisProposal('Fold constant source expression'), parent_hypothesis_id: null }
         : name === 'submit_candidate' ? { summary: 'Completed the constant-folding Candidate.' } : { path: 'kernel.c', old_text: 'return 1 + 1', new_text: 'return 2' };
@@ -62,34 +62,28 @@ test('guided optimization reaches independent revalidation and automatically exp
     revalidation: { formal: { required: true, timeout_ms: 10_000, command: correctness }, independent: { required: true, timeout_ms: 10_000, command: correctness } },
   };
   const testpackPath = path.join(root, 'testpack.json'); fs.writeFileSync(testpackPath, JSON.stringify(testpack));
-  const configPath = path.join(repo, 'corepilot.yaml');
+  const configPath = path.join(repo, 'phyopt.yaml');
   fs.writeFileSync(configPath, JSON.stringify({ model: { endpoint: `http://127.0.0.1:${modelAddress.port}/v1`, model_id: 'fixture-model', api_key: 'fixture-key', timeout_ms: 10_000 },
     target: { ssh_alias: 'fixture', workspace_root: '/tmp/fixture' }, build: command("console.log('build fixture')"),
     validation: { testpack: testpackPath }, output_dir: path.join(root, 'runs') }));
   // Runtime must not require writing to the user's checkout.
-  fs.writeFileSync(path.join(repo, '.gitignore'), 'corepilot.yaml\n'); git('add', '.gitignore'); git('commit', '-m', 'ignore private config');
+  fs.writeFileSync(path.join(repo, '.gitignore'), 'phyopt.yaml\n'); git('add', '.gitignore'); git('commit', '-m', 'ignore private config');
   const baselineCommit = git('rev-parse', 'HEAD');
   const store = new SqliteTaskStore(path.join(root, 'db.sqlite')); const host = new TaskHost(store); await host.start();
   const service = new OptimizationWorkflowService({ store, publicExecution: true, publicMaxRounds: 1, transportFactory: () => ({ transport_type: 'mock', runRemote: () => { throw new Error('local fixture must not SSH'); } }) });
-  const server = createHttpServer(host, { host: '127.0.0.1', port: 0, workflowService: service });
+  const server = createHttpServer(host, { host: '127.0.0.1', port: 0, workflowService: service, auth: await fixtureAccountService(store, root), accessToken: TEST_ACCESS_TOKEN });
   await new Promise<void>(resolve => server.once('listening', resolve));
   const address = server.address(); assert.ok(address && typeof address === 'object');
-  const api = new ApiClient(`http://127.0.0.1:${address.port}`);
-  const ctx = new WorkbenchContext({ configPath }); ctx.getApi = async () => api;
-  const printed: string[] = [];
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 20_000);
-  const io: CommandIO = { signal: controller.signal, print: text => printed.push(text), error: text => printed.push(text), prompt: async (question, options) => question.includes('允许修改') ? 'kernel.c' : options?.initialValue ?? null,
-    select: async (_question, choices) => choices[0].value, confirm: async () => false };
+  const api = new ApiClient(`http://127.0.0.1:${address.port}`, { token: TEST_ACCESS_TOKEN });
   const previousCwd = process.cwd();
   try {
     process.chdir(repo);
-    const checked = await runCommand(ctx, '/check --allow kernel.c', io);
-    assert.equal(checked.ok, true, checked.message);
+    const checked = await checkOptimization(configPath, 'kernel', { repositoryRoot: repo, candidateScope: { include: ['kernel.c'], exclude: [] } });
+    assert.match(checked.message, /输入检查通过/);
     assert.equal(turn, 0, 'check must not call a model or start optimization');
-    const outcome = await runCommand(ctx, '/optimize', io);
-    assert.equal(outcome.ok, true, JSON.stringify({ message: outcome.message, printed }));
-    const id = ctx.currentWorkflowId(); assert.ok(id);
+    const submitted = await api.submitOptimizationWorkflow({ config_path: configPath, function_name: 'kernel', entry_file: null,
+      repository_root: repo, enable_performance: true, candidate_scope: { include: ['kernel.c'], exclude: [] } }) as { workflow_id: string };
+    const id = submitted.workflow_id; assert.ok(id);
     let w = service.get(id)!;
     for (let i = 0; i < 100 && !w.report_files && !w.report_error; i++) { await delay(20); w = service.get(id)!; }
     assert.equal(w.status, 'WAITING_APPROVAL', JSON.stringify(w));
@@ -101,13 +95,12 @@ test('guided optimization reaches independent revalidation and automatically exp
     assert.equal(saved.experiments[0].experiment.evaluation.performance_workloads[0].speedup, 2);
     assert.ok(saved.experiments[0].measurements.some((m: { kind: string }) => m.kind === 'PERFORMANCE_SAMPLE'));
     assert.match(fs.readFileSync(w.report_files.markdown, 'utf8'), /原始样本/);
-    assert.match(printed.join('\n'), /已提交优化工作流/);
     assert.equal(git('rev-parse', 'HEAD'), baselineCommit);
     assert.ok(originalCommit !== baselineCommit);
     assert.equal(store.getCandidateApproval(w.candidate_id!), null);
   } finally {
     process.chdir(previousCwd);
-    clearTimeout(timer); await service.stop();
+    await service.stop();
     await new Promise<void>(resolve => server.close(() => resolve())); await host.stop();
     await new Promise<void>(resolve => model.close(() => resolve()));
     // Worktrees use the existing runtime's temp root; remove only those belonging to this fixture.

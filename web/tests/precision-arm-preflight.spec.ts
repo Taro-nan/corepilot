@@ -1,10 +1,11 @@
+import { loginAsRoot } from './auth-fixture.js';
 import { test, expect } from '@playwright/test';
 import { startWebFixture } from '../../tests/web-fixture.js';
 import fs from 'node:fs';
 import { TestingStore } from '../../src/storage/testing-store.js';
 
 test('precision mapping counts selected participants and shows entry export evidence without assuming comparability', async ({ page }) => {
-  const fixture = await startWebFixture({ webRoot: process.env.COREPILOT_PRECISION_WEBROOT });
+  const fixture = await startWebFixture({ webRoot: process.env.PHYOPT_PRECISION_WEBROOT });
   try {
     fixture.projects.add({ name: 'Mapping evidence fixture', repository_root: fixture.repo, config_path: fixture.configPath });
     const createAsset = async (name: string) => {
@@ -35,8 +36,7 @@ test('precision mapping counts selected participants and shows entry export evid
     await page.route('**/v1/precision-agent/projects/**/inventory', route => route.fulfill({ json: { inventory: { inventory_id: 'fixture-inventory', entries: inventoryEntries, asset_export_scans: [{ asset_id: baseline.asset_id, entry_path: 'lib/baseline.so', status: scanStatus, reason: scanStatus === 'AVAILABLE' ? undefined : '扫描不完整' }] } } }));
     await page.route('**/v1/precision-agent/projects/**/mappings', route => route.fulfill({ json: { mappings } }));
     await page.goto(fixture.url);
-    await page.getByLabel('管理员访问凭据').fill(fixture.token);
-    await page.getByRole('button', { name: '进入工作台' }).click();
+    await loginAsRoot(page);
     await page.getByRole('navigation').getByRole('button', { name: '精度对比', exact: true }).click();
     await page.getByRole('checkbox', { name: /baseline/ }).check();
     await page.getByRole('button', { name: '下一步：选择接口' }).click();
@@ -112,12 +112,11 @@ test('precision mapping counts selected participants and shows entry export evid
 });
 
 test('precision comparison asks for a project function and uploaded package, not an ARM manifest', async ({ page }) => {
-  const fixture = await startWebFixture({ webRoot: process.env.COREPILOT_PRECISION_WEBROOT });
+  const fixture = await startWebFixture({ webRoot: process.env.PHYOPT_PRECISION_WEBROOT });
   try {
     fixture.projects.add({ name: 'Precision fixture', repository_root: fixture.repo, config_path: fixture.configPath });
     await page.goto(fixture.url);
-    await page.getByLabel('管理员访问凭据').fill(fixture.token);
-    await page.getByRole('button', { name: '进入工作台' }).click();
+    await loginAsRoot(page);
     await page.getByRole('navigation').getByRole('button', { name: '精度对比', exact: true }).click();
     await expect(page.getByRole('heading', { name: '选择精度对比对象' })).toBeVisible();
     await expect(page.getByRole('heading', { name: '当前执行环境' })).toBeVisible();
@@ -141,7 +140,7 @@ test('historical single-package draft link preserves the selected candidate and 
   const proposal = { status: 'ready', summary: '核对整数结果', cases: [{ case_id: 'constant-result', parameters: { expected: 2 } }],
     oracle_description: '独立整数参考 2', tolerance_rule: 'exact', tolerance_absolute: 0, tolerance_relative: 0,
     rationale: '整数结果应精确一致', assumptions: [], evidence_files: [] as string[] };
-  const fixture = await startWebFixture({ correctnessPlanProposal: proposal, webRoot: process.env.COREPILOT_PRECISION_WEBROOT });
+  const fixture = await startWebFixture({ correctnessPlanProposal: proposal, webRoot: process.env.PHYOPT_PRECISION_WEBROOT });
   try {
     const config = JSON.parse(fs.readFileSync(fixture.configPath, 'utf8'));
     config.runner = { mode: 'rpc', machine_id: 'fixture-machine' };
@@ -160,8 +159,7 @@ test('historical single-package draft link preserves the selected candidate and 
     const requests: Array<Record<string, unknown>> = [];
     page.on('request', request => { if (request.method() === 'POST' && request.url().includes('/validation-assets/') && request.url().endsWith('/generate')) requests.push(request.postDataJSON()); });
     await page.goto(fixture.url);
-    await page.getByLabel('管理员访问凭据').fill(fixture.token);
-    await page.getByRole('button', { name: '进入工作台' }).click();
+    await loginAsRoot(page);
     const inventory = await fixture.precisionAgent.inventory(project.project_id, [candidate.asset_id, baseline.asset_id]);
     const mapping = fixture.precisionAgent.mappings(project.project_id).find(item => item.members.some(member => member.function_name === 'kernel'))!;
     fixture.precisionAgent.confirmMapping(project.project_id, mapping.mapping_id);
@@ -179,7 +177,7 @@ test('historical single-package draft link preserves the selected candidate and 
 });
 
 test('precision comparison accepts an uploaded candidate and one different comparison package', async ({ page }) => {
-  const fixture = await startWebFixture({ webRoot: process.env.COREPILOT_PRECISION_WEBROOT });
+  const fixture = await startWebFixture({ webRoot: process.env.PHYOPT_PRECISION_WEBROOT });
   try {
     const project = fixture.projects.add({ name: 'Uploaded candidate fixture', repository_root: fixture.repo, config_path: fixture.configPath });
     const createAsset = async (name: string) => {
@@ -198,8 +196,7 @@ test('precision comparison accepts an uploaded candidate and one different compa
       semantic: { input_types: [], output_types: [], boundary_rules: [], computation_mode: [], status: 'NEEDS_REVIEW' }, evidence: [], blockers: [],
     })) } }));
     await page.goto(fixture.url);
-    await page.getByLabel('管理员访问凭据').fill(fixture.token);
-    await page.getByRole('button', { name: '进入工作台' }).click();
+    await loginAsRoot(page);
     await page.getByRole('navigation').getByRole('button', { name: '精度对比', exact: true }).click();
     await expect(page.getByRole('heading', { name: '模型用量与预算' })).toHaveCount(0);
     await expect(page.locator('.precision-step.current')).toContainText('选择库包');
@@ -284,7 +281,7 @@ test('precision comparison accepts an uploaded candidate and one different compa
 });
 
 test('historical source draft link waits for build preparation', async ({ page }) => {
-  const fixture = await startWebFixture({ webRoot: process.env.COREPILOT_PRECISION_WEBROOT });
+  const fixture = await startWebFixture({ webRoot: process.env.PHYOPT_PRECISION_WEBROOT });
   try {
     const config = JSON.parse(fs.readFileSync(fixture.configPath, 'utf8'));
     config.runner = { mode: 'rpc', machine_id: 'fixture-machine' };
@@ -314,8 +311,7 @@ test('historical source draft link waits for build preparation', async ({ page }
     });
     page.on('request', request => { if (request.method() === 'POST' && request.url().endsWith('/generate')) events.push('generate'); });
     await page.goto(fixture.url);
-    await page.getByLabel('管理员访问凭据').fill(fixture.token);
-    await page.getByRole('button', { name: '进入工作台' }).click();
+    await loginAsRoot(page);
     const inventory = await fixture.precisionAgent.inventory(project.project_id, [asset.asset_id]);
     const mapping = fixture.precisionAgent.mappings(project.project_id).find(item => item.members.some(member => member.function_name === 'kernel'))!;
     fixture.precisionAgent.confirmMapping(project.project_id, mapping.mapping_id);
@@ -331,7 +327,7 @@ test('historical source draft link waits for build preparation', async ({ page }
 });
 
 test('a historical batch can still be paused, resumed and explicitly approved', async ({ page }) => {
-  const fixture = await startWebFixture({ webRoot: process.env.COREPILOT_PRECISION_WEBROOT });
+  const fixture = await startWebFixture({ webRoot: process.env.PHYOPT_PRECISION_WEBROOT });
   try {
     fs.writeFileSync(`${fixture.repo}/kernel.c`, 'int kernel(void) { return 2; }\nint kernel2(void) { return 2; }\n');
     fs.writeFileSync(`${fixture.repo}/include/kernel.h`, 'int kernel(void);\nint kernel2(void);\n');
@@ -374,8 +370,7 @@ test('a historical batch can still be paused, resumed and explicitly approved', 
       await route.fulfill({ json: { work } });
     });
     await page.goto(fixture.url);
-    await page.getByLabel('管理员访问凭据').fill(fixture.token);
-    await page.getByRole('button', { name: '进入工作台' }).click();
+    await loginAsRoot(page);
     await page.goto(fixture.url + '/#/testing/new?precision_work=' + 'a'.repeat(64));
     await expect(page.getByRole('heading', { name: '整体精度对比方案' })).toBeVisible();
     const plan = page.getByRole('region', { name: '测试安排' });

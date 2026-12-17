@@ -102,7 +102,7 @@ export function qualityProbeSteps(plan: ValidationQualityPlan | undefined, cases
     const clone = structuredClone(step);
     clone.diagnostic_probe = { probe_id: probe.probe_id, defect: probe.defect, input_id: inputId };
     clone.command.args = clone.command.args.map(value => value === clone.formal_context!.artifact.path ? artifact : value);
-    clone.command.environment.COREPILOT_CANDIDATE_ARTIFACT = artifact;
+    clone.command.environment.PHYOPT_CANDIDATE_ARTIFACT = artifact;
     clone.formal_context!.artifact = { artifact_id: `sensitivity:${probe.probe_id}`, path: artifact, sha256: null };
     return [clone];
   }));

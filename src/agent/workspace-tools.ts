@@ -144,7 +144,7 @@ function searchWithRipgrep(
     '--ignore-case',
     '--color', 'never',
     '--glob', '!.git/**',
-    '--glob', '!.corepilot/**',
+    '--glob', '!.phyopt/**',
     '--glob', '!node_modules/**',
     ...(regexp ? [] : ['--fixed-strings']),
     '--', query, '.',
@@ -287,7 +287,7 @@ export class WorkspaceToolset {
 
   private *listFiles(current = this.root): Generator<string> {
     for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
-      if (['.git', '.corepilot', 'node_modules', 'CMakeFiles'].includes(entry.name)) continue;
+      if (['.git', '.phyopt', 'node_modules', 'CMakeFiles'].includes(entry.name)) continue;
       const absolute = path.join(current, entry.name);
       if (entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) yield* this.listFiles(absolute);

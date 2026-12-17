@@ -69,7 +69,7 @@ function table(headers: string[], rows: unknown[][]): string[] {
 export function renderOptimizationReport(report: OptimizationReport): string {
   const w = report.workflow;
   const summary = report.summary ?? customerSummary(report);
-  const lines = ['# CorePilot 优化测试报告', '', `生成时间：${cell(report.generated_at)}`, '',
+  const lines = ['# Phyopt 优化测试报告', '', `生成时间：${cell(report.generated_at)}`, '',
     '## 交付建议', '', summary.conclusion, '',
     ...(summary.verification.issues.length ? ['当前验证记录需核对：', ...summary.verification.issues.map(issue => `- ${issue.message}`), ''] : []),
     ...table(['项目', '当前依据'], [

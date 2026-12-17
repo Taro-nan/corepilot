@@ -162,7 +162,7 @@ export function packageValidationTestpack(resolved: ResolvedPackageTask, baselin
             library: loaded.manifest.library.name,
             version: loaded.manifest.version,
             sha256: '0'.repeat(64),
-            path: '${COREPILOT_CANDIDATE_ROOT}/' + target.artifacts.candidate.relative_path,
+            path: '${PHYOPT_CANDIDATE_ROOT}/' + target.artifacts.candidate.relative_path,
           },
           comparison: { id: target.artifacts.baseline.id, library: target.artifacts.baseline.library,
             version: target.artifacts.baseline.version, sha256: baselineBinding.artifactDigest, path: baselineArtifactPath },

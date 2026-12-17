@@ -3,7 +3,7 @@ import http from 'node:http';
 import test from 'node:test';
 import { discoverOpenAIModels } from '../src/model/model-discovery.js';
 import { verifyToolCalling } from '../src/model/tool-verification.js';
-import { createPiModels, createPiToolSubmissionStream, COREPILOT_PI_PROVIDER_ID } from '../src/model/pi-provider.js';
+import { createPiModels, createPiToolSubmissionStream, PHYOPT_PI_PROVIDER_ID } from '../src/model/pi-provider.js';
 import { runPiAgentRuntime } from '../src/agent/pi-agent-runtime.js';
 import { Type } from 'typebox';
 import { modelReasoningEffort } from '../src/model/model-reasoning.js';
@@ -13,7 +13,7 @@ test('DeepSeek profiles validate settings, respect explicit off and isolate lega
   const model = { endpoint: 'https://api.deepseek.com/v1', model_id: 'deepseek-v4-pro', timeout_ms: 1000 };
   const parse = (fields: object) => parseOptimizationConfig({
     model: { ...model, ...fields },
-    target: { ssh_alias: 'target', workspace_root: '/tmp/corepilot' },
+    target: { ssh_alias: 'target', workspace_root: '/tmp/phyopt' },
     build: { executable: 'make', args: [] }, validation: { testpack: './tests.yaml' }, output_dir: './runs',
   }).model;
   assert.equal(modelReasoningEffort(parse({})), undefined);
@@ -44,7 +44,7 @@ test('uses the Pi OpenAI-compatible wire protocol with an API key', async () => 
       request.on('end', () => {
         requestBodies.push(Buffer.concat(chunks).toString('utf8'));
         response.setHeader('content-type', 'text/event-stream');
-        response.write(`data: ${JSON.stringify({ id: 'completion-1', choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'call-1', type: 'function', function: { name: 'corepilot_probe', arguments: '{}' } }] }, finish_reason: null }] })}\n\n`);
+        response.write(`data: ${JSON.stringify({ id: 'completion-1', choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'call-1', type: 'function', function: { name: 'phyopt_probe', arguments: '{}' } }] }, finish_reason: null }] })}\n\n`);
         response.write(`data: ${JSON.stringify({ id: 'completion-1', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })}\n\n`);
         response.end('data: [DONE]\n\n');
       });
@@ -92,7 +92,7 @@ test('DeepSeek uses Pi native thinking controls and preserves max_tokens for too
   for (const [thinking, tools] of [['off', [submit]], ['high', [submit]], ['off', [repair, submit]]] as const) {
     const models = createPiModels({ endpoint: 'https://api.deepseek.com/v1', modelId: 'test-model', apiKey: 'fixture', maxOutputTokens: 4096,
       ...(thinking === 'high' ? { reasoningEffort: 'high' } : {}) });
-    const model = models.getModel(COREPILOT_PI_PROVIDER_ID, 'test-model')!;
+    const model = models.getModel(PHYOPT_PI_PROVIDER_ID, 'test-model')!;
     const result = await runPiAgentRuntime('Submit code.', { model, systemPrompt: 'Submit using the tool.', tools,
       thinkingLevel: thinking, streamFn: createPiToolSubmissionStream(models, fetcher, submit.name), stopAfterSuccessfulTools: ['submit'], requireSuccessfulStopTool: true });
     assert.equal(result.ok, true);
@@ -111,7 +111,7 @@ test('DeepSeek uses Pi native thinking controls and preserves max_tokens for too
     for (const enabled of [true, false]) {
       const reasoningEffort = modelReasoningEffort({ ...profile, deepseek_thinking: { 'deepseek-flash': { enabled, effort } } });
       const models = createPiModels({ endpoint: profile.endpoint, modelId: profile.model_id, apiKey: 'fixture', reasoningEffort });
-      const model = models.getModel(COREPILOT_PI_PROVIDER_ID, profile.model_id)!;
+      const model = models.getModel(PHYOPT_PI_PROVIDER_ID, profile.model_id)!;
       const reply = await runPiAgentRuntime('Submit code.', { model, systemPrompt: 'Submit using the tool.', tools: [submit],
         thinkingLevel: reasoningEffort, streamFn: createPiToolSubmissionStream(models, fetcher, submit.name),
         stopAfterSuccessfulTools: ['submit'], requireSuccessfulStopTool: true });

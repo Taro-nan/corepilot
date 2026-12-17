@@ -21,7 +21,7 @@ export class WorkflowDeliveryService {
       for (const id of this.store.listPendingDeliveryWorkflowIds()) {
         if (this.stopping) break;
         try { await this.reconcile(id); }
-        catch (error) { console.error(`[corepilot-delivery] recovery failed for ${id}: ${(error as Error).message}`); }
+        catch (error) { console.error(`[phyopt-delivery] recovery failed for ${id}: ${(error as Error).message}`); }
       }
     });
   }
@@ -252,7 +252,7 @@ export class WorkflowDeliveryService {
     } else if (!operation.can_resume) {
       operation.status = 'NEEDS_ATTENTION'; operation.message = '候选或验证记录已变化，请先重新审阅；原交付请求不会自动应用。';
     } else if (operation.stop_confirmation_required) {
-      operation.status = 'NEEDS_ATTENTION'; operation.message = '目标分支尚未包含交付提交；请先在 CorePilot 运行机器上确认原 Git 进程已停止，再继续。';
+      operation.status = 'NEEDS_ATTENTION'; operation.message = '目标分支尚未包含交付提交；请先在 Phyopt 运行机器上确认原 Git 进程已停止，再继续。';
     } else {
       operation.status = 'WAITING'; operation.message = '交付请求已保存，目标分支尚未更新；可以继续原交付。';
     }

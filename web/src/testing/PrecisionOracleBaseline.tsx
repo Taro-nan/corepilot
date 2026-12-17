@@ -45,7 +45,7 @@ export function PrecisionOracleBaseline({ work, refreshError }: { work: Precisio
     }
   }
 
-  return <section className="precision-shell precision-baseline">
+  return <section className="precision-shell precision-baseline precision-v2">
     <div className="page-heading"><div><h1>精度对比方案</h1><p>逐接口给出参考值生成规则、需核对的输出和通过判据。本页为待审阅草稿。</p></div>
       <span className={`setup-state ${ready || !planning ? 'pending' : ''}`} role="status">{state}</span></div>
     <PrecisionStepper current={4} />
@@ -76,7 +76,7 @@ export function PrecisionOracleBaseline({ work, refreshError }: { work: Precisio
           const provenance = baseline?.criterion_provenance;
           const reviewedProfile = !!baseline?.reference_profile && provenance?.review === 'REVIEWED_PROFILE';
           const criterionSource = !provenance ? (planning ? '生成中' : '未单独记录判据来源。') :
-            provenance.source === 'LOCAL' ? 'CorePilot 选定的工程判据。' :
+            provenance.source === 'LOCAL' ? 'Phyopt 选定的工程判据。' :
               provenance.source === 'DOCUMENTATION_CITED' ? '引用文档拟定的测试判据；请核对文档是否支持。' :
                 provenance.source === 'LIBRARY_DOCUMENT' ? '库文档规定的测试判据；请核对适用范围。' :
                   `未识别的判据来源：${provenance.source}`;

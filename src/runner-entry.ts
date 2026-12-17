@@ -31,7 +31,7 @@ async function main(): Promise<void> {
       options.set(args[index], args[index + 1]);
     }
     for (const key of ['--endpoint', '--experiment', '--reviewer', '--reason']) if (!options.get(key)) throw new Error(`Missing ${key}; confirm only after checking that the previous processes have stopped`);
-    const client = new RunnerClient({ baseUrl: options.get('--endpoint')!, token: process.env.COREPILOT_RUNNER_TOKEN ?? '' });
+    const client = new RunnerClient({ baseUrl: options.get('--endpoint')!, token: process.env.PHYOPT_RUNNER_TOKEN ?? '' });
     process.stdout.write(JSON.stringify(await client.confirmExperimentStopped(options.get('--experiment')!, options.get('--reviewer')!, options.get('--reason')!), null, 2) + '\n');
     return;
   }
@@ -41,11 +41,11 @@ async function main(): Promise<void> {
   }
   const parsed = parseArgs(args);
   if (parsed === null) {
-    process.stdout.write('Usage: corepilot-runner [--host 127.0.0.1] [--port 4327] [--db .corepilot/runner.sqlite] [--workspace-root <dir>] [--runner-id <id>] [--token <secret>] [--resource-enforcement disabled|required] [--machine-coordinator-db <shared-local-file>] [--allow-target-validated-digest <sha256>]\n       corepilot-runner qualify-evaluator --bundle <directory>\n       corepilot-runner confirm-stopped --endpoint <url> --experiment <id> --reviewer <name> --reason <termination evidence>\n       corepilot-runner owner-status --db <existing-runner-db>\n       corepilot-runner confirm-owner-stopped --db <existing-runner-db> --owner-sha256 <digest> --reviewer <name> --reason <termination evidence> --confirmed-stopped\n');
+    process.stdout.write('Usage: phyopt-runner [--host 127.0.0.1] [--port 4327] [--db .phyopt/runner.sqlite] [--workspace-root <dir>] [--runner-id <id>] [--token <secret>] [--resource-enforcement disabled|required] [--machine-coordinator-db <shared-local-file>] [--allow-target-validated-digest <sha256>]\n       phyopt-runner qualify-evaluator --bundle <directory>\n       phyopt-runner confirm-stopped --endpoint <url> --experiment <id> --reviewer <name> --reason <termination evidence>\n       phyopt-runner owner-status --db <existing-runner-db>\n       phyopt-runner confirm-owner-stopped --db <existing-runner-db> --owner-sha256 <digest> --reviewer <name> --reason <termination evidence> --confirmed-stopped\n');
     return;
   }
   const server = await startRunnerHttpServer(parsed);
-  process.stdout.write(`corepilot-runner ${server.runnerId} listening on ${server.url}\n`);
+  process.stdout.write(`phyopt-runner ${server.runnerId} listening on ${server.url}\n`);
   let stopping = false;
   const stop = () => {
     if (stopping) return;
@@ -85,7 +85,7 @@ function runOwnerMaintenance(action: 'owner-status' | 'confirm-owner-stopped', a
 
 function runEvaluatorQualification(args: string[]): void {
   if (args.length !== 2 || args[0] !== '--bundle' || !args[1]) {
-    throw new Error('usage: corepilot-runner qualify-evaluator --bundle <directory>');
+    throw new Error('usage: phyopt-runner qualify-evaluator --bundle <directory>');
   }
   const result = inspectFormalEvaluatorBundle(path.resolve(args[1]));
   process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
@@ -103,8 +103,8 @@ function parseArgs(args: string[]): RunnerCliOptions | null {
   }
   const port = Number(values.get('--port') ?? '4327');
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('--port must be an integer in 0..65535');
-  const token = values.get('--token') ?? process.env.COREPILOT_RUNNER_TOKEN ?? '';
-  if (!token) throw new Error('set COREPILOT_RUNNER_TOKEN or pass --token');
+  const token = values.get('--token') ?? process.env.PHYOPT_RUNNER_TOKEN ?? '';
+  if (!token) throw new Error('set PHYOPT_RUNNER_TOKEN or pass --token');
   const resourceValue = values.get('--resource-enforcement') ?? 'disabled';
   if (resourceValue !== 'disabled' && resourceValue !== 'required') throw new Error('--resource-enforcement must be disabled or required');
   const allowTargetValidatedDigest = values.get('--allow-target-validated-digest');
@@ -116,7 +116,7 @@ function parseArgs(args: string[]): RunnerCliOptions | null {
   return {
     host: values.get('--host') ?? '127.0.0.1',
     port,
-    dbPath: path.resolve(values.get('--db') ?? '.corepilot/runner.sqlite'),
+    dbPath: path.resolve(values.get('--db') ?? '.phyopt/runner.sqlite'),
     workspaceRoot: path.resolve(values.get('--workspace-root') ?? process.cwd()),
     token,
     resourceEnforcement: resourceValue === 'required' ? 'REQUIRED' : 'DISABLED',
@@ -127,6 +127,6 @@ function parseArgs(args: string[]): RunnerCliOptions | null {
 }
 
 void main().catch((error: unknown) => {
-  process.stderr.write(`corepilot-runner: ${(error as Error).message}\n`);
+  process.stderr.write(`phyopt-runner: ${(error as Error).message}\n`);
   process.exitCode = 1;
 });

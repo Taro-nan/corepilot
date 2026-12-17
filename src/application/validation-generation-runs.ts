@@ -4,6 +4,7 @@ import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import type { ValidationGenerationOutcome, ValidationGenerationRecord } from '../contracts/validation-assets.js';
 import { ApiError } from '../core/api-error.js';
+import { writeFileAtomic } from '../storage/atomic-file.js';
 
 export class ValidationGenerationNeedsInput extends Error {
   constructor(readonly blockers: string[]) { super(blockers.join('；')); }
@@ -22,6 +23,8 @@ export class ValidationGenerationRuns {
   private readonly controllers = new Map<string, AbortController>();
   private readonly pending = new Map<string, Promise<ValidationGenerationOutcome>>();
   private readonly records = new Map<string, ValidationGenerationRecord>();
+  /** Terminal receipts this process could not publish; the durable file still holds the previous state. */
+  private readonly unpersistedReceipts = new Map<string, ValidationGenerationRecord>();
   private readonly precisionQueue = new Map<string, Promise<void>>();
   constructor(private readonly dataDir: string) {}
 
@@ -34,7 +37,10 @@ export class ValidationGenerationRuns {
         (item.purpose === 'CORRECTNESS_PLAN' ? !!item.proposal : !!item.result));
       if (prior) return { ...prior, reused: true };
     }
-    const running = existing.find(item => active(item.status) && item.package_id === input.package_id && item.package_version === input.package_version && item.target_id === input.target_id);
+    // A receipt this process could not publish belongs to a finished run, so it
+    // must not block the next generation as if a model request were still live.
+    const running = existing.find(item => active(item.status) && !this.unpersistedReceipts.has(item.generation_id)
+      && item.package_id === input.package_id && item.package_version === input.package_version && item.target_id === input.target_id);
     if (running && reuse && input.reuse_key && running.reuse_key === input.reuse_key) return running;
     if (running) {
       throw new ApiError(409, 'GENERATION_IN_PROGRESS', '当前函数已有测试代码正在生成，请查看进度或取消后重试');
@@ -75,7 +81,11 @@ export class ValidationGenerationRuns {
       else { record.status = 'FAILED'; record.message = redact((error as Error).message).slice(0, 4000); }
       record.phase = record.status;
       throw error;
-    }).finally(() => { record.ended_at = new Date().toISOString(); save(); this.controllers.delete(id); this.records.delete(id); this.pending.delete(id); });
+    }).finally(() => {
+      record.ended_at = new Date().toISOString();
+      try { this.settle(record, redact); }
+      finally { this.controllers.delete(id); this.records.delete(id); this.pending.delete(id); }
+    });
     this.pending.set(id, promise);
     if (serializePrecision) {
       const finished = promise.then(() => {}, () => {});
@@ -101,6 +111,13 @@ export class ValidationGenerationRuns {
     const record = this.get(projectId, id);
     if (record.proposal && record.status === 'SUCCEEDED') return record.proposal;
     if (record.result && record.status === 'SUCCEEDED') return record.result;
+    // The draft itself finished even though its receipt could not be written.
+    // Return the generated result instead of reporting a failed generation;
+    // the record keeps the explicit UNKNOWN receipt message.
+    if (this.unpersistedReceipts.has(id)) {
+      const retained = record.proposal ?? record.result;
+      if (retained) return retained;
+    }
     throw new Error(record.message);
   }
   list(projectId: string): ValidationGenerationRecord[] {
@@ -110,6 +127,9 @@ export class ValidationGenerationRuns {
   }
   get(projectId: string, id: string): ValidationGenerationRecord {
     if (!/^[a-f0-9-]{36}$/.test(id)) throw new ApiError(400, 'INVALID_GENERATION_ID', '生成记录 ID 不正确');
+    // The in-memory receipt is newer than a durable file this process failed to replace.
+    const unpersisted = this.unpersistedReceipts.get(id);
+    if (unpersisted && unpersisted.project_id === projectId) return structuredClone(unpersisted);
     const filename = path.join(this.directory(projectId), id + '.json');
     if (!fs.existsSync(filename)) throw new ApiError(404, 'GENERATION_NOT_FOUND', '未找到生成记录');
     const record = JSON.parse(fs.readFileSync(filename, 'utf8')) as ValidationGenerationRecord;
@@ -137,6 +157,32 @@ export class ValidationGenerationRuns {
   private write(record: ValidationGenerationRecord) {
     const directory = this.directory(record.project_id); fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
     const filename = path.join(directory, record.generation_id + '.json');
-    fs.writeFileSync(filename + '.tmp', JSON.stringify(record, null, 2) + '\n', { mode: 0o600 }); fs.renameSync(filename + '.tmp', filename);
+    writeFileAtomic(filename, JSON.stringify(record, null, 2) + '\n');
+  }
+  /**
+   * Publish the terminal receipt. A draft that already finished generating must
+   * not turn into a model failure when the receipt cannot be written: the record
+   * keeps its generated result, reports the existing UNKNOWN state ("state not
+   * confirmed"), and stays readable here for the lifetime of this process. The
+   * durable file keeps the previous RUNNING receipt, which another process
+   * resolves as INTERRUPTED once this one exits -- never as a generation failure.
+   */
+  private settle(record: ValidationGenerationRecord, redact: (text: string) => string): void {
+    record.updated_at = new Date().toISOString();
+    try { this.write(record); return; }
+    catch (error) {
+      const detail = redact((error as Error).message).slice(0, 400);
+      if (record.status === 'SUCCEEDED') {
+        record.status = 'UNKNOWN'; record.phase = 'UNKNOWN';
+        record.message = `结果已生成，但回执写入失败，请重新读取：${detail}`;
+      } else record.message = `${record.message}（回执写入失败：${detail}）`.slice(0, 4000);
+      try { this.write(record); return; }
+      catch { /* retain the receipt for this process */ }
+      this.unpersistedReceipts.set(record.generation_id, structuredClone(record));
+      for (const oldest of this.unpersistedReceipts.keys()) {
+        if (this.unpersistedReceipts.size <= 64) break;
+        this.unpersistedReceipts.delete(oldest);
+      }
+    }
   }
 }

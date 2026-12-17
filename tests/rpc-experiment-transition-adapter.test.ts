@@ -22,7 +22,7 @@ import { candidateEvaluationFeedback } from '../src/workspace/candidate-evaluati
 import { proposeFixtureHypothesis } from './hypothesis-fixture.js';
 
 async function verifyRpcTransition(omitThreads?: 'CORRECTNESS', submissionFailure?: 'aborted' | 'aborted-400' | '500' | '409' | 'rejected' | 'resource-rejected' | 'http-lost' | 'progress-error' | 'sync-and-unknown-error' | 'preexisting-plan' | 'old-runner' | 'old-artifact-check' | 'old-revalidation-check' | 'old-balanced-order') {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-rpc-transition-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-rpc-transition-'));
   const runnerRoot = path.join(root, 'runner');
   const localRepository = path.join(root, 'local-source');
   const stagedCandidate = path.join(runnerRoot, 'candidates', 'candidate-1');
@@ -96,7 +96,7 @@ async function verifyRpcTransition(omitThreads?: 'CORRECTNESS', submissionFailur
     correctness: {
       command: {
         executable: process.execPath,
-        args: ['-e', "const fs=require('node:fs');fs.readFileSync('oracle.txt');fs.readFileSync(process.env.COREPILOT_CANDIDATE_ROOT+'/candidate.txt')"],
+        args: ['-e', "const fs=require('node:fs');fs.readFileSync('oracle.txt');fs.readFileSync(process.env.PHYOPT_CANDIDATE_ROOT+'/candidate.txt')"],
         cwd: evaluatorRoot,
         environment: {},
         timeout_ms: 5_000,

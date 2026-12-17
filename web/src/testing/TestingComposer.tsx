@@ -20,7 +20,7 @@ export function TestingComposer({ initialAssetId = '', projects, catalog, machin
   candidateContext?: CandidateTestingContext; close: () => void; created: (id: string) => void;
   assetAdded: (asset: TestingAsset) => void; prepare: (projectId: string, functionName: string) => void;
 }) {
-  const storageKey = 'corepilot-testing-draft:' + ((candidateContext?.commit ?? projectId) || 'standalone') + (initialAssetId ? ':' + initialAssetId : '');
+  const storageKey = 'phyopt-testing-draft:' + ((candidateContext?.commit ?? projectId) || 'standalone') + (initialAssetId ? ':' + initialAssetId : '');
   const [form, setForm] = useState<TestingDraft>(() => {
     const defaults: TestingDraft = { name: '', machineId: '', planKey: '', mode: 'both', correctnessBaseline: false, candidate: emptySubject(projectId), baseline: initialAssetId ? { kind: 'binary', projectId: '', branch: '', commit: '', assetId: initialAssetId, command: '', cwd: '.', artifact: '', overrideBuild: false } : emptySubject() };
     try {

@@ -14,7 +14,7 @@ const cli = (...args: string[]) => spawnSync(process.execPath, ['--import', 'tsx
   { cwd: process.cwd(), windowsHide: true, encoding: 'utf8', timeout: 10_000 });
 
 test('owner maintenance cannot clear a live local Runner or use an unconfirmed request', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-live-owner-recovery-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-live-owner-recovery-'));
   const dbPath = path.join(root, 'runner.sqlite');
   const runner = await startRunnerHttpServer({ host: '127.0.0.1', port: 0, token: 'fixture-token', dbPath, workspaceRoot: root });
   try {
@@ -40,7 +40,7 @@ test('owner maintenance cannot clear a live local Runner or use an unconfirmed r
 });
 
 test('manual owner recovery is identity-bound, audited and never releases UNKNOWN experiments', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-foreign-owner-recovery-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-foreign-owner-recovery-'));
   const dbPath = path.join(root, 'runner.sqlite');
   const store = new SqliteRunnerStore(dbPath); store.init();
   const now = new Date().toISOString();

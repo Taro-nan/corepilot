@@ -6,7 +6,7 @@ import { ApiClientError } from './api-client.js';
 /** CLI uses the same binary upload route as the browser without loading the file into memory. */
 export async function uploadProjectBaseline(baseUrl: string, projectId: string, input: {
   packageId: string; version: string; targetId: string; library: string; libraryVersion: string; file: string;
-}, token = process.env.COREPILOT_SERVER_TOKEN): Promise<unknown> {
+}, token = process.env.PHYOPT_SERVER_TOKEN): Promise<unknown> {
   const query = new URLSearchParams({ package_id: input.packageId, package_version: input.version,
     target_id: input.targetId, library: input.library, library_version: input.libraryVersion,
     filename: path.basename(input.file) });
@@ -24,7 +24,7 @@ export async function uploadProjectBaseline(baseUrl: string, projectId: string, 
 export async function uploadProjectBaselineBundle(baseUrl: string, projectId: string, input: {
   packageId: string; version: string; targetId: string; library: string; libraryVersion: string;
   directory: string; entry: string;
-}, token = process.env.COREPILOT_SERVER_TOKEN): Promise<unknown> {
+}, token = process.env.PHYOPT_SERVER_TOKEN): Promise<unknown> {
   const root = fs.realpathSync(input.directory);
   if (!fs.statSync(root).isDirectory()) throw new Error('--directory must be an existing folder');
   const base = `${baseUrl.replace(/\/+$/, '')}/v1/projects/${encodeURIComponent(projectId)}/baseline-bundles`;

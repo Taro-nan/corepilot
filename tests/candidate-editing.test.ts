@@ -76,7 +76,7 @@ test('legacy checkpoint recovery requires the original pre-commit validation che
         runId: priorCheckoutAvailable ? 'legacy-before' : 'legacy-after' });
       fs.writeFileSync(path.join(state.editing, 'kernel.c'), 'int kernel(void) { return 42; }\n');
       execFileSync('git', ['-C', state.editing, 'add', '--', 'kernel.c']);
-      execFileSync('git', ['-C', state.editing, 'commit', '-m', 'corepilot candidate checkpoint']);
+      execFileSync('git', ['-C', state.editing, 'commit', '-m', 'phyopt candidate checkpoint']);
       const commit = execFileSync('git', ['-C', state.editing, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
       if (priorCheckoutAvailable) {
         const recovered = checkpointCandidate(state);
@@ -99,7 +99,7 @@ test('checkpoint recovery rejects a corrupted saved source inventory', async () 
     const state = createCandidateWorkspace({ repository: f.repo, worktreeRoot: path.join(f.root, 'worktrees'), runId: 'bad-inventory' });
     fs.writeFileSync(path.join(state.editing, 'kernel.c'), 'int kernel(void) { return 42; }\n');
     execFileSync('git', ['-C', state.editing, 'add', '--', 'kernel.c']);
-    execFileSync('git', ['-C', state.editing, 'commit', '-m', 'corepilot candidate checkpoint', '-m', 'CorePilot-Checkpoint-v1: e30=']);
+    execFileSync('git', ['-C', state.editing, 'commit', '-m', 'phyopt candidate checkpoint', '-m', 'Phyopt-Checkpoint-v1: e30=']);
     const commit = execFileSync('git', ['-C', state.editing, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
     assert.throws(() => checkpointCandidate(state), /checkpoint source inventory is invalid/);
     assert.equal(execFileSync('git', ['-C', state.editing, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), commit);

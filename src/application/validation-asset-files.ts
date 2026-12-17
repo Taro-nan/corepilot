@@ -27,7 +27,7 @@ export function validationAssetFiles(root: string) {
 
 export async function archiveValidationAssets(root: string, context: unknown = null): Promise<Buffer> {
   if (!fs.existsSync(path.join(root, 'manifest.json'))) throw new Error('测试方案版本不存在');
-  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-test-download-'));
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-test-download-'));
   try {
     const filename = path.join(temp, 'test-package.tar.gz');
     const packageRoot = path.join(temp, 'package');

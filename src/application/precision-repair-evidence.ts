@@ -24,7 +24,7 @@ export function failedTestLocation(traceback: string, original: readonly Validat
   for (const frame of frames.reverse()) {
     const filename = frame[1].replaceAll('\\', '/');
     const file = original.find(item => filename === item.path || filename.endsWith('/' + item.path));
-    if (!file || file.path === 'support/corepilot_test.py') continue;
+    if (!file || file.path === 'support/phyopt_test.py') continue;
     const lines = file.content.split('\n'), line = Number(frame[2]);
     if (line < 1 || line > lines.length) continue;
     const first = Math.max(1, line - 5);
@@ -64,7 +64,7 @@ export function applyRepairEdits(files: ReadonlyArray<{path: string; content: st
   for (const edit of value) {
     if (!edit || typeof edit !== 'object' || typeof edit.path !== 'string' || typeof edit.old_text !== 'string' || typeof edit.new_text !== 'string' ||
         edit.old_text.length < 8 || edit.old_text.length > 8000 || edit.new_text.length > 12000 || edit.old_text === edit.new_text) throw new Error('Invalid exact repair edit.');
-    if (edit.path === 'support/corepilot_test.py') throw new Error('The platform protocol adapter cannot be modified.');
+    if (edit.path === 'support/phyopt_test.py') throw new Error('The platform protocol adapter cannot be modified.');
     const target = result.find(file => file.path === edit.path);
     if (!target) throw new Error('Repair edits must target an existing failed test file.');
     const first = target.content.indexOf(edit.old_text);
@@ -76,7 +76,7 @@ export function applyRepairEdits(files: ReadonlyArray<{path: string; content: st
 
 /** Replace a line range only against the exact version the model inspected. */
 export function replaceDraftLines(files: ReadonlyArray<{path: string; content: string}>, edit: { path: string; start_line: number; end_line: number; expected_sha256: string; replacement: string }): Array<{path: string; content: string}> {
-  if (edit.path === 'support/corepilot_test.py') throw new Error('The platform protocol adapter cannot be modified.');
+  if (edit.path === 'support/phyopt_test.py') throw new Error('The platform protocol adapter cannot be modified.');
   const result = files.map(file => ({ ...file })), target = result.find(file => file.path === edit.path);
   if (!target) throw new Error('The generated file does not exist.');
   const digest = createHash('sha256').update(target.content).digest('hex');

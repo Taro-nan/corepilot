@@ -293,10 +293,10 @@ export class RunnerDevelopmentInvestigation {
   }
 
   private evaluatorEnvironment(prepared: PreparedDevelopmentWorkspace): Record<string, string> {
-    return { ...EVALUATOR_EXECUTION_ENVIRONMENT, COREPILOT_TEST_ASSETS_ROOT: prepared.assetsRoot, COREPILOT_CANDIDATE_SOURCE_ROOT: prepared.candidate.workspace_path,
-      COREPILOT_CANDIDATE_ARTIFACT: this.preparedBuild(prepared).artifactPath, COREPILOT_BASELINE_ARTIFACT: this.options.baseline.details.path,
-      ...(this.options.testPlan ? { COREPILOT_TEST_SEED: String(this.options.testPlan.seed),
-        COREPILOT_INNER_ITERATIONS: String(this.options.testPlan.inner_iterations), COREPILOT_TIMING_SCOPE: this.options.testPlan.timing_scope } : {}),
+    return { ...EVALUATOR_EXECUTION_ENVIRONMENT, PHYOPT_TEST_ASSETS_ROOT: prepared.assetsRoot, PHYOPT_CANDIDATE_SOURCE_ROOT: prepared.candidate.workspace_path,
+      PHYOPT_CANDIDATE_ARTIFACT: this.preparedBuild(prepared).artifactPath, PHYOPT_BASELINE_ARTIFACT: this.options.baseline.details.path,
+      ...(this.options.testPlan ? { PHYOPT_TEST_SEED: String(this.options.testPlan.seed),
+        PHYOPT_INNER_ITERATIONS: String(this.options.testPlan.inner_iterations), PHYOPT_TIMING_SCOPE: this.options.testPlan.timing_scope } : {}),
       ...(this.options.baseline.details.libraryPaths?.length ? { LD_LIBRARY_PATH: this.options.baseline.details.libraryPaths.join(':') } : {}) };
   }
 
@@ -425,7 +425,7 @@ export async function stageRemoteDevelopmentAssets(input: {
     throw new Error('development asset workspace must be an absolute path under a development directory');
   }
   const digest = evaluatorContentSha256(evaluatorRoot);
-  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-development-assets-'));
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-development-assets-'));
   const archive = path.join(tempRoot, 'assets.tar');
   try {
     const packed = spawnSync('tar', ['-cf', archive, '-C', evaluatorRoot, '.'], { encoding: 'utf8', windowsHide: true });
@@ -511,9 +511,9 @@ function perfStatScript(
     'supported=()',
     'unavailable=()',
     `for event in ${PERF_EVENTS.join(' ')}; do probe=$(perf stat -x ';' -e "$event" -- true 2>&1); probe_status=$?; if (( probe_status == 0 )) && ! grep -Eqi '<not supported>|<not counted>|no permission|not available|unknown event' <<<"$probe"; then supported+=("$event"); else unavailable+=("$event"); fi; done`,
-    'printf "COREPILOT_PERF_SUPPORTED %s\\n" "${supported[*]}"',
-    'printf "COREPILOT_PERF_UNAVAILABLE %s\\n" "${unavailable[*]}"',
-    'if (( ${#supported[@]} == 0 )); then printf "COREPILOT_PERF_WARNING no permitted requested PMU events\\n"; exit 0; fi',
+    'printf "PHYOPT_PERF_SUPPORTED %s\\n" "${supported[*]}"',
+    'printf "PHYOPT_PERF_UNAVAILABLE %s\\n" "${unavailable[*]}"',
+    'if (( ${#supported[@]} == 0 )); then printf "PHYOPT_PERF_WARNING no permitted requested PMU events\\n"; exit 0; fi',
     'events=$(IFS=,; echo "${supported[*]}")',
     performanceInvocation(contract, prepared, runtimeRoot, workload, 'warmup', 'BASELINE', baseline, 0),
     performanceInvocation(contract, prepared, runtimeRoot, workload, 'warmup', 'CANDIDATE', candidate, 0),
@@ -521,7 +521,7 @@ function perfStatScript(
   for (let index = 0; index < repeats; index += 1) {
     for (const [role, artifact] of [['BASELINE', baseline], ['CANDIDATE', candidate]] as const) {
       const invocation = performanceInvocation(contract, prepared, runtimeRoot, workload, 'sample', role, artifact, index);
-      commands.push(`printf "COREPILOT_PERF_BEGIN ${role} ${index}\\n"; perf stat -x ';' -e "$events" -- ${invocation} 2>&1; status=$?; printf "COREPILOT_PERF_END ${role} ${index} %s\\n" "$status"`);
+      commands.push(`printf "PHYOPT_PERF_BEGIN ${role} ${index}\\n"; perf stat -x ';' -e "$events" -- ${invocation} 2>&1; status=$?; printf "PHYOPT_PERF_END ${role} ${index} %s\\n" "$status"`);
     }
   }
   return commands.join('; ');
@@ -556,15 +556,15 @@ export function parsePerfStatOutput(
   threads: number,
   resources: RunnerDevelopmentInvestigationOptions['resources'],
 ): DevelopmentPerfStatSummary {
-  const supported = markerWords(raw, 'COREPILOT_PERF_SUPPORTED');
-  const unavailable = markerWords(raw, 'COREPILOT_PERF_UNAVAILABLE');
+  const supported = markerWords(raw, 'PHYOPT_PERF_SUPPORTED');
+  const unavailable = markerWords(raw, 'PHYOPT_PERF_UNAVAILABLE');
   const values: Record<'BASELINE' | 'CANDIDATE', Record<string, number[]>> = { BASELINE: {}, CANDIDATE: {} };
-  const warnings = raw.split(/\r?\n/).filter((line) => line.startsWith('COREPILOT_PERF_WARNING ')).map((line) => line.slice('COREPILOT_PERF_WARNING '.length));
+  const warnings = raw.split(/\r?\n/).filter((line) => line.startsWith('PHYOPT_PERF_WARNING ')).map((line) => line.slice('PHYOPT_PERF_WARNING '.length));
   let role: 'BASELINE' | 'CANDIDATE' | null = null;
   for (const line of raw.split(/\r?\n/)) {
-    const begin = line.match(/^COREPILOT_PERF_BEGIN (BASELINE|CANDIDATE) \d+$/);
+    const begin = line.match(/^PHYOPT_PERF_BEGIN (BASELINE|CANDIDATE) \d+$/);
     if (begin) { role = begin[1] as 'BASELINE' | 'CANDIDATE'; continue; }
-    if (line.startsWith('COREPILOT_PERF_END ')) { role = null; continue; }
+    if (line.startsWith('PHYOPT_PERF_END ')) { role = null; continue; }
     if (!role || !line.includes(';')) continue;
     const fields = line.split(';').map((item) => item.trim());
     const event = supported.find((item) => fields.some((field) => normalizePerfEvent(field) === item));
@@ -626,7 +626,7 @@ function candidateArtifact(prepared: PreparedDevelopmentWorkspace, relative: str
 }
 
 function developmentRuntimeRoot(prepared: PreparedDevelopmentWorkspace): string {
-  return path.posix.join(`${prepared.candidate.workspace_path}.build`, '.corepilot-development', 'evaluator-runtime');
+  return path.posix.join(`${prepared.candidate.workspace_path}.build`, '.phyopt-development', 'evaluator-runtime');
 }
 
 function resolveRemoteRelative(root: string, relative: string): string {

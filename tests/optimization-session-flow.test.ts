@@ -9,15 +9,15 @@ import test from 'node:test';
 import { SqliteTaskStore } from '../src/storage/sqlite-task-store.js';
 import { TaskHost } from '../src/core/task-host.js';
 import { OptimizationWorkflowService } from '../src/workflow/optimization-workflow-service.js';
+import { TEST_ACCESS_TOKEN, testAuthorization, fixtureAccountService } from './auth-fixture.js';
 import { createHttpServer } from '../src/http/server.js';
 import { ApiClient } from '../src/client/api-client.js';
-import { executeWorkflowCommand } from '../src/client/workflow-commands.js';
 import { hypothesisProposal } from './hypothesis-fixture.js';
 
 /** Protocol model fixture; real Git, child commands, SQLite and public HTTP paths.
  * No fixture sample is a hardware performance claim. */
 async function fixture(readTurns: number, maxCandidates?: number, holdFirst = false, repeat: 'stop' | 'submit' | null = null) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-session-flow-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-session-flow-'));
   const repo = path.join(root, 'repo'); fs.mkdirSync(repo);
   const git = (...args: string[]) => {
     const result = spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8', windowsHide: true });
@@ -25,7 +25,7 @@ async function fixture(readTurns: number, maxCandidates?: number, holdFirst = fa
   };
   git('init', '--initial-branch=main'); git('config', 'user.name', 'Fixture'); git('config', 'user.email', 'fixture@example.invalid');
   fs.writeFileSync(path.join(repo, 'kernel.c'), '// durable-source-marker\nint kernel(void) { return 1 + 1; }\n');
-  fs.writeFileSync(path.join(repo, '.gitignore'), 'corepilot.json\n'); git('add', '.'); git('commit', '-m', 'baseline');
+  fs.writeFileSync(path.join(repo, '.gitignore'), 'phyopt.json\n'); git('add', '.'); git('commit', '-m', 'baseline');
   const original = git('rev-parse', 'HEAD');
   let modelTurn = 0; let workflowId = ''; let held = false; let hold = holdFirst;
   const contexts: Record<string, any>[] = [];
@@ -34,12 +34,12 @@ async function fixture(readTurns: number, maxCandidates?: number, holdFirst = fa
     const chunks: Buffer[] = []; request.on('data', chunk => chunks.push(Buffer.from(chunk)));
     request.on('end', () => {
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-      const probe = body.tools?.some((tool: any) => tool.function?.name === 'corepilot_probe');
+      const probe = body.tools?.some((tool: any) => tool.function?.name === 'phyopt_probe');
       if (!probe) contexts.push(body);
       if (!probe && hold) { held = true; response.setHeader('content-type', 'text/event-stream'); response.write(': waiting\n\n'); return; }
       const step = probe ? -1 : modelTurn++;
       let name: string; let args: Record<string, unknown>;
-      if (probe) { name = 'corepilot_probe'; args = { ready: true }; }
+      if (probe) { name = 'phyopt_probe'; args = { ready: true }; }
       else if (step < readTurns) { name = 'read_file'; args = { path: 'kernel.c', start_line: 1, line_count: 2 }; }
       else {
         const action = step - readTurns;
@@ -78,7 +78,7 @@ async function fixture(readTurns: number, maxCandidates?: number, holdFirst = fa
       thresholds: { weighted_geomean_min: 1, overall_ci_lower_min: 1, key_case_ci_lower_min: 1, confidence_level: 0.95 }, key_cases: ['p1'] },
     revalidation: { formal: { required: true, timeout_ms: 10_000, command: correctness }, independent: { required: true, timeout_ms: 10_000, command: correctness } } };
   const testpackPath = path.join(root, 'testpack.json'); fs.writeFileSync(testpackPath, JSON.stringify(testpack));
-  const configPath = path.join(repo, 'corepilot.json');
+  const configPath = path.join(repo, 'phyopt.json');
   fs.writeFileSync(configPath, JSON.stringify({ model: { model_id: 'fixture', endpoint: `http://127.0.0.1:${modelAddress.port}/v1`, api_key: 'fixture-session-private-key', timeout_ms: 30_000 },
     target: { ssh_alias: 'fixture', workspace_root: '/tmp/fixture' }, build: command('process.exit(0)'), validation: { testpack: testpackPath }, output_dir: path.join(root, 'runs') }));
   const store = new SqliteTaskStore(path.join(root, 'control.sqlite')); const host = new TaskHost(store); await host.start();
@@ -87,9 +87,9 @@ async function fixture(readTurns: number, maxCandidates?: number, holdFirst = fa
   service = makeService();
   let server: http.Server; let api: ApiClient; let url: string;
   async function listen() {
-    server = createHttpServer(host, { host: '127.0.0.1', port: 0, workflowService: service });
+    server = createHttpServer(host, { host: '127.0.0.1', port: 0, workflowService: service, auth: await fixtureAccountService(store, root), accessToken: TEST_ACCESS_TOKEN });
     await new Promise<void>(resolve => server.once('listening', resolve));
-    const address = server.address(); assert.ok(address && typeof address === 'object'); url = `http://127.0.0.1:${address.port}`; api = new ApiClient(url);
+    const address = server.address(); assert.ok(address && typeof address === 'object'); url = `http://127.0.0.1:${address.port}`; api = new ApiClient(url, { token: TEST_ACCESS_TOKEN });
   }
   await listen();
   return { root, configPath, contexts, git, original, store, get api() { return api; }, get url() { return url; }, get service() { return service; },
@@ -127,8 +127,8 @@ test('public optimization exceeds 32 model turns and repairs a failed candidate 
     assert.equal(f.git('rev-parse', 'HEAD'), f.original);
     const events = await f.api.getOptimizationSessionEvents(id, 0, 200);
     assert.ok(events.events.some(event => event.kind === 'tool_call' && event.tool_name === 'record_candidate_decision'));
-    const cli = await executeWorkflowCommand(f.api, ['events', id, '--json', '--limit', '200']);
-    assert.equal(cli.ok, true); assert.match(cli.message, /edge-7/);
+    const sessionEvents = await f.api.getOptimizationSessionEvents(id, 0, 200);
+    assert.match(sessionEvents.events.map(event => event.text).join('\n'), /edge-7/);
     for (const filename of fs.readdirSync(record.agent_session!.directory)) {
       assert.equal(fs.readFileSync(path.join(record.agent_session!.directory, filename)).includes(Buffer.from('fixture-session-private-key')), false);
     }
@@ -457,7 +457,7 @@ test('cancelling a verified task confirms the same terminal state in the workflo
     const id = await f.start();
     for (let i = 0; i < 200 && !f.held; i++) await delay(20);
     assert.equal(f.held, true);
-    const response = await fetch(`${f.url}/v1/workflows/${encodeURIComponent(id)}/cancel`, { method: 'POST' });
+    const response = await fetch(`${f.url}/v1/workflows/${encodeURIComponent(id)}/cancel`, { method: 'POST', headers: testAuthorization });
     assert.equal(response.status, 202);
     assert.equal((await response.json() as { status: string }).status, 'CANCEL_REQUESTED');
     const record = await f.wait('CANCELLED');

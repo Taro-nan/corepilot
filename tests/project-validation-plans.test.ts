@@ -5,9 +5,9 @@ import path from 'node:path';
 import test from 'node:test';
 import { ApiClient } from '../src/client/api-client.js';
 import type { ProjectValidationPlans } from '../src/contracts/project-setup.js';
-import { runFixtureCli, startWebFixture } from './web-fixture.js';
+import { startWebFixture } from './web-fixture.js';
 
-test('Web and CLI find only matching project plans and keep each target baseline and qualification separate', async () => {
+test('Web API finds only matching project plans and keeps each target baseline and qualification separate', async () => {
   const f = await startWebFixture();
   try {
     fs.appendFileSync(path.join(f.repo, 'include', 'kernel.h'), '\nint kernel_extra(void);\n');
@@ -37,9 +37,6 @@ test('Web and CLI find only matching project plans and keep each target baseline
     assert.equal(result.plans[0].baseline.library, 'Fixture baseline');
     assert.ok(!JSON.stringify(result).includes(otherDraft.evidence.generated.package_id));
     assert.equal(result.current_testpack, null);
-    const cli = await runFixtureCli(f.url, f.token, ['project', 'validation-plans', project.project_id, '--function', 'kernel_extra']);
-    assert.equal(cli.code, 0, cli.stderr);
-    assert.deepEqual(JSON.parse(cli.stdout), result);
     const otherFunction = await api.projectAction(project.project_id, 'validation-plans?function_name=kernel') as ProjectValidationPlans;
     assert.equal(otherFunction.plans.length, 1);
     assert.equal(otherFunction.current_testpack?.function_name, 'kernel');

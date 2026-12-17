@@ -89,7 +89,7 @@ test('model receipts observe explicit OpenAI-compatible and DeepSeek cache field
 });
 
 test('model usage records preserve stage and each request without prompt contents', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-usage-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-usage-'));
   try {
     const record = createModelUsageRecorder(root, { stage: 'BUILD_PLANNING', model: 'example', project_id: 'project', operation_id: 'operation' });
     record({ request_count: 1, requests: [{ index: 1, started_at: '2026-01-01T00:00:00Z' }] });

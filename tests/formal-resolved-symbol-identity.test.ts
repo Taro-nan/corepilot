@@ -34,7 +34,7 @@ type Variation = 'named-mismatch' | 'generic-mismatch' | 'conflicting-fields' | 
 
 async function runFixture(variation: Variation) {
   const temp = path.resolve(os.tmpdir());
-  const root = fs.mkdtempSync(path.join(temp, 'corepilot-symbol-identity-'));
+  const root = fs.mkdtempSync(path.join(temp, 'phyopt-symbol-identity-'));
   assert.ok(path.resolve(root).startsWith(temp + path.sep));
   const candidateRoot = path.join(root, 'candidate'), evaluatorRoot = path.join(root, 'evaluator');
   fs.mkdirSync(candidateRoot); fs.mkdirSync(evaluatorRoot);
@@ -52,8 +52,8 @@ async function runFixture(variation: Variation) {
   let original = fs.readFileSync(script, 'utf8');
   if (variation === 'legacy-generated') {
     fs.mkdirSync(path.join(evaluatorRoot, 'support'));
-    fs.writeFileSync(path.join(evaluatorRoot, 'support', 'corepilot_test.py'), `class TestContext:\n  def emit(self):\n    return {"input_path": self.artifact_path, "resolved_symbol_path": self.artifact_path}\n`);
-    fs.writeFileSync(path.join(evaluatorRoot, 'support', 'test-correctness.py'), 'from corepilot_test import TestContext\n');
+    fs.writeFileSync(path.join(evaluatorRoot, 'support', 'phyopt_test.py'), `class TestContext:\n  def emit(self):\n    return {"input_path": self.artifact_path, "resolved_symbol_path": self.artifact_path}\n`);
+    fs.writeFileSync(path.join(evaluatorRoot, 'support', 'test-correctness.py'), 'from phyopt_test import TestContext\n');
     original += '\n// support/test-correctness.py\n';
   }
   const named = `resolved_cblas_sgemv_path:a[${performance ? 3 : 1}]`;

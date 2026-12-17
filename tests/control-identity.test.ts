@@ -10,7 +10,7 @@ import { ControlIdentityGuard, CONTROL_DATA_IDENTITY_FILE } from '../src/storage
 import { SqliteTaskStore } from '../src/storage/sqlite-task-store.js';
 
 function fixture() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-control-identity-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-control-identity-'));
   const dbPath = path.join(root, 'workflow.sqlite'), dataDir = path.join(root, 'data');
   fs.mkdirSync(dataDir);
   const store = new SqliteTaskStore(dbPath); store.init();

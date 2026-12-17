@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import type { ValidationTestPlan } from '../src/contracts/validation-assets.js';
+import type { ValidationAssetDraft, ValidationTestPlan } from '../src/contracts/validation-assets.js';
+import { ApiClient } from '../src/client/api-client.js';
 import type { ExperimentExecutionPlan } from '../src/contracts/runner-rpc.js';
 import { parseValidationTestPlan } from '../src/evaluator/validation-test-plan.js';
 import { entryResources, expandValidationInputs, validationInputRows } from '../src/evaluator/execution-matrix.js';
@@ -12,7 +13,7 @@ import { evaluatorContentSha256, loadFormalEvaluatorBundle } from '../src/evalua
 import { RunnerClient } from '../src/client/runner-client.js';
 import { startRunnerHttpServer } from '../src/runner/http-server.js';
 import { createFormalEvaluatorFixture } from './formal-evaluator-fixture.js';
-import { startWebFixture, runFixtureCli } from './web-fixture.js';
+import { startWebFixture } from './web-fixture.js';
 import { sourceTreeSha256 } from '../src/core/source-identity.js';
 
 const conditions = (): ValidationTestPlan => ({ schema_version: 1, resources: { cpu_set: '0-3', numa_node: 0 },
@@ -24,7 +25,7 @@ const conditions = (): ValidationTestPlan => ({ schema_version: 1, resources: { 
     ] } });
 
 test('formal steps use frozen manifest resources while an independent test can supply resolved resources', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-formal-resources-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-formal-resources-'));
   try {
     const fixture = createFormalEvaluatorFixture(root, { domain: 'saxpy' });
     const { execution_matrix: _matrix, ...savedPlan } = conditions();
@@ -63,7 +64,7 @@ test('matrix conditions reject impossible resources and preserve legacy plans', 
   ]) { const invalid = conditions(); mutate(invalid); assert.throws(() => parseValidationTestPlan(invalid)); }
 });
 
-test('saved matrix inventories expand once, survive CLI/API reads and fix AI inputs and both-side resources', async () => {
+test('saved matrix inventories expand once, survive API reads and fix AI inputs and both-side resources', async () => {
   const f = await startWebFixture();
   try {
     const project = f.projects.add({ name: 'Matrix', repository_root: f.repo, config_path: f.configPath });
@@ -77,9 +78,9 @@ test('saved matrix inventories expand once, survive CLI/API reads and fix AI inp
       workloads: [{ workload_id: 'small', parameters: { n: 16 }, threads: 1, critical: true, weight: 1 }] });
     assert.equal(saved.workloads.length, 1);
     assert.equal(saved.workloads[0].workload_id, 'small');
-    const cli = await runFixtureCli(f.url, f.token, ['project', 'validation', project.project_id, pkg, version, target]);
-    assert.equal(cli.code, 0, cli.stderr);
-    assert.deepEqual(JSON.parse(cli.stdout).test_plan.execution_matrix, saved.test_plan.execution_matrix);
+    const readBack = await new ApiClient(f.url, { token: f.token }).projectAction(project.project_id,
+      `validation-assets/${encodeURIComponent(pkg)}/${encodeURIComponent(version)}/${encodeURIComponent(target)}`) as ValidationAssetDraft;
+    assert.deepEqual(readBack.test_plan!.execution_matrix, saved.test_plan.execution_matrix);
     const resolved = f.projects.packageLoader.resolveSelection({ package_id: pkg, package_version: version, target_id: target });
     assert.equal(resolved.bundle.workloads.workloads.length, 4);
     assert.equal(new Set(resolved.bundle.workloads.workloads.map(x => x.workload_id)).size, 4);
@@ -101,7 +102,7 @@ test('saved matrix inventories expand once, survive CLI/API reads and fix AI inp
         assert.deepEqual(step.formal_context!.resources, resources);
         assert.equal(resources.cpu_set, workload.execution!.profile_id === 'node0' ? (workload.threads === 1 ? '0' : '0-1') : '4-7');
         assert.equal(step.command.environment.OMP_PROC_BIND, resources.omp_proc_bind);
-        assert.equal(step.command.environment.COREPILOT_TEST_SEED, '42');
+        assert.equal(step.command.environment.PHYOPT_TEST_SEED, '42');
       }
     }
     const generated = await service.generate(project, f.projects.config(project.project_id), pkg, version, target, 'correctness');
@@ -116,7 +117,7 @@ test('saved matrix inventories expand once, survive CLI/API reads and fix AI inp
 });
 
 test('formal Runner rejects tampered matrix CPU, thread and placement policies before executing', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-matrix-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-matrix-'));
   const evaluatorRoot = path.join(root, 'evaluator');
   const fixture = createFormalEvaluatorFixture(evaluatorRoot, { domain: 'saxpy', sampleCount: 2 });
   const write = (name: string, value: unknown) => fs.writeFileSync(path.join(evaluatorRoot, name), JSON.stringify(value));

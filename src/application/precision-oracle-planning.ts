@@ -8,10 +8,10 @@ import { matchPrecisionReferenceRule, type PrecisionReferenceMatchInput, type Pr
 import { observeGenerationModel } from '../model/generation-observer.js';
 import { budgetedFetch } from '../model/model-budget.js';
 import { modelErrorMessage } from '../model/model-error-message.js';
-import { modelReasoningEffort } from '../model/model-reasoning.js';
+import { modelThinkingLevel } from '../model/model-reasoning.js';
 import { createModelTransport, withModelAbortSignal, withModelInactivityTimeout } from '../model/model-transport.js';
 import { createModelUsageRecorder } from '../model/model-usage-store.js';
-import { COREPILOT_PI_PROVIDER_ID, createPiModels } from '../model/pi-provider.js';
+import { PHYOPT_PI_PROVIDER_ID, createPiModels } from '../model/pi-provider.js';
 import { readGitSourceLines } from '../workspace/git-source-lines.js';
 import { readOracleHeaderEvidence } from './precision-oracle-header-evidence.js';
 import type { TestingAssetService } from './testing-assets.js';
@@ -377,10 +377,10 @@ export async function planPrecisionOracles(input: Input,
   const { config, work } = input;
   const { apiKey } = resolveOptimizationApiKey(config);
   const clean = (text: string) => text.split(apiKey).join('[redacted]').replace(/Bearer\s+[\w.+/=-]+/gi, 'Bearer [redacted]');
-  const reasoning = modelReasoningEffort(config.model);
+  const reasoning = modelThinkingLevel(config.model);
   const models = createPiModels({ endpoint: config.model.endpoint, modelId: work.model, apiKey,
-    reasoningEffort: reasoning, maxOutputTokens: config.model.max_output_tokens });
-  const model = models.getModel(COREPILOT_PI_PROVIDER_ID, work.model);
+    maxOutputTokens: config.model.max_output_tokens });
+  const model = models.getModel(PHYOPT_PI_PROVIDER_ID, work.model);
   if (!model) throw new Error('当前项目模型不可用。');
   const transport = createModelTransport(resolveOptimizationProxy(config)?.proxy);
   try {

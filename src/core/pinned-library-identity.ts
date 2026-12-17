@@ -18,6 +18,6 @@ export function pinnedLibraryFiles(value: unknown): { files: PinnedLibraryFile[]
   if (total > 1024 * 1024 * 1024 || files.some((file, i) => i > 0 && (file.path === files[i - 1].path || file.path.startsWith(files[i - 1].path + '/')))) {
     throw new Error('无效的固定库文件清单。');
   }
-  const identity = createHash('sha256').update('corepilot-pinned-library-tree-v1\0').update(JSON.stringify(files)).digest('hex');
+  const identity = createHash('sha256').update('phyopt-pinned-library-tree-v1\0').update(JSON.stringify(files)).digest('hex');
   return { files, identity };
 }

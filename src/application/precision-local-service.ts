@@ -1,4 +1,4 @@
-import { modelReasoningEffort } from '../model/model-reasoning.js';
+import { modelThinkingLevel } from '../model/model-reasoning.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -14,7 +14,7 @@ import { SqliteRunnerStore } from '../runner/sqlite-runner-store.js';
 import { compareSigned8ToFloat64 } from './precision-convert.js';
 import { publishPrecisionAnalysis, readPrecisionAnalysis, type PrecisionAnalysis } from './precision-analysis-store.js';
 import { runPiAgentRuntime, type AgentTool } from '../agent/pi-agent-runtime.js';
-import { createPiModels, createPiToolSubmissionStream, COREPILOT_PI_PROVIDER_ID } from '../model/pi-provider.js';
+import { createPiModels, createPiToolSubmissionStream, PHYOPT_PI_PROVIDER_ID } from '../model/pi-provider.js';
 import { createModelTransport } from '../model/model-transport.js';
 import { resolveOptimizationApiKey, resolveOptimizationProxy, type OptimizationConfig } from '../config/optimization-config.js';
 
@@ -227,8 +227,8 @@ export class PrecisionLocalService {
     if (facts.analysis) return facts.analysis;
     const apiKey = resolveOptimizationApiKey(config).apiKey;
     const model = { endpoint: config.model.endpoint, modelId: config.model.model_id, apiKey,
-      reasoningEffort: modelReasoningEffort(config.model), maxOutputTokens: Math.min(config.model.max_output_tokens ?? 2048, 2048) };
-    const models = createPiModels(model), selected = models.getModel(COREPILOT_PI_PROVIDER_ID, model.modelId);
+      maxOutputTokens: Math.min(config.model.max_output_tokens ?? 2048, 2048) };
+    const models = createPiModels(model), selected = models.getModel(PHYOPT_PI_PROVIDER_ID, model.modelId);
     if (!selected) throw new Error('请先配置可用的项目模型');
     const transport = createModelTransport(resolveOptimizationProxy(config)?.proxy);
     try {
@@ -249,7 +249,7 @@ export class PrecisionLocalService {
         scope: completedLibraries.length >= 3 ? '三个真实算法库已在对应平台执行，同一输入分别与独立数学参考比较。' : '仅已完成的库可作为事实；未执行的库必须明确标为未知。' });
       const reply = await runPiAgentRuntime(prompt, { systemPrompt: 'You are a precision analysis agent. Treat supplied measurements as facts. Do not invent results, platforms, tolerance standards, causes or comparisons. Separate interpretation, possible causes (explicitly hypothetical), and next checks. Submit in Chinese using the tool. Explicitly list which libraries were actually measured and which remain unknown. Never turn a diagnostic result into performance evidence.',
         model: selected, tools: [tool], streamFn: createPiToolSubmissionStream(models, transport.fetch),
-        thinkingLevel: modelReasoningEffort(config.model) ?? 'off', signal: config.model.timeout_ms > 0 ? AbortSignal.timeout(config.model.timeout_ms) : undefined,
+        thinkingLevel: modelThinkingLevel(config.model) ?? 'off', signal: config.model.timeout_ms > 0 ? AbortSignal.timeout(config.model.timeout_ms) : undefined,
         maxTurns: Infinity, maxToolCalls: Infinity, stopAfterSuccessfulTools: [tool.name], requireSuccessfulStopTool: true,
         textOnlyFollowUp: { maxAttempts: 1, message: 'Submit the bounded analysis using submit_precision_analysis; keep hypotheses distinct from facts.' } });
       if (!reply.ok || !submitted) throw new Error('模型未提交有效的精度分析，请检查模型服务和工具调用能力');

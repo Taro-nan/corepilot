@@ -17,7 +17,7 @@ async function availablePort(): Promise<number> {
 }
 
 test('CLI starts existing deployments, preserves identities and keeps legacy reads available when a marker is missing', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-control-startup-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-control-startup-'));
   const db = path.join(root, 'workflow.sqlite'), data = path.join(root, 'data'), alternate = path.join(root, 'other-data');
   fs.mkdirSync(data); fs.writeFileSync(path.join(data, 'legacy.txt'), 'preserve');
   const legacy = new DatabaseSync(db); legacy.exec("CREATE TABLE legacy_record (value TEXT); INSERT INTO legacy_record VALUES ('keep')"); legacy.close();
@@ -29,7 +29,7 @@ test('CLI starts existing deployments, preserves identities and keeps legacy rea
     const args = ['--import', 'tsx', 'src/entry.ts', 'backend', 'serve', '--transport', 'mock', '--host', '127.0.0.1', '--port', String(port),
       '--db', db, '--data-dir', dataDir, ...(initialize ? ['--initialize-control-data'] : [])];
     const child = spawn(process.execPath, args, { cwd: process.cwd(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, COREPILOT_SERVER_TOKEN: token, COREPILOT_MANAGED_BACKEND_TOKEN: shutdown } });
+      env: { ...process.env, PHYOPT_SERVER_TOKEN: token, PHYOPT_MANAGED_BACKEND_TOKEN: shutdown } });
     running = child;
     let diagnostic = '';
     child.stdout?.on('data', chunk => { diagnostic += String(chunk); }); child.stderr?.on('data', chunk => { diagnostic += String(chunk); });
@@ -44,7 +44,7 @@ test('CLI starts existing deployments, preserves identities and keeps legacy rea
     return {
       identity: () => fetch(url + '/v1/control-identity', { headers }),
       async stop() {
-        const response = await fetch(url + '/v1/admin/shutdown', { method: 'POST', headers: { ...headers, 'x-corepilot-shutdown-token': shutdown } });
+        const response = await fetch(url + '/v1/admin/shutdown', { method: 'POST', headers: { ...headers, 'x-phyopt-shutdown-token': shutdown } });
         assert.equal(response.status, 202);
         const deadline = new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Control did not stop')), 10_000).unref());
         await Promise.race([exited, deadline]); running = null;

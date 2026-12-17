@@ -13,6 +13,7 @@ import { stageAndInspectBaselineBundle } from '../workspace/baseline-bundle-stag
 import type { ExecutionMachineService } from './execution-machine-service.js';
 import type { ValidationAssetsService } from './validation-assets-service.js';
 import { ApiError } from '../core/api-error.js';
+import { writeFileAtomic } from '../storage/atomic-file.js';
 
 async function fileDigest(filename: string): Promise<string> {
   const hash = createHash('sha256');
@@ -122,8 +123,7 @@ export class BaselineBundleService {
 
   private writeCheck(project: ProjectRecord, id: string, check: BaselineImportCheck & { definition?: BinaryBundleBaselineDefinition }) {
     const filename = path.join(this.root(project, id), 'inspection.json');
-    fs.writeFileSync(filename + '.tmp', JSON.stringify(check, null, 2) + '\n', { mode: 0o600 });
-    fs.renameSync(filename + '.tmp', filename);
+    writeFileAtomic(filename, JSON.stringify(check, null, 2) + '\n');
   }
 
   async list(project: ProjectRecord, packageId: string, version: string, targetId: string) {

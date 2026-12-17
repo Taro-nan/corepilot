@@ -42,15 +42,15 @@ for role in cfg['roles']:
         if sha(target)!=dep['sha256'].lower(): raise RuntimeError('staged dependency hash mismatch')
         copied[name]=dep['sha256'].lower()
     env={'PATH':'/usr/bin:/bin','HOME':root,'LANG':'C.UTF-8','OMP_NUM_THREADS':'1','OMP_DYNAMIC':'FALSE',
-         'OPENBLAS_NUM_THREADS':'1','GOTO_NUM_THREADS':'1','COREPILOT_DIAGNOSTIC_ROLE':role['role'],
-         'COREPILOT_DIAGNOSTIC_LIBRARY':staged,'COREPILOT_DIAGNOSTIC_API':role['api'],
+         'OPENBLAS_NUM_THREADS':'1','GOTO_NUM_THREADS':'1','PHYOPT_DIAGNOSTIC_ROLE':role['role'],
+         'PHYOPT_DIAGNOSTIC_LIBRARY':staged,'PHYOPT_DIAGNOSTIC_API':role['api'],
          'LD_LIBRARY_PATH':role_dir}
     preloads=[os.path.join(role_dir,os.path.basename(name)) for name in role.get('preload_paths',[])]
     if preloads:
         if any(not os.path.isfile(name) for name in preloads): raise RuntimeError('diagnostic preload is not a staged dependency')
         env['LD_PRELOAD']=':'.join(preloads)
-        env['COREPILOT_EXPECTED_PRELOADS']=json.dumps(preloads)
-    guard=${JSON.stringify(`import json, os, sys\n${VERIFY_TESTING_PRELOADS_PYTHON}\n_corepilot_verify_preloads()\nexec(compile(sys.argv[1], '<diagnostic>', 'exec'))`)}
+        env['PHYOPT_EXPECTED_PRELOADS']=json.dumps(preloads)
+    guard=${JSON.stringify(`import json, os, sys\n${VERIFY_TESTING_PRELOADS_PYTHON}\n_phyopt_verify_preloads()\nexec(compile(sys.argv[1], '<diagnostic>', 'exec'))`)}
     with tempfile.TemporaryFile(dir=root) as out, tempfile.TemporaryFile(dir=root) as err:
         p=subprocess.run([sys.executable,'-c',guard,cfg['code']],cwd=root,env=env,stdout=out,stderr=err)
         def tail(f, limit):

@@ -21,6 +21,12 @@ import type { ExecutionMachineRecord } from '../contracts/execution-machine.js';
 import { taskStatusForExecutionOutcome, type OptimizationWorkflowRecord, type WorkflowExecutionOutcomePatch, type WorkflowExperimentIntent } from '../contracts/workflow.js';
 import { OptimizationIntakeAmbiguousError, OptimizationIntakeClosedError, OptimizationIntakeConflictError, type OptimizationIntakeStatus } from '../contracts/optimization-intake.js';
 import { isControlIdentityId } from '../contracts/control-identity.js';
+import { UserStore } from './user-store.js';
+import { ModelCredentialStore } from './model-credential-store.js';
+import { ProjectSourceStore } from './project-source-store.js';
+import { LibraryAssetStore } from './library-asset-store.js';
+import { OptRunStore } from './opt-run-store.js';
+import { ExecutionMachineStore } from './execution-machine-store.js';
 
 interface TaskRow {
   task_id: string; request_id: string; status: string; target_json: string; schema_version: number; is_mock: number;
@@ -54,21 +60,39 @@ function sameCandidateSource(left: Candidate['source'], right: Candidate['source
   });
 }
 
-/** SQLite 只保存通用任务、服务租约和 public workflow。 */
 export class SqliteTaskStore implements TaskStore {
   private readonly db: DatabaseSync;
+  readonly users: UserStore;
+  readonly optRuns: OptRunStore;
+  readonly modelCredentials: ModelCredentialStore;
+  readonly projectSources: ProjectSourceStore;
+  readonly libraryAssets: LibraryAssetStore;
+  /** 结构化机器表（execution_machines + runner_endpoints）；旧库尚未迁移时读取端走 record_json 回退。 */
+  private readonly executionMachines: ExecutionMachineStore;
   private closed = false;
 
   constructor(dbPath: string) {
     const absolute = path.resolve(dbPath);
     fs.mkdirSync(path.dirname(absolute), { recursive: true });
     this.db = new DatabaseSync(absolute);
+    this.users = new UserStore(this.db, write => this.transaction(write));
+    this.optRuns = new OptRunStore(this.db, write => this.transaction(write));
+    this.modelCredentials = new ModelCredentialStore(this.db);
+    this.projectSources = new ProjectSourceStore(this.db);
+    this.libraryAssets = new LibraryAssetStore(this.db);
+    this.executionMachines = new ExecutionMachineStore(this.db);
     // Keep ordinary writer overlaps tolerable without blocking Node's event
     // loop long enough for repeated read requests to starve lease heartbeats.
     this.db.exec('PRAGMA busy_timeout = 1000');
   }
 
   init(): void {
+    this.users.init();
+    this.optRuns.init();
+    this.modelCredentials.init();
+    this.projectSources.init();
+    this.libraryAssets.init();
+    this.executionMachines.init();
     this.db.exec(`
       PRAGMA foreign_keys = ON;
       CREATE TABLE IF NOT EXISTS projects (
@@ -317,8 +341,10 @@ export class SqliteTaskStore implements TaskStore {
 
   renewLease(ownerId: string, ttlMs: number): boolean {
     const now = Date.now();
-    const result = this.db.prepare('UPDATE host_lease SET expires_at = ? WHERE lease_key = 1 AND owner_id = ? AND expires_at > ?')
-      .run(new Date(now + ttlMs).toISOString(), ownerId, new Date(now).toISOString());
+    // 只要租约仍登记在本进程名下，就允许续租；即使前一次租约刚好过期，例如系统休眠导致心跳暂停。
+    // 如果另一个 host 已接管，owner_id 会变化，这里的条件不会命中，本进程仍然会失去执行权。
+    const result = this.db.prepare('UPDATE host_lease SET expires_at = ? WHERE lease_key = 1 AND owner_id = ?')
+      .run(new Date(now + ttlMs).toISOString(), ownerId);
     return Number(result.changes) === 1;
   }
 
@@ -677,14 +703,25 @@ export class SqliteTaskStore implements TaskStore {
   }
 
   listExecutionMachines(): ExecutionMachineRecord[] {
+    if (!this.legacyMachineTable()) return this.executionMachines.records() as ExecutionMachineRecord[];
     return (this.db.prepare('SELECT record_json FROM execution_machines ORDER BY machine_id').all() as unknown as JsonRecordRow[]).map(row => JSON.parse(row.record_json) as ExecutionMachineRecord);
   }
 
   getExecutionMachine(machineId: string): ExecutionMachineRecord | null {
+    if (!this.legacyMachineTable()) return (this.executionMachines.record(machineId) ?? null) as ExecutionMachineRecord | null;
     return this.readJsonRecord<ExecutionMachineRecord>('SELECT record_json FROM execution_machines WHERE machine_id = ?', machineId);
   }
 
+  /** 旧库的 execution_machines 仍是 record_json 结构；迁移后由结构化列与 runner_endpoints 接管读取。 */
+  private legacyMachineTable(): boolean {
+    const columns = (this.db.prepare("PRAGMA table_info('execution_machines')").all() as Array<{ name?: unknown }>)
+      .map(row => String(row.name));
+    return columns.length > 0 && !columns.includes('host');
+  }
+
   saveExecutionMachine(machine: ExecutionMachineRecord, expectedRevision?: number): boolean {
+    // 迁移后的结构化表没有 record_json 列，写入由机器管理接口（/v1/machines/admin）负责；这里给出可读错误而不是 SQL 列错误。
+    if (!this.legacyMachineTable()) throw new Error('机器登记写入已由机器管理接口接管，请通过 /v1/machines/admin 保存。');
     if (expectedRevision === undefined) {
       this.db.prepare('INSERT INTO execution_machines (machine_id, revision, record_json) VALUES (?, ?, ?)').run(machine.machine_id, machine.revision, JSON.stringify(machine));
       return true;

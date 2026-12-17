@@ -6,7 +6,7 @@ import { PiModelProvider } from '../dist/model/pi-provider.js';
 const benchmarkSource = path.resolve(process.env.IPPI_PRECISION_SOURCE ?? 'D:/Projects/phytium/ippi/ippi-ft/benchmark/precision_pipeline_20261116');
 const runSuffix = new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14);
 const benchmarkRoot = path.resolve(process.env.IPPI_PRECISION_ROOT ?? `D:/Projects/phytium/ippi/ippi-ft/benchmark/precision_pipeline_20261116_product_${runSuffix}`);
-const dataRoot = path.resolve(process.env.COREPILOT_DATA_DIR ?? 'D:/Projects/corepilot/corepilot-data');
+const dataRoot = path.resolve(process.env.PHYOPT_DATA_DIR ?? 'D:/Projects/phyopt/phyopt-data');
 const runRoot = path.join(dataRoot, 'precision-agent', 'ippi-nine-20261116');
 const functions = [
   'ippiMean_16s_C3R', 'ippiMean_32f_C1R', 'ippiMean_32f_C3CMR',
@@ -50,7 +50,7 @@ async function modelCall(provider, name, task, context, constraints) {
 }
 
 const apiKey = process.env.DEEPSEEK_API_KEY;
-if (!apiKey?.trim()) throw new Error('DEEPSEEK_API_KEY is not available to CorePilot');
+if (!apiKey?.trim()) throw new Error('DEEPSEEK_API_KEY is not available to Phyopt');
 if (!fs.existsSync(benchmarkSource)) throw new Error(`benchmark source does not exist: ${benchmarkSource}`);
 if (!fs.existsSync(benchmarkRoot)) {
   fs.cpSync(benchmarkSource, benchmarkRoot, { recursive: true, filter: source => {
@@ -61,7 +61,7 @@ if (!fs.existsSync(benchmarkRoot)) {
 }
 
 const provider = new PiModelProvider({
-  modelId: process.env.COREPILOT_PRECISION_MODEL ?? 'deepseek-flash',
+  modelId: process.env.PHYOPT_PRECISION_MODEL ?? 'deepseek-flash',
   endpoint: 'https://api.deepseek.com/v1',
   apiKey,
   maxRetries: 2,
@@ -78,11 +78,11 @@ const evidence = {
 const plan = await modelCall(provider, 'test-program-plan',
   '为以下九个 IPPI-FT/HMPPI/Intel IPPI 精度接口设计并编写可审阅的统一测试程序方案。必须覆盖相同输入、五个主尺寸、独立参考、误差统计、保护区、重复调用和后端函数映射。请明确哪些代码可以复用，哪些地方需要逐接口处理。输出应包含可执行测试程序设计和检查清单。',
   JSON.stringify(evidence),
-  '你是 CorePilot 精度测试程序生成器。只依据给出的工程事实，不虚构库行为；区分已知代码、待核实语义和建议检查。');
+  '你是 Phyopt 精度测试程序生成器。只依据给出的工程事实，不虚构库行为；区分已知代码、待核实语义和建议检查。');
 
 write('execution-scope.json', JSON.stringify({ functions, benchmark_root: benchmarkRoot, model: provider.model }, null, 2));
 
-// Execute the existing project test assets through the CorePilot orchestration process.
+// Execute the existing project test assets through the Phyopt orchestration process.
 await run('python', ['run_intel.py'], benchmarkRoot);
 await run('python', ['stage.py', 'build'], benchmarkRoot);
 await waitRemote('status', /results\/build_progress\.json[\s\S]*?"stage":\s*"complete"/);
@@ -109,12 +109,12 @@ write('facts.json', JSON.stringify(facts, null, 2));
 const analysis = await modelCall(provider, 'analysis',
   '分析这次九个接口三库精度测试。只把 facts 中明确出现的结果作为事实；对差异给出可能原因并标记为推测；说明测试是否完整、哪些接口完全一致、哪些接口在特殊输入下存在误差。不得把模型判断当成测试通过结论。',
   JSON.stringify({ functions, facts }),
-  '你是 CorePilot 精度分析器。必须区分测量事实、独立参考、误差、假设和后续检查；不得补写缺失数据。');
+  '你是 Phyopt 精度分析器。必须区分测量事实、独立参考、误差、假设和后续检查；不得补写缺失数据。');
 
 const report = await modelCall(provider, 'report',
   '根据测试方案、完整测试事实和分析结果，撰写一份中文工程报告。报告必须包括：执行范围、后端调用、输入和尺寸、每个接口的精度结果、特殊输入异常、完整性、复现路径和限制。不要把未测内容写成通过。',
   JSON.stringify({ functions, plan, facts, analysis }),
-  '你是 CorePilot 工程报告生成器。报告中的数字只能来自 facts；模型解释和事实必须分开；明确本报告不代表性能 Evidence。');
+  '你是 Phyopt 工程报告生成器。报告中的数字只能来自 facts；模型解释和事实必须分开；明确本报告不代表性能 Evidence。');
 
 json('run.json', { status: 'SUCCEEDED', model: provider.model, functions, benchmark_root: benchmarkRoot, artifacts: ['test-program-plan.md', 'analysis.md', 'report.md', 'facts.json', 'execution-scope.json'] });
-console.log(`CorePilot precision pipeline complete: ${runRoot}`);
+console.log(`Phyopt precision pipeline complete: ${runRoot}`);

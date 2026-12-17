@@ -1,10 +1,11 @@
+import { loginAsRoot } from './auth-fixture.js';
 import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
 import { startWebFixture } from '../../tests/web-fixture.js';
 
 test('manages categories, library names and permanent deletion', async ({ page }) => {
-  const fixture = await startWebFixture({ webRoot: process.env.COREPILOT_PRECISION_WEBROOT });
+  const fixture = await startWebFixture({ webRoot: process.env.PHYOPT_PRECISION_WEBROOT });
   try {
     const image = fixture.projects.add({ name: 'Image source', category: 'IPPI', repository_root: fixture.repo, config_path: fixture.configPath });
     const otherRoot = path.join(fixture.root, 'other-source'); fs.mkdirSync(otherRoot);
@@ -22,8 +23,7 @@ test('manages categories, library names and permanent deletion', async ({ page }
     fixture.testing.assets.setArchived(legacyLib.asset_id, true);
     await page.route('**/v1/precision-agent/projects/**/inventory', route => route.fulfill({ json: { inventory: { inventory_id: 'test', entries: [] }, mappings: [] } }));
     await page.goto(fixture.url);
-    await page.getByLabel('管理员访问凭据').fill(fixture.token);
-    await page.getByRole('button', { name: '进入工作台' }).click();
+    await loginAsRoot(page);
     await page.getByLabel('当前项目').selectOption(image.project_id);
     await page.getByRole('navigation').getByRole('button', { name: '精度对比', exact: true }).click();
     const category = page.getByLabel('类别', { exact: true });

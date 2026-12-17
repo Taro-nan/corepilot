@@ -9,7 +9,7 @@ import type { CatalogItem } from './Configuration';
 import { request } from './api';
 import { Field, Panel, Feedback, time, Disclosure } from './components';
 import { ValidationAssetsEditor, type ValidationEditorDraft } from './ValidationAssetsEditor';
-import type { TaskPreparationContext } from './TaskComposer';
+import type { TaskPreparationContext } from './optrun/types';
 import { BaselinePicker } from './BaselinePicker';
 import './build-validation.css';
 

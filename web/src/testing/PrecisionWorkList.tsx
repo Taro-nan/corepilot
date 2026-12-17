@@ -1,10 +1,30 @@
 import React, { useEffect, useState } from 'react';
+import { Icon } from '../components';
 import { CONTROL_GUARD_HEADER } from '../../../src/contracts/control-identity';
 import { controlRoute } from '../../../src/client/control-identity-route';
 import { api, request } from '../api';
-import { Panel, time } from '../components';
 
 type WorkSummary = { work_id: string; workflow?: 'ORACLE_BASELINE'; phase: string; message: string; model: string; total: number; completed: number; updated_at: string };
+
+const PHASE: Record<string, { text: string; tone: string }> = {
+  PLANNING: { text: '生成中', tone: 'warn' },
+  PLAN_IN_FLIGHT: { text: '生成中', tone: 'warn' },
+  AWAITING_APPROVAL: { text: '待审阅', tone: 'info' },
+  RUNNING: { text: '进行中', tone: 'info' },
+  REPORTING: { text: '生成报告', tone: 'warn' },
+  REPORT_IN_FLIGHT: { text: '生成报告', tone: 'warn' },
+  STOPPED: { text: '已暂停', tone: 'quiet' },
+  COMPLETED: { text: '已完成', tone: 'ok' },
+  PARTIAL: { text: '部分完成', tone: 'warn' },
+  FAILED: { text: '失败', tone: 'bad' },
+  UNKNOWN: { text: '待核对', tone: 'warn' },
+};
+
+function when(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '—';
+  return date.toLocaleString('zh-CN', { hour12: false });
+}
 
 export function PrecisionWorkList({ projectId, open }: { projectId?: string; open: (id: string) => void }) {
   const [works, setWorks] = useState<WorkSummary[]>([]);
@@ -22,10 +42,30 @@ export function PrecisionWorkList({ projectId, open }: { projectId?: string; ope
     void refresh(); const timer = window.setInterval(() => void refresh(), 10000);
     return () => { active = false; window.clearInterval(timer); };
   }, [projectId]);
-  if (!works.length) return null;
-  return <Panel title="精度对比方案与任务"><div className="table-scroll"><table><thead><tr><th>接口进度</th><th>当前状态</th><th>更新时间</th><th /></tr></thead><tbody>
-    {works.map(work => <tr key={work.work_id}><td>{work.completed} / {work.total}<small>{work.model}</small></td><td>{work.message}</td><td>{time(work.updated_at)}</td>
-      <td>{work.workflow === 'ORACLE_BASELINE' ? <a href={`#/precision/${encodeURIComponent(work.work_id)}`}>查看方案</a>
-        : <button type="button" className="text-btn" onClick={() => open(work.work_id)}>查看任务</button>}</td></tr>)}
-  </tbody></table></div></Panel>;
+
+  return <section className="panel">
+    <div className="heading">
+      <h2><Icon name="clock" />运行记录</h2>
+      <small>{works.length} 条</small>
+    </div>
+    <div className="pad">
+      {!works.length
+        ? <div className="empty"><Icon name="clock" size={28} /><b>还没有对比记录</b><span>新建对比后，进度和结果会出现在这里。</span></div>
+        : works.map(work => {
+          const phase = PHASE[work.phase] ?? { text: work.phase, tone: 'quiet' };
+          return <div className="record" key={work.work_id}>
+            <div className="record-main">
+              <b>{work.workflow === 'ORACLE_BASELINE' ? '精度对比方案' : '精度对比'} · {work.work_id.slice(0, 8)}</b>
+              <span>{work.completed} / {work.total} 个接口</span>
+              <span className="record-model">{work.model}</span>
+            </div>
+            <span className={'tag ' + phase.tone} title={work.message}>{phase.text}</span>
+            <time dateTime={work.updated_at}>{when(work.updated_at)}</time>
+            {work.workflow === 'ORACLE_BASELINE'
+              ? <a className="link" href={'#/precision/' + encodeURIComponent(work.work_id)}>查看方案<Icon name="arrow" size={14} /></a>
+              : <button type="button" className="link" onClick={() => open(work.work_id)}>查看任务<Icon name="arrow" size={14} /></button>}
+          </div>;
+        })}
+    </div>
+  </section>;
 }

@@ -5,13 +5,12 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { ApiClient } from '../src/client/api-client.js';
-import { executeWorkflowCommand } from '../src/client/workflow-commands.js';
 import { experimentReview } from '../src/application/experiment-review.js';
-import { verifyExperimentReview } from '../src/application/experiment-review-verification.js';
+import { verifyExperimentReview, verifyExperimentReviewBytes } from './helpers/experiment-review-verification.js';
 import { OptimizationRuntime } from '../src/core/optimization-runtime.js';
 import { validationTestpackDigest } from '../src/testpack/validation-freeze.js';
 import type { Experiment, Measurement } from '../src/contracts/optimization-domain.js';
-import { startWebFixture, runFixtureCli } from './web-fixture.js';
+import { startWebFixture } from './web-fixture.js';
 import { seedBlockedValidation } from './validation-recovery-fixture.js';
 import { seedApprovalFacts } from './workflow-approval-fixture.js';
 
@@ -29,12 +28,6 @@ test('failed experiment export is a private whitelist and does not invent a miss
     f.store.appendMeasurement(raw);
     f.store.appendMeasurement({ ...raw, measurement_id: `measurement:${randomUUID()}`, sample_index: 0, value: 99 });
     const before = f.store.getExperiment(seeded.experiment.experiment_id), beforeRows = f.store.listMeasurements(seeded.experiment.experiment_id);
-    const help = await runFixtureCli(f.url, f.token, ['evidence', '--help']);
-    assert.equal(help.code, 0, help.stderr);
-    assert.match(help.stdout, /verify-experiment-review/);
-    const actionHelp = await runFixtureCli(f.url, f.token, ['evidence', 'verify-experiment-review', '--help']);
-    assert.equal(actionHelp.code, 0, actionHelp.stderr);
-    assert.match(actionHelp.stdout, /verify-experiment-review/);
     const api = new ApiClient(f.url, { token: f.token });
     const missing = await fetch(`${f.url}/v1/workflows/${encodeURIComponent(seeded.workflowId)}/experiments/missing/review`,
       { headers: { authorization: `Bearer ${f.token}` } });
@@ -55,34 +48,17 @@ test('failed experiment export is a private whitelist and does not invent a miss
     assert.equal(JSON.stringify(value).includes(secret), false);
     assert.equal(JSON.stringify(value).includes(seeded.workflowId), false);
     assert.equal(JSON.stringify(value).includes(seeded.experiment.experiment_id), false);
-    const maliciousOutput = path.join(f.root, 'must-not-be-created.json');
-    const maliciousApi = { getExperimentReview: async () => ({ review: { ...value, private_path: secret } }) } as unknown as ApiClient;
-    await assert.rejects(executeWorkflowCommand(maliciousApi, ['experiment-review', seeded.workflowId,
-      '--experiment', seeded.experiment.experiment_id, '--output', maliciousOutput]));
-    assert.equal(fs.existsSync(maliciousOutput), false);
-    const nestedApi = { getExperimentReview: async () => ({ review: { ...value,
-      performance: value.performance.map((row: object) => ({ ...row, private_path: secret })) } }) } as unknown as ApiClient;
-    await assert.rejects(executeWorkflowCommand(nestedApi, ['experiment-review', seeded.workflowId,
-      '--experiment', seeded.experiment.experiment_id, '--output', maliciousOutput]));
-    assert.equal(fs.existsSync(maliciousOutput), false);
+    // Any server payload must pass the whitelist before bytes are written for review.
+    const serialized = (review: unknown) => Buffer.from(`${JSON.stringify(review, null, 2)}\n`, 'utf8');
+    assert.throws(() => verifyExperimentReviewBytes(serialized({ ...value, private_path: secret })));
+    assert.throws(() => verifyExperimentReviewBytes(serialized({ ...value,
+      performance: value.performance.map((row: object) => ({ ...row, private_path: secret })) })));
     const output = path.join(f.root, 'review.json');
-    const exported = await runFixtureCli(f.url, f.token, ['workflow', 'experiment-review', seeded.workflowId,
-      '--experiment', seeded.experiment.experiment_id, '--output', output, '--json']);
-    assert.equal(exported.code, 0, exported.stderr);
-    const bytes = fs.readFileSync(output), receipt = JSON.parse(exported.stdout);
-    assert.equal(receipt.sha256, hash(bytes));
-    assert.equal(receipt.review, 'REVIEW_REQUIRED');
+    const bytes = serialized(value);
+    fs.writeFileSync(output, bytes);
     assert.equal(bytes.toString().includes(secret), false);
-    const verified = await runFixtureCli(f.url, f.token, ['evidence', 'verify-experiment-review', output, '--sha256', receipt.sha256, '--json']);
-    assert.equal(verified.code, 0, verified.stderr);
-    assert.equal(JSON.parse(verified.stdout).recalculation, 'NOT_AVAILABLE');
-    const wrongHash = await runFixtureCli(f.url, f.token, ['evidence', 'verify-experiment-review', output, '--sha256', '0'.repeat(64), '--json']);
-    assert.notEqual(wrongHash.code, 0);
-    assert.equal(JSON.parse(wrongHash.stderr).code, 'EXPERIMENT_REVIEW_VERIFICATION_FAILED');
-    const collision = await runFixtureCli(f.url, f.token, ['workflow', 'experiment-review', seeded.workflowId,
-      '--experiment', seeded.experiment.experiment_id, '--output', output, '--json']);
-    assert.notEqual(collision.code, 0);
-    assert.deepEqual(fs.readFileSync(output), bytes);
+    assert.equal(verifyExperimentReview(output, hash(bytes)).recalculation, 'NOT_AVAILABLE');
+    assert.throws(() => verifyExperimentReview(output, '0'.repeat(64)), /SHA-256 不匹配/);
     assert.deepEqual(f.store.getExperiment(seeded.experiment.experiment_id), before);
     assert.deepEqual(f.store.listMeasurements(seeded.experiment.experiment_id), beforeRows);
     assert.equal(f.store.getCandidateApproval(seeded.candidate.candidate_id), null);
@@ -134,13 +110,9 @@ test('failed complete samples can be recalculated without promoting the recorded
     const apiReview = await api.getExperimentReview(seeded.workflowId, failedId);
     assert.equal((apiReview.review.calculation as { status: string }).status, 'COMPUTED');
     const output = path.join(f.root, 'failed-review.json');
-    const exported = await runFixtureCli(f.url, f.token, ['workflow', 'experiment-review', seeded.workflowId,
-      '--experiment', failedId, '--output', output, '--json']);
-    assert.equal(exported.code, 0, exported.stderr);
-    const bytes = fs.readFileSync(output), receipt = JSON.parse(exported.stdout);
-    const verified = await runFixtureCli(f.url, f.token, ['evidence', 'verify-experiment-review', output, '--sha256', receipt.sha256, '--json']);
-    assert.equal(verified.code, 0, verified.stderr);
-    assert.equal(JSON.parse(verified.stdout).recalculation, 'MATCH');
+    const bytes = Buffer.from(`${JSON.stringify(apiReview.review, null, 2)}\n`, 'utf8');
+    fs.writeFileSync(output, bytes);
+    assert.equal(verifyExperimentReview(output, hash(bytes)).recalculation, 'MATCH');
     const corrupt = (mutate: (doc: any) => void) => {
       const doc = JSON.parse(bytes.toString()); mutate(doc);
       const modified = Buffer.from(`${JSON.stringify(doc, null, 2)}\n`);

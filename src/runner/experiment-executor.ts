@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { illegalInstructionEvidence } from '../contracts/experiment-failure.js';
 import { observeMeasurementEnvironment } from './measurement-environment.js';
 import { MachineCoordinator } from './machine-coordinator.js';
+import { writeFileAtomic } from '../storage/atomic-file.js';
 import path from 'node:path';
 import {
   OPTIMIZATION_DOMAIN_SCHEMA_VERSION,
@@ -1085,12 +1086,10 @@ export class ExperimentExecutor {
     if (!record.output_directory) return;
     fs.mkdirSync(record.output_directory, { recursive: true });
     const manifest = path.join(path.dirname(record.output_directory), 'run.json');
-    const temporary = manifest + '.tmp';
-    fs.writeFileSync(temporary, JSON.stringify({ experiment: record.experiment, source: record.candidate,
+    writeFileAtomic(manifest, JSON.stringify({ experiment: record.experiment, source: record.candidate,
       current_step: record.current_step, failure: record.failure, commands: record.steps, build_directory: record.build_directory,
       logs: { stdout: path.join(record.output_directory, 'stdout.log'), stderr: path.join(record.output_directory, 'stderr.log') },
       artifacts: executionOutput(record.output_directory).artifacts }, null, 2) + '\n');
-    fs.renameSync(temporary, manifest);
   }
 
   private requireInitialized(): void {
@@ -1608,9 +1607,9 @@ function applyDeclaredResources(step: ExperimentExecutionStep, mode: ResourceEnf
       OMP_DYNAMIC: 'FALSE',
       OMP_PLACES: step.command.environment.OMP_PLACES ?? 'cores',
       OMP_PROC_BIND: resources.omp_proc_bind ?? step.command.environment.OMP_PROC_BIND ?? 'spread',
-      COREPILOT_DECLARED_CPU_SET: resources.cpu_set,
-      COREPILOT_DECLARED_NUMA_NODE: String(resources.numa_node),
-      COREPILOT_RESOURCE_ENFORCEMENT: mode === 'REQUIRED' ? 'ENFORCED' : 'NOT_ENFORCED',
+      PHYOPT_DECLARED_CPU_SET: resources.cpu_set,
+      PHYOPT_DECLARED_NUMA_NODE: String(resources.numa_node),
+      PHYOPT_RESOURCE_ENFORCEMENT: mode === 'REQUIRED' ? 'ENFORCED' : 'NOT_ENFORCED',
     },
   };
 }

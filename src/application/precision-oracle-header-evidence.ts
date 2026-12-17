@@ -39,7 +39,7 @@ function manifest(asset: TestingAsset, id: string, expected: string): string {
   // Keep the same ordering and identity algorithm as TestingAssetService.finalize.
   const hash = createHash('sha256').update(entry).update('\0');
   for (const file of asset.files) hash.update(file.path).update('\0').update(file.sha256).update('\0');
-  if (preloads.length) for (const item of ['corepilot-preload-paths-v1', ...preloads]) hash.update(item).update('\0');
+  if (preloads.length) for (const item of ['phyopt-preload-paths-v1', ...preloads]) hash.update(item).update('\0');
   if (hash.digest('hex') !== expected) throw new Error(`固定库包 ${id} 的清单摘要已变化。`);
   return JSON.stringify([asset.asset_id, asset.state, asset.sha256, asset.entry_path, asset.entries, preloads, asset.files]);
 }

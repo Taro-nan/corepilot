@@ -1,3 +1,4 @@
+import { loginAsRoot } from './auth-fixture.js';
 import { test, expect } from '@playwright/test';
 import { startWebFixture } from '../../tests/web-fixture.js';
 
@@ -12,8 +13,7 @@ test('machine capabilities show observed values and preserve unknown for an olde
       machine('old', '旧 Runner', {}),
     ] } }));
     await page.goto(fixture.url);
-    await page.getByLabel('管理员访问凭据').fill(fixture.token);
-    await page.getByRole('button', { name: '进入工作台' }).click();
+    await loginAsRoot(page);
     await page.getByRole('navigation').getByRole('button', { name: '执行机器', exact: true }).click();
     const current = page.locator('.machine-card').filter({ hasText: '新 Runner' });
     await expect(current).toContainText('协作式整机通道');

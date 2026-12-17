@@ -5,7 +5,7 @@ import type { HarnessEvent } from '@earendil-works/pi-agent-core';
 import { PiOptimizationSession } from '../src/agent/pi-optimization-session.js';
 import { ApiClient } from '../src/client/api-client.js';
 import { RunnerClient } from '../src/client/runner-client.js';
-import { createPiModels, COREPILOT_PI_PROVIDER_ID } from '../src/model/pi-provider.js';
+import { createPiModels, PHYOPT_PI_PROVIDER_ID } from '../src/model/pi-provider.js';
 import { startWebFixture } from './web-fixture.js';
 import { prepareReviewFixture } from './validation-review-fixture.js';
 
@@ -54,7 +54,7 @@ for (const cancelFirst of [false, true]) test(`a pending development job survive
     assert.equal(attempts, 0);
     const models = createPiModels({ modelId: 'fixture-model', endpoint: 'http://fixture.invalid/v1', apiKey: 'fixture' });
     const session = await PiOptimizationSession.open({ id: first.agent_session!.id, directory: first.agent_session!.directory,
-      models, model: models.getModel(COREPILOT_PI_PROVIDER_ID, 'fixture-model')!, systemPrompt: 'fixture' });
+      models, model: models.getModel(PHYOPT_PI_PROVIDER_ID, 'fixture-model')!, systemPrompt: 'fixture' });
     try { assert.equal((await session.readRecord<{ experiment: { experiment_id: string } }>('development-job'))?.experiment.experiment_id, 'development:pending-fixture'); }
     finally { await session.close(); }
     await api.resumeOptimizationWorkflow(workflowId);
@@ -64,7 +64,7 @@ for (const cancelFirst of [false, true]) test(`a pending development job survive
     assert.match(resumed.error!, /development:pending-fixture/);
     assert.equal(attempts, 0); assert.equal(sessionRuns, 1, 'reconciliation must precede any further Agent work');
     const reopened = await PiOptimizationSession.open({ id: resumed.agent_session!.id, directory: resumed.agent_session!.directory,
-      models, model: models.getModel(COREPILOT_PI_PROVIDER_ID, 'fixture-model')!, systemPrompt: 'fixture' });
+      models, model: models.getModel(PHYOPT_PI_PROVIDER_ID, 'fixture-model')!, systemPrompt: 'fixture' });
     try { assert.equal((await reopened.readRecord<{ experiment: { experiment_id: string } }>('development-job'))?.experiment.experiment_id, 'development:pending-fixture'); }
     finally { await reopened.close(); }
   } finally {

@@ -38,7 +38,7 @@ def main():
     spec.loader.exec_module(module)
     entry = getattr(module, job['entry'], None)
     if not callable(entry):
-        print('@@COREPILOT@@' + json.dumps({'fatal': 'entry point is not callable'}))
+        print('@@PHYOPT@@' + json.dumps({'fatal': 'entry point is not callable'}))
         return
     results = []
     for case in job['cases']:
@@ -47,7 +47,7 @@ def main():
             results.append({'ok': True, 'value': json.loads(json.dumps(value))})
         except Exception as error:
             results.append({'ok': False, 'error': type(error).__name__ + ': ' + str(error)[:400]})
-    print('@@COREPILOT@@' + json.dumps(results))
+    print('@@PHYOPT@@' + json.dumps(results))
 
 main()
 `;
@@ -81,7 +81,7 @@ export interface ReferenceRunOutcome {
 export async function runReferenceProgram(input: { program: PrecisionReferenceProgram; cases: PrecisionSampleCase[];
   timeoutMs?: number }): Promise<ReferenceRunOutcome[]> {
   scanReferenceProgram(input.program.code);
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-reference-'));
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-reference-'));
   const timeoutMs = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   try {
     fs.writeFileSync(path.join(directory, 'program.py'), input.program.code, 'utf8');
@@ -91,9 +91,9 @@ export async function runReferenceProgram(input: { program: PrecisionReferencePr
       cases: input.cases.map(one => ({ inputs: one.inputs, params: one.params })),
     }), 'utf8');
     const output = await spawnPython(path.join(directory, 'harness.py'), directory, timeoutMs);
-    const tagged = output.split('\n').find(line => line.startsWith('@@COREPILOT@@'));
+    const tagged = output.split('\n').find(line => line.startsWith('@@PHYOPT@@'));
     if (!tagged) return input.cases.map(() => ({ error: `参考程序未返回结果：${output.slice(-300) || '无输出'}` }));
-    const parsed = JSON.parse(tagged.slice('@@COREPILOT@@'.length)) as unknown;
+    const parsed = JSON.parse(tagged.slice('@@PHYOPT@@'.length)) as unknown;
     if (parsed && typeof parsed === 'object' && 'fatal' in parsed) {
       return input.cases.map(() => ({ error: String((parsed as { fatal: unknown }).fatal) }));
     }

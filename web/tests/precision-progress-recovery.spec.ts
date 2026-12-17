@@ -1,8 +1,9 @@
+import { loginAsRoot } from './auth-fixture.js';
 import { test, expect } from '@playwright/test';
 import { startWebFixture } from '../../tests/web-fixture.js';
 
 test('precision progress separates completed, failed and unknown interfaces', async ({ page }) => {
-  const fixture = await startWebFixture({ webRoot: process.env.COREPILOT_TEST_WEB_ROOT });
+  const fixture = await startWebFixture({ webRoot: process.env.PHYOPT_TEST_WEB_ROOT });
   try {
     const id = 'a'.repeat(64), now = '2026-01-01T00:00:00.000Z';
     const row = (mapping_id: string, phase: string, message = '') => ({ mapping_id, function_name: mapping_id,
@@ -16,8 +17,7 @@ test('precision progress separates completed, failed and unknown interfaces', as
     await page.route(`**/precision-agent/work/${id}`, route => route.fulfill({ json: { work } }));
     await page.route(`**/precision-agent/work/${id}/usage`, route => route.fulfill({ json: { usage: { rows: [], missing_records: 0, limitations: [] } } }));
     await page.goto(fixture.url);
-    await page.getByLabel('管理员访问凭据').fill(fixture.token);
-    await page.getByRole('button', { name: '进入工作台' }).click();
+    await loginAsRoot(page);
     await page.goto(`${fixture.url}/#/testing/new?precision_work=${id}`);
     const section = page.locator('section.precision-card').filter({ has: page.getByRole('heading', { name: '接口进度' }) });
     await expect(section).toContainText('已处理 3 / 4 · 流程完成 1 · 未完成 1 · 待核对 1');
@@ -27,7 +27,7 @@ test('precision progress separates completed, failed and unknown interfaces', as
 });
 
 test('a status-only difference remains a case difference when numerical output is bitwise equal', async ({ page }) => {
-  const fixture = await startWebFixture({ webRoot: process.env.COREPILOT_TEST_WEB_ROOT });
+  const fixture = await startWebFixture({ webRoot: process.env.PHYOPT_TEST_WEB_ROOT });
   try {
     const id = 'b'.repeat(64), now = '2026-01-01T00:00:00.000Z';
     const correctness = { status: 'PASSED', planned: 1, passed: 1, failed: 0, missing: [], invalid: [] };
@@ -44,8 +44,7 @@ test('a status-only difference remains a case difference when numerical output i
     await page.route(`**/precision-agent/work/${id}`, route => route.fulfill({ json: { work } }));
     await page.route(`**/precision-agent/work/${id}/usage`, route => route.fulfill({ json: { usage: { rows: [], missing_records: 0, limitations: [] } } }));
     await page.goto(fixture.url);
-    await page.getByLabel('管理员访问凭据').fill(fixture.token);
-    await page.getByRole('button', { name: '进入工作台' }).click();
+    await loginAsRoot(page);
     await page.goto(`${fixture.url}/#/testing/new?precision_work=${id}`);
     const row = page.getByRole('row').filter({ hasText: 'kernel' });
     await expect(row.locator('summary')).toContainText('存在差异');
@@ -61,7 +60,7 @@ test('a status-only difference remains a case difference when numerical output i
 });
 
 test('an equal output keeps its bitwise label while reference failures remain visible', async ({ page }) => {
-  const fixture = await startWebFixture({ webRoot: process.env.COREPILOT_TEST_WEB_ROOT });
+  const fixture = await startWebFixture({ webRoot: process.env.PHYOPT_TEST_WEB_ROOT });
   try {
     const id = 'c'.repeat(64), now = '2026-01-01T00:00:00.000Z';
     const correctness = { status: 'FAILED', planned: 1, passed: 0, failed: 1, missing: [], invalid: [] };
@@ -78,8 +77,7 @@ test('an equal output keeps its bitwise label while reference failures remain vi
     await page.route(`**/precision-agent/work/${id}/usage`, route => route.fulfill({ json: { usage: { rows: [], missing_records: 0, limitations: [] } } }));
     await page.route('**/v1/testing-assets?include_archived=true', route => route.fulfill({ json: { assets: [{ asset_id: 'baseline', name: '对照库' }] } }));
     await page.goto(fixture.url);
-    await page.getByLabel('管理员访问凭据').fill(fixture.token);
-    await page.getByRole('button', { name: '进入工作台' }).click();
+    await loginAsRoot(page);
     await page.goto(`${fixture.url}/#/testing/new?precision_work=${id}`);
     const row = page.getByRole('row').filter({ hasText: 'kernel' });
     await expect(row.locator('summary')).toContainText('对照库 · 执行失败 · 逐位一致');

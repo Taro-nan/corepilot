@@ -2,7 +2,7 @@ import type { CandidateSourceScope } from './library-package.js';
 
 /** Runtime and Git metadata are never candidate source, even in nested repositories. */
 export function isProtectedWorkspacePath(filename: string): boolean {
-  return filename.replace(/\\/g, '/').split('/').some(part => ['.git', '.corepilot', 'node_modules'].includes(part.toLowerCase()));
+  return filename.replace(/\\/g, '/').split('/').some(part => ['.git', '.phyopt', 'node_modules'].includes(part.toLowerCase()));
 }
 
 /** Parse a user-selected scope. A trailing slash grants the directory's descendants. */

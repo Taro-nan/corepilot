@@ -1,6 +1,6 @@
 import React from 'react';
 
-export function Icon({ name, size = 20 }: { name: string; size?: number }) {
+export function Icon({ name, size = 20, className = '' }: { name: string; size?: number; className?: string }) {
   const paths: Record<string, React.ReactNode> = {
     home: <><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1Z" /></>,
     tasks: <><path d="M8 5h13M8 12h13M8 19h13M3 5h.1M3 12h.1M3 19h.1" /></>,
@@ -21,10 +21,41 @@ export function Icon({ name, size = 20 }: { name: string; size?: number }) {
     refresh: <><path d="M20 7v5h-5M4 17v-5h5" /><path d="M6 7a7 7 0 0 1 12-2l2 2M4 17l2 2a7 7 0 0 0 12-2" /></>,
     check: <path d="m5 12 4 4 10-10" />, download: <><path d="M12 3v12m-5-5 5 5 5-5M4 17v4h16v-4" /></>,
     close: <path d="m6 6 12 12M6 18 18 6" />, search: <><circle cx="10" cy="10" r="6" /><path d="m15 15 6 6" /></>,
+    login: <path d="M13 4h6a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-6M3 12h12m-5-5 5 5-5 5" />,
+    user: <><circle cx="12" cy="8" r="3.5" /><path d="M4.5 20v-1a6 6 0 0 1 6-6h3a6 6 0 0 1 6 6v1" /></>,
+    users: <><circle cx="9" cy="8" r="3.3" /><path d="M2 20v-1a5.5 5.5 0 0 1 5.5-5.5h3A5.5 5.5 0 0 1 16 19v1m0-15a3.2 3.2 0 0 1 0 6m3 3a4.8 4.8 0 0 1 3 4.4V20" /></>,
+    adduser: <><circle cx="9" cy="8" r="3.5" /><path d="M2 20v-1a5.5 5.5 0 0 1 5.5-5.5h3A5.5 5.5 0 0 1 16 19v1m3-14v7m-3.5-3.5h7" /></>,
+    mail: <><rect x="3" y="5" width="18" height="14" rx="2.5" /><path d="m4 7 8 6 8-6" /></>,
+    lock: <><rect x="4.5" y="10" width="15" height="11" rx="2.5" /><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3" /></>,
+    eye: <><path d="M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12Z" /><circle cx="12" cy="12" r="2.6" /></>,
+    eyeoff: <path d="m3 3 18 18M9.8 5.8c.7-.2 1.4-.3 2.2-.3 6.5 0 10 6.5 10 6.5a17.8 17.8 0 0 1-3 3.7M6.1 7.3A18 18 0 0 0 2 12s3.5 6.5 10 6.5c1.6 0 3.1-.4 4.4-1.1" />,
+    help: <><circle cx="12" cy="12" r="9" /><path d="M9.5 9a2.5 2.5 0 1 1 4.1 2c-1 .8-1.6 1.2-1.6 2.7m0 2.6h.01" /></>,
+    down: <path d="m6 9 6 6 6-6" />,
+    key: <><circle cx="8" cy="9" r="4.5" /><path d="m11.5 12.5 7.5 7.5h2v-3l-2-2h-2v-2h-2" /></>,
+    shield: <><path d="m12 2.8 8 3.4v5.6c0 4.4-3.3 7.7-8 9.8-4.7-2.1-8-5.4-8-9.8V6.2Z" /><path d="m8.5 12 2.3 2.3 4.7-4.7" /></>,
+    compare: <path d="M4 7h16m-4-4 4 4-4 4M20 17H4m4-4-4 4 4 4" />,
+    list: <path d="M8 5h13M8 12h13M8 19h13M3 5h.2M3 12h.2M3 19h.2" />,
+    file: <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zm0 0v6h6M8 12h8m-8 4h6" />,
+    upload: <path d="M12 16V3m-5 5 5-5 5 5M3 15v4q0 2 2 2h14q2 0 2-2v-4" />,
+    play: <path d="M6 4.5Q6 3 7.5 4l12 7q1.5 1 0 2l-12 7Q6 21 6 19.5Z" />,
+    pause: <path d="M8 5v14m8-14v14" />,
+    terminal: <path d="M4 6l6 6-6 6M13 18h7" />,
+    copy: <path d="M8 8h12v13H8zM4 16H3V3h12v1" />,
+    spark: <path d="M11 3c1 6 3 8 9 9-6 1-8 3-9 9-1-6-3-8-9-9 6-1 8-3 9-9Zm8-2v6m-3-3h6" />,
+    branch: <path d="M3 18a3 3 0 1 0 6 0 3 3 0 1 0-6 0ZM15 6a3 3 0 1 0 6 0 3 3 0 1 0-6 0ZM6 3v12M18 9c0 7-9 2-10 7" />,
+    box: <path d="m12 2 9 5v10l-9 5-9-5V7l9-5Zm0 10 9-5M3 7l9 5v10M7.5 4.5l9 5" />,
+    reload: <path d="M3 10a9 9 0 1 1 2 8M3 4v6h6" />,
+    pulse: <path d="M2 12h5l3-8 4 16 3-8h5" />,
+    chip: <path d="M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3" />,
+    notice: <path d="M10.2 4.5a2.05 2.05 0 0 1 3.6 0l8.1 14a1.8 1.8 0 0 1-1.6 2.7H3.7a1.8 1.8 0 0 1-1.6-2.7l8.1-14ZM12 9v5m0 3v.1" />,
   };
-  return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{paths[name] ?? paths.tasks}</svg>;
+  return <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{paths[name] ?? paths.tasks}</svg>;
 }
-export function Brand() { return <div className="brand"><svg width="31" height="35" viewBox="0 0 32 36" fill="none" aria-hidden="true"><path d="m16 2 13 7v6l-13-7-7 4 7 4 13 7v6l-13 7-13-7v-6l13 7 7-4-7-4-13-7V9Z" fill="#246bfe" /></svg><span>phyopt</span></div>; }
+import logo from './assets/phytium-logo.png';
+
+export function Brand() {
+  return <div className="brand"><img className="brand-logo" src={logo} alt="Phytium 飞腾" /></div>;
+}
 const labels: Record<string, string> = {
   SIGILL: '已确认 SIGILL', SUSPECTED_SIGILL: '疑似 SIGILL（退出码 132）', CREATED: '已创建', GENERATING: '优化中', WAITING_APPROVAL: '待人工审阅', DELIVERABLE: '已交付', PERFORMANCE_THRESHOLD_NOT_MET: '未达性能目标', FAILED: '失败', CANCELLED: '已取消', NO_CANDIDATE: '尚无候选', VALIDATION_BLOCKED: '验证受阻', BUDGET_EXHAUSTED: '预算已用完', INTERRUPTED: '已中断', PROPOSED: '已提出', REJECTED: '未采纳', INCONCLUSIVE: '无结论', ABANDONED: '已放弃', SUCCEEDED: '执行完成', RUNNING: '运行中', PENDING: '等待执行', UNKNOWN: '待核对', VALID: '有效', INVALID: '无效', PASSED: '通过', PASS: '通过', INCOMPLETE: '不完整', NOT_EXECUTED: '未执行', FROZEN: '已冻结', APPROVED: '已批准', QUALIFIED: '已验证可用', DRAFT: '待完善' };
 labels.TARGET_VALIDATED = '目标机验证完成，待确认';

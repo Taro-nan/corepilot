@@ -17,9 +17,9 @@ fs.mkdirSync(path.dirname(output), { recursive: true });
 
 // Keep assembly beside the requested output. This works in restricted build
 // environments where the system temporary directory is intentionally not writable.
-const temporary = fs.mkdtempSync(path.join(path.dirname(output), '.corepilot-runner-package-'));
+const temporary = fs.mkdtempSync(path.join(path.dirname(output), '.phyopt-runner-package-'));
 try {
-  const packageRoot = path.join(temporary, 'corepilot-runner');
+  const packageRoot = path.join(temporary, 'phyopt-runner');
   const extracted = path.join(temporary, 'node-extracted');
   fs.mkdirSync(extracted, { recursive: true });
   const nodeRuntime = path.basename(nodeArchive).replace(/\.tar\.xz$/, '');
@@ -55,12 +55,12 @@ set -eu
 root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)"
 exec "$root/node/bin/node" "$root/app/dist/runner-entry.js" "$@"
 `;
-  const launcherPath = path.join(packageRoot, 'bin', 'corepilot-runner');
+  const launcherPath = path.join(packageRoot, 'bin', 'phyopt-runner');
   fs.writeFileSync(launcherPath, launcher);
   fs.chmodSync(launcherPath, 0o755);
-  run('tar', ['-cJf', output, '-C', temporary, 'corepilot-runner']);
+  run('tar', ['-cJf', output, '-C', temporary, 'phyopt-runner']);
   const sha256 = createHash('sha256').update(fs.readFileSync(output)).digest('hex');
-  process.stdout.write(`${JSON.stringify({ output, sha256, node_runtime: nodeRuntime, node_archive_sha256: nodeArchiveSha256, entrypoint: 'corepilot-runner/bin/corepilot-runner' }, null, 2)}\n`);
+  process.stdout.write(`${JSON.stringify({ output, sha256, node_runtime: nodeRuntime, node_archive_sha256: nodeArchiveSha256, entrypoint: 'phyopt-runner/bin/phyopt-runner' }, null, 2)}\n`);
 } finally {
   fs.rmSync(temporary, { recursive: true, force: true });
 }

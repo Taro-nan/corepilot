@@ -8,8 +8,8 @@ export function seedLegacyDraft(f: Awaited<ReturnType<typeof startWebFixture>>, 
   const draft = f.projects.validationAssets.get(r.project, r.pkg, r.version, r.target);
   return f.projects.validationAssets.save(r.project, r.pkg, r.version, r.target, { ...draft, source: 'edited',
     expected_digest: draft.evaluator_digest, correctness_script: generatedTestEntrypoint('correctness'),
-    supporting_files: [{ path: 'support/corepilot_test.py', content: 'class TestContext:\n    def identity(self):\n        return {"input_path": self.artifact_path, "resolved_symbol_path": self.artifact_path}\n' },
-      { path: 'support/test-correctness.py', content: 'from corepilot_test import TestContext\n' }] });
+    supporting_files: [{ path: 'support/phyopt_test.py', content: 'class TestContext:\n    def identity(self):\n        return {"input_path": self.artifact_path, "resolved_symbol_path": self.artifact_path}\n' },
+      { path: 'support/test-correctness.py', content: 'from phyopt_test import TestContext\n' }] });
 }
 
 // Simulates a previously qualified record in a temporary catalog. It is not a

@@ -5,7 +5,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { ApiClient, ApiClientError } from '../src/client/api-client.js';
-import { executeTestingCommand } from '../src/client/testing-commands.js';
 import type { CreateTestingTask, TestingTaskRecord } from '../src/contracts/testing.js';
 import { TestingStore, testingRequestIdentity } from '../src/storage/testing-store.js';
 import { createTestingFixture, testingPlanRef, waitTestingPreparation } from './testing-fixture.js';
@@ -89,21 +88,20 @@ test('a filesystem without hard links cannot silently start a keyed task', async
   } finally { fs.linkSync = originalLink; f.close(); }
 });
 
-test('CLI rejects empty keys and can inspect, close and reuse an explicit key', async () => {
+test('HTTP rejects empty keys and can inspect, close and reuse an explicit key', async () => {
   const f = createTestingFixture(), web = await startWebFixture({ testingService: f.service });
+  const api = new ApiClient(web.url, { token: web.token });
   try {
     const candidate = await f.binary('candidate');
     const input: CreateTestingTask = { machine_id: f.machine.identity.machine_id, plan: testingPlanRef, candidate, mode: 'correctness' };
-    const filename = path.join(f.root, 'request.json'); fs.writeFileSync(filename, JSON.stringify(input));
-    const options = { baseUrl: web.url, token: web.token };
-    await assert.rejects(executeTestingCommand(['start', '--file', filename, '--request-id', ''], options), /1 到 160/);
+    await assert.rejects(api.testing.start(input, ''), error => error instanceof ApiClientError && error.code === 'INVALID_ARGUMENT');
     assert.equal(f.service.list().length, 0);
-    const first = await executeTestingCommand(['start', '--file', filename, '--request-id', 'cli-request'], options);
-    const replay = await executeTestingCommand(['start', '--file', filename, '--request-id', 'cli-request'], options);
-    const id = (first.value as { task: TestingTaskRecord }).task.task_id;
-    assert.equal((replay.value as { task: TestingTaskRecord }).task.task_id, id);
-    assert.deepEqual((await executeTestingCommand(['request', '--request-id', 'cli-request'], options)).value, { state: 'CREATED', task_id: id });
-    assert.deepEqual((await executeTestingCommand(['close-request', '--request-id', 'new-cli-request'], options)).value, { state: 'CLOSED' });
+    const first = await api.testing.start(input, 'explicit-request');
+    const replay = await api.testing.start(input, 'explicit-request');
+    const id = first.task.task_id;
+    assert.equal(replay.task.task_id, id);
+    assert.deepEqual(await api.testing.requestStatus('explicit-request'), { state: 'CREATED', task_id: id });
+    assert.deepEqual(await api.testing.closeRequest('new-explicit-request'), { state: 'CLOSED' });
     await waitTestingPreparation(f.service, id);
   } finally { await web.close(); f.close(); }
 });

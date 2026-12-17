@@ -33,7 +33,7 @@ test('reconstructed aggregate commands reject repeated observations of one case'
 });
 
 test('aggregate correctness rejects malformed tagged output even alongside a complete PASS', async () => {
-  const stdout = '{"case_id":"first","status":"PASS"}\nCOREPILOT_MEASUREMENT {broken';
+  const stdout = '{"case_id":"first","status":"PASS"}\nPHYOPT_MEASUREMENT {broken';
   const command = { executable: process.execPath, args: ['-e', `process.stdout.write(${JSON.stringify(stdout)})`],
     cwd: process.cwd(), environment: {}, timeout_ms: 10000 };
   const testpack = { correctness: { command, cases: [{ case_id: 'first', threads: 1 }], pass_required: 1 } } as unknown as ValidationTestpack;
@@ -43,7 +43,7 @@ test('aggregate correctness rejects malformed tagged output even alongside a com
   assert.equal(result.formal_correctness_complete, false);
   assert.equal(result.correctness_coverage.complete, false);
   assert.equal((structuredAgentFeedback(result).correctness as { passed: boolean }).passed, false);
-  assert.match(result.correctness?.stdout ?? '', /COREPILOT_MEASUREMENT \{broken/);
+  assert.match(result.correctness?.stdout ?? '', /PHYOPT_MEASUREMENT \{broken/);
   const base = { command: 'test', args: [], cwd: process.cwd(), start_time: '', end_time: '', timeout_ms: 1000,
     exit_code: 0, timed_out: false, cancelled: false, stdout: '', stderr: '', duration_ms: 1 };
   const commands = [{ ...base, step: 'BUILD', sequence: 0 }, { ...base, step: 'CORRECTNESS', sequence: 1, stdout }] as unknown as CommandExecution[];
@@ -75,7 +75,7 @@ test('per-case correctness rejects ambiguous structured output in local and reco
   const scenarios = [
     { name: 'conflicting fields', stdout: JSON.stringify({ case_id: 'first', passed: true, status: 'FAIL' }) },
     { name: 'duplicate results', stdout: JSON.stringify([{ case_id: 'first', status: 'PASS' }, { case_id: 'first', status: 'FAIL' }]) },
-    { name: 'malformed tagged record', stdout: 'COREPILOT_MEASUREMENT {broken' },
+    { name: 'malformed tagged record', stdout: 'PHYOPT_MEASUREMENT {broken' },
   ];
   for (const scenario of scenarios) await t.test(scenario.name, async () => {
     const command = { executable: process.execPath, args: ['-e', `process.stdout.write(${JSON.stringify(scenario.stdout)})`],

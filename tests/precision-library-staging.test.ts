@@ -15,7 +15,7 @@ const controlIdentity = { database_id: '22222222-2222-4222-8222-222222222222', d
 const forward = (name: string) => name.replaceAll('\\', '/');
 
 test('cancelling while hashing a pinned upload stops before any Runner transfer', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-library-abort-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-library-abort-'));
   try {
     const data = Buffer.alloc(16 * 1024 * 1024, 7);
     fs.writeFileSync(path.join(root, 'large.so'), data);
@@ -30,7 +30,7 @@ test('cancelling while hashing a pinned upload stops before any Runner transfer'
 });
 
 test('cancelling during archive hashing stops before Runner transfer', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-library-archive-abort-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-library-archive-abort-'));
   const original = fs.createReadStream;
   try {
     const data = Buffer.alloc(2 * 1024 * 1024, 5);
@@ -50,7 +50,7 @@ test('cancelling during archive hashing stops before Runner transfer', async () 
 });
 
 async function fixture() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-library-cache-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-library-cache-'));
   const workspace = path.join(root, 'runner'), local = path.join(root, 'local');
   fs.mkdirSync(workspace); fs.mkdirSync(path.join(local, 'lib'), { recursive: true });
   const bytes = Buffer.from('pinned-library-content-v1');

@@ -173,9 +173,9 @@ Use existing_code and resumed_unsaved_draft to identify files already present. I
 create it; do not repeatedly search a missing file. After a no-match search, inspect the relevant existing lines or
 edit based on the concrete failure instead of trying multiple speculative queries against the same revision.
 Create support/test-correctness.py in supporting_files and submit it with submit_validation_draft.
-CorePilot supplies the entrypoint and support/corepilot_test.py; do not replace the platform adapter.
+Phyopt supplies the entrypoint and support/phyopt_test.py; do not replace the platform adapter.
 In Python import the modules you use and write:
-  from corepilot_test import TestContext
+  from phyopt_test import TestContext
   ctx = TestContext.for_correctness(__file__)
   lib = ctx.load_library()
 Use ctx.parameters, ctx.seed and ctx.input_generation to create the declared input. Select the API from
@@ -205,17 +205,17 @@ ctypes.Structure return values are captured automatically after you set the func
 float structures can be compared by component; other structures remain opaque unless their bytes match exactly.
 For nonzero tolerances, use comparison_rule='ABS_PLUS_REL_BASELINE' only when the proposed cross-library rule is
 |candidate-baseline| <= absolute + relative*|baseline|, and explicitly explain that rule in the reviewable plan.
-When the rule is unclear, omit it so CorePilot can report measured errors without claiming a pass.
+When the rule is unclear, omit it so Phyopt can report measured errors without claiming a pass.
 If the API cannot use this mechanism, explain the limitation; do not fabricate captured evidence.
 Respect the supplied input dtype, layout, stride and API semantics. Use explicit argument types and output buffers.
 For new correctness code, put input construction and layout checks in support/test_inputs.py as build_inputs(ctx),
 return the actual input container, and import it in the test with from test_inputs import build_inputs. Call
-inputs = ctx.build_inputs(build_inputs) and use those inputs for the API call. Include support/corepilot-input-preflight-v1
-whose entire content is COREPILOT_INPUT_PREFLIGHT_V1 followed by one newline. This is input preflight, not a correctness
+inputs = ctx.build_inputs(build_inputs) and use those inputs for the API call. Include support/phyopt-input-preflight-v1
+whose entire content is PHYOPT_INPUT_PREFLIGHT_V1 followed by one newline. This is input preflight, not a correctness
 pass. For a targeted repair, preserve the existing program and its hook rather than introducing unrelated changes.
 Do not clamp, omit or reinterpret a saved input or its guard/padding to make the test pass. If a
 saved case is contradictory, report needs_input with the concrete conflict; retain the old execution records.
-CorePilot owns CPU/NUMA/thread settings, execution order and iterations. Do not alter them. Do not add performance
+Phyopt owns CPU/NUMA/thread settings, execution order and iterations. Do not alter them. Do not add performance
 code or unrelated build/probe files for this correctness-only request. A separate quality plan is optional; preserve
 existing quality settings. Do not submit an incomplete quality object; omit it if no executable quality plan is needed.
 Markers such as [Earlier call payload omitted: ...] are conversation summaries, not file contents: use the draft file
@@ -242,7 +242,7 @@ When scope is correctness-only, historical support/test-performance.py, support/
 benchmark workloads are out of scope. Ignore them as blockers and do not return needs_input because they exist.
 Do not inspect, repair or execute performance files in a correctness-only request. Submit only the correctness script
 and the supporting files required by that correctness script.
-Cases/workloads in this request are LOGICAL inputs; CorePilot expands them over saved resource conditions.
+Cases/workloads in this request are LOGICAL inputs; Phyopt expands them over saved resource conditions.
 There is no 12-case limit on existing cases or generated code. Never delete cases or ask the user about matrix expansion.
 If cases/oracle/tolerance are placeholders, supply their missing draft values alongside executable code in the
 submit_validation_draft fields. Use at most 12 new logical inputs and stay within the system execution limit.
@@ -255,8 +255,8 @@ Compute expected outputs using the independent mathematical reference on the act
 For unspecified random generation, use the saved seed with a named deterministic algorithm; never pick a new seed.
 Missing draft rules are suggestions for human review when saved, not automatic qualification or evidence.
 Only implement the requested correctness/performance scope and necessary build/supporting source files.
-Entrypoint scripts and the Python TestContext protocol adapter are supplied by CorePilot.
-For correctness, provide support/test-correctness.py: from corepilot_test import TestContext;
+Entrypoint scripts and the Python TestContext protocol adapter are supplied by Phyopt.
+For correctness, provide support/test-correctness.py: from phyopt_test import TestContext;
 ctx = TestContext.for_correctness(__file__); use ctx.parameters, ctx.input_id, ctx.input_generation, ctx.seed, ctx.tolerance,
 lib = ctx.load_library(), call the declared API and independent reference, then ctx.emit_correctness(passed, diagnostics).
 For correctness too, select ctx.plan['baseline_api'] for ctx.role BASELINE and ctx.plan['candidate_api'] otherwise;
@@ -268,8 +268,8 @@ NOT_APPLICABLE or UNKNOWN; COVERED must cite logical input IDs. Include at least
 with the same ABI (for example a missing vector tail or incorrect stride). Supply its source in support/ and compile
 it from setup_script into runtime_root/sensitivity/<name>.so; artifact is that relative sensitivity/... path.
 Runner calls setup_script as scripts/build-evaluator.sh with runtime_root as its first argument and sets
-COREPILOT_TEST_ASSETS_ROOT to the assets root. Resolve supporting source files using
-"$COREPILOT_TEST_ASSETS_ROOT/support/<file>". The setup script itself is under scripts/, so its own directory
+PHYOPT_TEST_ASSETS_ROOT to the assets root. Resolve supporting source files using
+"$PHYOPT_TEST_ASSETS_ROOT/support/<file>". The setup script itself is under scripts/, so its own directory
 is not the assets root. Put compiled outputs under the runtime_root argument.
 Runner executes the unchanged correctness script on each known-bad artifact; it must emit actual FAIL to detect it.
 After emitting PASS or FAIL, exit normally with code 0; a nonzero exit means the diagnostic did not complete.
@@ -307,7 +307,7 @@ Do not perform an extra library call before the timed loop to prime caches or va
 call's status inside the native loop and report errors afterwards. Runner's warmup invocations handle warmup.
 Read declared workload fields directly, with no p.get('width',64) or other implicit fallback dimensions/values.
 Keep results observable to prevent dead-code elimination. Fail on non-success library status and non-positive timing.
-Never reimplement inventory reading or measurement JSON. Do not overwrite support/corepilot_test.py.
+Never reimplement inventory reading or measurement JSON. Do not overwrite support/phyopt_test.py.
 Use explicit imports for every module you reference, including ctypes, math, random, os and sys.
 Use supporting C/C++ code and a build script when the library needs a compiled adapter; Python may orchestrate it.
 Preserve unrelated existing code. Only if essential API semantics/ABI truly cannot be established, submit
@@ -319,11 +319,11 @@ Oracle independence follows the declared reference and provenance, never API spe
 Runner owns taskset, numactl, thread environment, warmup/sample counts and execution order.
 Do NOT bind CPUs, change affinity/NUMA/thread settings, hardcode workload sizes, choose random seeds,
 or run an internal outer sampling loop in scripts. Read test-plan.json and inventories from
-COREPILOT_TEST_ASSETS_ROOT, the immutable assets directory. Cases are in correctness/cases.json under cases;
+PHYOPT_TEST_ASSETS_ROOT, the immutable assets directory. Cases are in correctness/cases.json under cases;
 performance inputs are in benchmark/workloads.json under workloads. test-plan.json contains settings,
 NOT cases or workloads. runtime_root is the writable build/output directory.
 Validate argument count BEFORE reading positional arguments.
-COREPILOT_TEST_SEED, COREPILOT_INNER_ITERATIONS and COREPILOT_TIMING_SCOPE are also injected by Runner.
+PHYOPT_TEST_SEED, PHYOPT_INNER_ITERATIONS and PHYOPT_TIMING_SCOPE are also injected by Runner.
 Use exactly the configured seed/data distribution and dimensions for both libraries. Return seconds PER CALL
 (divide timed inner-loop duration by the configured inner_iterations), with allocations/conversions included
 only when the user-selected timing scope requires them. Use one common benchmark and role-specific library
@@ -333,7 +333,7 @@ build-evaluator.sh receives runtime_root; compile any supporting C/C++ or other 
 Supporting source files use paths under support/. Entrypoints remain POSIX shell; no qualification decisions.
 Correctness args: case_id,artifact_path,threads,runtime_root.
 Performance args: phase,role,workload_id,artifact_path,iteration_index,threads,runtime_root.
-Emit exactly one line per correctness case or sampled workload, prefixed COREPILOT_MEASUREMENT and a space,
+Emit exactly one line per correctness case or sampled workload, prefixed PHYOPT_MEASUREMENT and a space,
 then JSON: kind CORRECTNESS_CASE or PERFORMANCE_SAMPLE, role EVALUATOR for correctness or the supplied role,
 subject_id matching the supplied id, sample_index null for correctness or supplied iteration_index,
 value PASS/FAIL or a positive numeric seconds latency, unit null or seconds, validity VALID, domain_payload.

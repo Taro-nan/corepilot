@@ -6,7 +6,7 @@ import test from 'node:test';
 import { publishPrecisionAnalysis, readPrecisionAnalysis } from '../src/application/precision-analysis-store.js';
 
 test('concurrent analyses publish exactly one complete record without overwriting it', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-analysis-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-analysis-'));
   try {
     const filename = path.join(root, 'analysis.json');
     const values = [{ model: 'first', text: 'a'.repeat(16000) }, { model: 'second', text: 'b'.repeat(16000) }];
@@ -18,7 +18,7 @@ test('concurrent analyses publish exactly one complete record without overwritin
 });
 
 test('an incomplete existing analysis remains untouched for investigation', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-analysis-damaged-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-analysis-damaged-'));
   try {
     const filename = path.join(root, 'analysis.json');
     fs.writeFileSync(filename, '{"incomplete":');
@@ -30,7 +30,7 @@ test('an incomplete existing analysis remains untouched for investigation', asyn
 });
 
 test('only a well-formed analysis bound to the current raw results is returned', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-analysis-read-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-analysis-read-'));
   try {
     const filename = path.join(root, 'analysis.json');
     assert.equal(await readPrecisionAnalysis(filename, 'in', 'out'), null);

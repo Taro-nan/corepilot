@@ -24,7 +24,7 @@ export function SourceOptimizationWorkbench({ workflow, response, attached, noti
     setBusy(true);
     try {
       const result = await request<{ diff: string }>(`/v1/workflows/${encodeURIComponent(workflow.workflow_id)}/candidates/${encodeURIComponent(candidate.candidate.candidate_id)}/diff`);
-      if (save) download(`corepilot-${workflow.function_name}.patch`, result.diff);
+      if (save) download(`phyopt-${workflow.function_name}.patch`, result.diff);
       else setDiff(result.diff || '没有源码差异');
     } catch (error) { notify((error as Error).message, true); }
     finally { setBusy(false); }
@@ -69,7 +69,7 @@ export function SourceOptimizationWorkbench({ workflow, response, attached, noti
     {!!report?.hypotheses.length && <Disclosure title="优化假设与调查结论" summary={`${report.hypotheses.length} 条记录`}><ul className="stage-facts">
       {report.hypotheses.map(item => <li key={item.hypothesis_id}><strong>{item.description}</strong><span>{item.motivation}</span></li>)}
     </ul></Disclosure>}
-    {response && <Disclosure title="报告与原始记录" summary="Markdown / JSON"><div className="actions"><button onClick={() => download('corepilot-source-report.md', response.markdown)}>下载报告</button><button onClick={() => download('corepilot-source-record.json', JSON.stringify(response.report, null, 2))}>下载原始记录</button></div></Disclosure>}
+    {response && <Disclosure title="报告与原始记录" summary="Markdown / JSON"><div className="actions"><button onClick={() => download('phyopt-source-report.md', response.markdown)}>下载报告</button><button onClick={() => download('phyopt-source-record.json', JSON.stringify(response.report, null, 2))}>下载原始记录</button></div></Disclosure>}
     {diff !== null && <Modal title="候选源码差异" onClose={() => setDiff(null)} wide><pre className="detail-code">{diff}</pre></Modal>}
   </>;
 }

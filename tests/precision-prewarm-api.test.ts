@@ -4,10 +4,9 @@ import fs from 'node:fs';
 import http from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { startWebFixture } from './web-fixture.js';
-import { controlRoute } from '../src/client/control-identity-route.js';
-import { CONTROL_GUARD_HEADER } from '../src/contracts/control-identity.js';
+import { addFixtureMachine } from './helpers/machine-fixture.js';
 
-test('prewarm public route requires identity and deduplicates in-flight requests without uploading to an older Runner', async () => {
+test('library prewarm stays bound to the project machine, deduplicates in-flight work and never uploads to an older Runner', async () => {
   const f = await startWebFixture();
   let release!: () => void, began!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
@@ -27,8 +26,8 @@ test('prewarm public route requires identity and deduplicates in-flight requests
   await new Promise<void>(resolve => runner.listen(0, '127.0.0.1', resolve));
   try {
     const address = runner.address(); assert.ok(address && typeof address !== 'string');
-    const machine = f.projects.machines.save({ name: 'scratch', runner: { mode: 'rpc', endpoint: `http://127.0.0.1:${address.port}`, token: 'scratch',
-      request_timeout_ms: 5000, poll_interval_ms: 250 }, target: { ssh_alias: 'unused', workspace_root: '/tmp/scratch' } });
+    const machine = addFixtureMachine(f.store, { name: 'scratch', workspace_root: '/tmp/scratch',
+      runner: { endpoint: `http://127.0.0.1:${address.port}`, token: 'scratch' } });
     const config = JSON.parse(fs.readFileSync(f.configPath, 'utf8')); config.runner = { mode: 'rpc', machine_id: machine.machine_id };
     fs.writeFileSync(f.configPath, JSON.stringify(config));
     const project = f.projects.add({ name: 'scratch', repository_root: f.repo, config_path: f.configPath });
@@ -37,24 +36,24 @@ test('prewarm public route requires identity and deduplicates in-flight requests
     await f.testing.assets.finalize(asset.asset_id, { entry_path: 'entry.so' });
     const verify = f.testing.assets.verify.bind(f.testing.assets);
     f.testing.assets.verify = async id => { verifications++; return verify(id); };
-    const identity = f.controlIdentity.current(), guarded = controlRoute(identity, '/precision-agent/library-prewarm');
-    const body = JSON.stringify({ project_id: project.project_id, machine_id: machine.machine_id, asset_ids: [asset.asset_id] });
-    const headers = { authorization: `Bearer ${f.token}`, 'content-type': 'application/json', [CONTROL_GUARD_HEADER]: '1' };
-    const post = (url: string, selectedHeaders: Record<string, string>) => fetch(f.url + url, { method: 'POST', headers: selectedHeaders, body });
-    assert.equal((await post('/v1/precision-agent/library-prewarm', { authorization: `Bearer ${f.token}`, 'content-type': 'application/json' })).status, 409);
-    assert.equal((await post(guarded, { authorization: `Bearer ${f.token}`, 'content-type': 'application/json' })).status, 409);
-    assert.equal((await post(guarded, { 'content-type': 'application/json', [CONTROL_GUARD_HEADER]: '1' })).status, 401);
-    const wrong = controlRoute({ ...identity, database_id: '44444444-4444-4444-8444-444444444444' }, '/precision-agent/library-prewarm');
-    assert.equal((await post(wrong, headers)).status, 409);
-    const responses = await Promise.all([post(guarded, headers), post(guarded, headers)]);
-    assert.deepEqual(responses.map(response => response.status), [202, 202]);
+    const identity = f.controlIdentity.current();
+    const input = { project_id: project.project_id, machine_id: machine.machine_id, asset_ids: [asset.asset_id] };
+    // 库预备只接受项目当前绑定的执行机器。
+    assert.throws(() => f.precisionAgent.prewarmLibraries({ ...input, machine_id: '44444444-4444-4444-8444-444444444444' }, identity),
+      /库预备只能使用项目绑定的执行机器/);
+    assert.equal(probes, 0);
+    f.precisionAgent.prewarmLibraries(input, identity);
+    // 同一控制端、项目、机器与资产的重复请求复用同一次进行中的预备。
+    f.precisionAgent.prewarmLibraries(input, identity);
     await started; assert.equal(probes, 1);
+    assert.equal((f.precisionAgent as any).libraryPrewarms.size, 1);
     release();
     for (let i = 0; i < 100 && (f.precisionAgent as any).libraryPrewarms.size; i++) await delay(20);
     assert.equal((f.precisionAgent as any).libraryPrewarms.size, 0);
+    // 旧 Runner 缺少 prewarm 能力时只探测，不上传、不加载库。
     assert.equal(probes, 1); assert.equal(verifications, 0); assert.equal(uploads, 0); assert.equal(f.modelRequests.inference, 0);
     failProbe = true;
-    assert.equal((await post(guarded, headers)).status, 202);
+    f.precisionAgent.prewarmLibraries(input, identity);
     for (let i = 0; i < 100 && (f.precisionAgent as any).libraryPrewarms.size; i++) await delay(20);
     assert.equal((f.precisionAgent as any).libraryPrewarms.size, 0);
     assert.equal(probes, 2); assert.equal(uploads, 0);

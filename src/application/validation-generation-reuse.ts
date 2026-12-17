@@ -64,8 +64,8 @@ export function assessSavedValidationDraft(input: {
   const saved = new Map(draft.supporting_files.map(file => [file.path, file]));
   const current = new Map(files.map(file => [file.path, file]));
   const platform = digest(platformHelper);
-  const savedHelper = saved.get('support/corepilot_test.py');
-  const currentHelper = current.get('support/corepilot_test.py');
+  const savedHelper = saved.get('support/phyopt_test.py');
+  const currentHelper = current.get('support/phyopt_test.py');
   const hasEntrypoint = current.has('support/test-correctness.py');
   const hasBuilder = current.has('support/test_inputs.py');
   const candidateMatches = draft.test_plan.candidate_api === input.selectedCandidate;
@@ -83,10 +83,10 @@ export function assessSavedValidationDraft(input: {
     framework: { platform_sha256: platform, saved_sha256: savedHelper ? digest(savedHelper.content) : null,
       checkpoint_sha256: currentHelper ? digest(currentHelper.content) : null,
       saved_matches_platform: savedHelper ? digest(savedHelper.content) === platform : null,
-      inspect_saved: savedHelper && currentHelper?.content === savedHelper.content ? 'Use read_generated_test_file on support/corepilot_test.py for a specific relevant range.' : null },
+      inspect_saved: savedHelper && currentHelper?.content === savedHelper.content ? 'Use read_generated_test_file on support/phyopt_test.py for a specific relevant range.' : null },
     api: { saved_candidate: draft.test_plan.candidate_api, selected_candidate: input.selectedCandidate, candidate_matches: candidateMatches,
       saved_baseline: draft.test_plan.baseline_api, selected_baselines: input.selectedBaselines, all_baselines_match: baselineMatches,
-      runtime: 'TestContext applies COREPILOT_CANDIDATE_API and COREPILOT_BASELINE_API overrides when set; verify the actual selected symbols and prototypes.' },
+      runtime: 'TestContext applies PHYOPT_CANDIDATE_API and PHYOPT_BASELINE_API overrides when set; verify the actual selected symbols and prototypes.' },
     files: files.map(file => ({ path: file.path, bytes: Buffer.byteLength(file.content), sha256: digest(file.content),
       provenance: saved.get(file.path)?.content === file.content ? 'saved_evaluator' : checkpoint ? 'checkpoint_changed' : 'current_draft',
       saved_sha256: saved.has(file.path) ? digest(saved.get(file.path)!.content) : null })),

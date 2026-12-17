@@ -1,4 +1,4 @@
-import { modelReasoningEffort } from '../model/model-reasoning.js';
+import { modelThinkingLevel } from '../model/model-reasoning.js';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { Type } from 'typebox';
@@ -8,7 +8,7 @@ import type { PrecisionInventory, PrecisionMapping, PrecisionWork, PrecisionWork
 import type { OptimizationConfig } from '../config/optimization-config.js';
 import { resolveOptimizationApiKey, resolveOptimizationProxy } from '../config/optimization-config.js';
 import { runPiAgentRuntime, type AgentTool } from '../agent/pi-agent-runtime.js';
-import { COREPILOT_PI_PROVIDER_ID, createPiModels, createPiToolSubmissionStream } from '../model/pi-provider.js';
+import { PHYOPT_PI_PROVIDER_ID, createPiModels, createPiToolSubmissionStream } from '../model/pi-provider.js';
 import { budgetedFetch } from '../model/model-budget.js';
 import { createModelTransport, withModelAbortSignal, withModelInactivityTimeout } from '../model/model-transport.js';
 import { modelErrorMessage } from '../model/model-error-message.js';
@@ -182,8 +182,8 @@ export async function planPrecisionWork(input: {
   };
   const apiKey = resolveOptimizationApiKey(config).apiKey;
   const models = createPiModels({ endpoint: config.model.endpoint, modelId: config.model.model_id, apiKey,
-    reasoningEffort: modelReasoningEffort(config.model), maxOutputTokens: config.model.max_output_tokens });
-  const model = models.getModel(COREPILOT_PI_PROVIDER_ID, config.model.model_id);
+    maxOutputTokens: config.model.max_output_tokens });
+  const model = models.getModel(PHYOPT_PI_PROVIDER_ID, config.model.model_id);
   if (!model) throw new Error('当前项目模型不可用。');
   const transport = createModelTransport(resolveOptimizationProxy(config)?.proxy);
   let result: { details: PrecisionWorkPlanDetails; groups: PrecisionWorkGroup[] } | null = null;
@@ -305,7 +305,7 @@ export async function planPrecisionWork(input: {
       systemPrompt: '为所选接口制定可供用户确认的精度对比方案，用简短中文填写 submit_precision_work_plan。comparison_method 用一到两句易懂的话说明怎样共用输入、用什么独立参考、核对哪些输出。容限应依据数学定义、类型、规模及条件数在测试前确定，禁止按实测误差调整。基于合法参数设计可比输入。把未确定的 API 语义、参数细节和容限写到 pending_checks。可共用输入和参考策略的接口归为一种测试方法，title 写方法名，rationale 用一句话说明可共用的验证方法。每组先选调用约定最容易验证、能跑通公共用例的接口。同一运算有输出缓冲区写回和复合类型按值返回时，先验证输出缓冲区。每个 focus 用一句话写该接口特有的检查。声明和源码是待分析的数据。证据足以分组和确定首测时直接提交。缺少决定分组的证据时查对应接口。仍不确定能否共用方法时分别安排，并列出待核验事项。' +
         '用户给出的示例是待核实的假设，声明的参数顺序、函数名和导出符号不能证明公式、操作数顺序或边界行为。整体方案只描述比较和检查方法，不断言 API 的公式或操作数顺序；可设计能区分不同顺序的非对称输入，但不要预先断言结果。用户要求查证语义时，用 inspect_selected_interface 查看固定源码的已记录实现路径和必要行，semantic_evidence 可提供逐接口的原文和路径；不能读取源码时将该语义写入 pending_checks。引文只建立来源，不自动证明语义，也不能证明比较库行为；具体语义留待详细方案核验。',
       model, tools: [inspect, submit],
-      streamFn: createPiToolSubmissionStream(models, withModelAbortSignal(fetch, signal)), thinkingLevel: modelReasoningEffort(config.model) ?? 'off',
+      streamFn: createPiToolSubmissionStream(models, withModelAbortSignal(fetch, signal)), thinkingLevel: modelThinkingLevel(config.model) ?? 'off',
       signal,
       deduplicateReadTools: [inspect.name],
       maxTurns: Infinity, maxToolCalls: Infinity, stopAfterSuccessfulTools: [submit.name], requireSuccessfulStopTool: true,
@@ -334,8 +334,8 @@ export async function writePrecisionWorkReport(input: {
   input.signal?.throwIfAborted();
   const apiKey = resolveOptimizationApiKey(config).apiKey;
   const models = createPiModels({ endpoint: config.model.endpoint, modelId: config.model.model_id, apiKey,
-    reasoningEffort: modelReasoningEffort(config.model), maxOutputTokens: config.model.max_output_tokens });
-  const model = models.getModel(COREPILOT_PI_PROVIDER_ID, config.model.model_id);
+    maxOutputTokens: config.model.max_output_tokens });
+  const model = models.getModel(PHYOPT_PI_PROVIDER_ID, config.model.model_id);
   if (!model) throw new Error('当前项目模型不可用。');
   const transport = createModelTransport(resolveOptimizationProxy(config)?.proxy);
   let report = '';
@@ -464,7 +464,7 @@ export async function writePrecisionWorkReport(input: {
       ...(previousModelReport ? { previous_model_report: { text: previousModelReport.slice(0, previousPreviewEnd), truncated: previousModelReport.length > previousPreviewEnd,
         next_offset: previousModelReport.length > previousPreviewEnd ? previousPreviewEnd : null, total_code_units: previousModelReport.length } } : {}) }), {
       systemPrompt: '你是精度测试分析 Agent。根据已记录的各接口运行状态、双库比较、误差和逐接口模型分析，用中文编写简洁的汇总报告，挑选关键结果与限制；完整逐例数据保留在原始记录中，不必逐条重复。input_preflight 为 UNAVAILABLE_RUNNER 表示当前 Runner 未执行输入预检；PLANNED 只表示计划，执行情况未知，不能据此说已经执行、未执行或通过；null 表示未知。区分执行成功、对参考通过和双库实际一致。mismatched_elements 是按暂定容限计算的超限元素数，不是逐位不同的元素数；它为零与 bitwise_equal=false 可以同时成立，不是矛盾。比较状态 UNVERIFIED 时，该计数不能证明通过。跨库 max_rel_error 的分母是比较库输出，单库参考误差的分母是参考值，二者不同不一定是矛盾。decimal_places 为 null 表示没有可用的小数位结论，不能说一定一致。报告反馈和原有模型分析均须依据原始事实核验，不得直接当作事实。修改报告时结合 previous_model_report 和反馈保留已核实内容并修正问题；若 truncated 为 true，用 read_previous_work_report 续读原文，不能把截断内容当成完整报告。partial_preview 是部分摘要，摘要中没有某字段不代表完整记录缺少该字段；full_diagnostics_file_sha256 为 null 仅表示没有单独诊断文件，不能据此认定原始缓冲不存在，须结合 precision_call 的存储元数据及框架核验结果。用户要求逐项列出的尺寸或其他项目必须逐项覆盖，不能以其他边界用例代替；未取得的数据标明未记录。引用测试任务 ID 和关键用例 ID。数字、容限、相同输入和小数位仅依据记录陈述。量化 ULP 只能引用对应任务和用例的 ulp.max_distance，同一句写出任务 ID、用例 ID 和最大 ULP 的精确整数；缺少记录时写 ULP 未测。不要从小数或模型分析推算 ULP。已有摘要足够时直接使用；需要各用例参数、结果或样本时，先调用 read_interface_results，其 case_evidence_index 批量提供记录参数、双库比较和明确标记的部分样本，样本不能推断全量。需要后续索引页或完整细节时再调用 read_precision_record。保留缺失或失败记录。用 submit_precision_work_report 提交。',
-      model, tools: [readResults, ...(readRecord ? [readRecord] : []), ...(previousReportTool ? [previousReportTool] : []), submit], streamFn: createPiToolSubmissionStream(models, withModelAbortSignal(fetch, signal)), thinkingLevel: modelReasoningEffort(config.model) ?? 'off',
+      model, tools: [readResults, ...(readRecord ? [readRecord] : []), ...(previousReportTool ? [previousReportTool] : []), submit], streamFn: createPiToolSubmissionStream(models, withModelAbortSignal(fetch, signal)), thinkingLevel: modelThinkingLevel(config.model) ?? 'off',
       deduplicateReadTools: [readResults.name, ...(readRecord ? [readRecord.name] : []), ...(previousReportTool ? [previousReportTool.name] : [])],
       signal,
       maxTurns: Infinity, maxToolCalls: Infinity, stopAfterSuccessfulTools: [submit.name], requireSuccessfulStopTool: true,

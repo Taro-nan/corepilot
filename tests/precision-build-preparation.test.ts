@@ -381,7 +381,7 @@ test('work usage API includes model receipts from a replaced owned preparation',
     const { createModelUsageRecorder } = await import('../src/model/model-usage-store.js');
     for (const operation of ['first', 'second']) createModelUsageRecorder(f.web.dataDir, { stage: 'BUILD_PLANNING', model: 'fixture', project_id: f.project.project_id, operation_id: operation })({ request_count: 1, usage: { total_tokens: 10, input_tokens: null, output_tokens: null } });
     const url = `${f.web.url}/v1/control-identities/${control.database_id}/${control.data_root_id}/precision-agent/work/${workId}/usage`;
-    const response = await fetch(url, { headers: { authorization: `Bearer ${f.web.token}`, 'x-corepilot-control-guard': '1' } });
+    const response = await fetch(url, { headers: { authorization: `Bearer ${f.web.token}`, 'x-phyopt-control-guard': '1' } });
     assert.equal(response.status, 200, await response.clone().text());
     const body = await response.json() as { usage: { rows: Array<{ stage: string; requests: number; total: { known: number } }>; missing_records: number } };
     assert.equal(body.usage.rows.find(row => row.stage === '构建准备')?.requests, 2);

@@ -26,7 +26,7 @@ export interface PublicWorkflowRequest {
 }
 
 /** 可选的单次模型凭据请求头；服务端只在内存中使用，不持久化。 */
-export const COREPILOT_MODEL_API_KEY_HEADER = 'x-corepilot-model-api-key';
+export const PHYOPT_MODEL_API_KEY_HEADER = 'x-phyopt-model-api-key';
 
 export class PublicWorkflowRequestError extends Error {
   constructor(message: string) {

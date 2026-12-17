@@ -11,6 +11,7 @@ import { loadOptimizationConfig } from '../src/config/optimization-config.js';
 import type { PrecisionGenerationSelection } from '../src/contracts/precision-agent.js';
 import type { ValidationGenerationRecord } from '../src/contracts/validation-assets.js';
 import { startWebFixture, type ValidationFixtureRequest } from './web-fixture.js';
+import { addFixtureMachine } from './helpers/machine-fixture.js';
 
 test('precision drafting resolves selected declarations and safely reuses identical fixed inputs', async t => {
   let headerAssetId = '';
@@ -71,8 +72,7 @@ test('precision drafting resolves selected declarations and safely reuses identi
     }
     assert.ok(f.modelRequests.planBodies.length >= 2);
     assert.match(JSON.stringify(f.modelRequests.planBodies[1]), /ResultCode kernel\(void\)/);
-    const machine = f.projects.machines.save({ name: 'precision-reuse', runner: { mode: 'rpc', endpoint: 'http://127.0.0.1:9', token: 'fixture-token' },
-      target: { ssh_alias: 'fixture', workspace_root: '/tmp/fixture' } });
+    const machine = addFixtureMachine(f.store, { name: 'precision-reuse', runner: { endpoint: 'http://127.0.0.1:9', token: 'fixture-token' } });
     f.projects.bindMachine(project.project_id, machine.machine_id);
     const generate = () => api.projectAction(project.project_id, endpoint, { purpose: 'CORRECTNESS_PLAN', background: true, reuse: true, precision_selection: selection }) as Promise<ValidationGenerationRecord>;
     const first = await generate();
@@ -526,7 +526,7 @@ test('precision drafting resolves selected declarations and safely reuses identi
       const runs = f.projects.validationAssets.generations;
       const waiting = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
       const waitingAgain = Promise.withResolvers<void>(), releaseAgain = Promise.withResolvers<void>();
-      const chunk = ['import ctypes', 'from corepilot_test import TestContext', 'from test_inputs import build_inputs',
+      const chunk = ['import ctypes', 'from phyopt_test import TestContext', 'from test_inputs import build_inputs',
         'ctx = TestContext.for_correctness(__file__)', 'inputs = ctx.build_inputs(build_inputs)',
         'lib = ctx.load_library()', 'api = ctx.plan["baseline_api" if ctx.role == "BASELINE" else "candidate_api"]', ''].join('\n');
       const append = ['function = lib[api]', 'function.argtypes = []', 'function.restype = ctypes.c_int',
@@ -618,7 +618,7 @@ test('precision drafting resolves selected declarations and safely reuses identi
               expected_sha256: createHash('sha256').update(chunk).digest('hex') } };
           }
           return { name: 'submit_validation_draft', args: { status: 'ready', supporting_files: [
-            { path: 'support/corepilot-input-preflight-v1', content: 'COREPILOT_INPUT_PREFLIGHT_V1\n' },
+            { path: 'support/phyopt-input-preflight-v1', content: 'PHYOPT_INPUT_PREFLIGHT_V1\n' },
             { path: 'support/test_inputs.py', content: 'def build_inputs(ctx):\n    return {}\n' },
           ] } };
         };

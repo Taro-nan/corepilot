@@ -22,7 +22,7 @@ import { VALIDATION_PYTHON_HARNESS } from '../src/application/validation-python-
 export const testingPlanRef = { package_id: 'testing-fixture', package_version: '1.0.0', target_id: 'test-function' };
 const writeJson = (filename: string, value: unknown) => { fs.mkdirSync(path.dirname(filename), { recursive: true }); fs.writeFileSync(filename, JSON.stringify(value, null, 2)); };
 export function createTestingFixture(options: { testPlan?: boolean; balancedOrder?: boolean; oldRunner?: boolean; oldInputPreflightRunner?: boolean; additionalCase?: boolean; inputHook?: boolean; legacyInputModule?: boolean } = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-testing-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-testing-'));
   const catalogRoot = path.join(root, 'catalog');
   const evaluatorRoot = path.join(catalogRoot, 'evaluators', 'test-evaluator', '1.0.0');
   const evaluator = createFormalEvaluatorFixture(evaluatorRoot, { domain: 'saxpy', state: 'DRAFT', sampleCount: 9 });
@@ -41,10 +41,10 @@ export function createTestingFixture(options: { testPlan?: boolean; balancedOrde
     timing_scope: 'kernel', candidate_api: 'cblas_saxpy', baseline_api: 'cblas_saxpy', statistics: { ...DEFAULT_STATISTICS, iterations: 1000 } });
   if (options.inputHook) {
     fs.mkdirSync(path.join(evaluatorRoot, 'support'), { recursive: true });
-    fs.writeFileSync(path.join(evaluatorRoot, 'support', 'corepilot-input-preflight-v1'), 'COREPILOT_INPUT_PREFLIGHT_V1\n');
-    fs.writeFileSync(path.join(evaluatorRoot, 'support', 'corepilot_test.py'), VALIDATION_PYTHON_HARNESS);
-    fs.writeFileSync(path.join(evaluatorRoot, 'support', 'test_inputs.py'), 'import json, os, time\ndef build_inputs(ctx):\n    if os.environ.get("FIXTURE_SLEEP"): time.sleep(0.1)\n    if os.environ.get("FIXTURE_INPUT_LOG"):\n        keys = ["OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "GOTO_NUM_THREADS", "OMP_DYNAMIC", "OMP_PLACES", "OMP_PROC_BIND", "COREPILOT_DECLARED_CPU_SET", "COREPILOT_DECLARED_NUMA_NODE", "COREPILOT_RESOURCE_ENFORCEMENT"]\n        with open(os.environ["FIXTURE_INPUT_LOG"], "a") as log: log.write(json.dumps({"case":ctx.subject_id,"role":ctx.role,"threads":ctx.threads,"artifact":ctx.artifact_path,"seed":ctx.seed,"candidate_api":ctx.plan["candidate_api"],"baseline_api":ctx.plan["baseline_api"],"resources":{key:os.environ.get(key) for key in keys},"affinity":sorted(os.sched_getaffinity(0)) if hasattr(os,"sched_getaffinity") else None}) + "\\n")\n    if ctx.subject_id == "case-2": raise IndexError("fixture input overflow")\n    return ctx.parameters\n');
-    fs.writeFileSync(path.join(evaluatorRoot, 'support', 'test-correctness.py'), 'from corepilot_test import TestContext\nfrom test_inputs import build_inputs\nctx = TestContext.for_correctness(__file__)\ninputs = ctx.build_inputs(build_inputs)\n');
+    fs.writeFileSync(path.join(evaluatorRoot, 'support', 'phyopt-input-preflight-v1'), 'PHYOPT_INPUT_PREFLIGHT_V1\n');
+    fs.writeFileSync(path.join(evaluatorRoot, 'support', 'phyopt_test.py'), VALIDATION_PYTHON_HARNESS);
+    fs.writeFileSync(path.join(evaluatorRoot, 'support', 'test_inputs.py'), 'import json, os, time\ndef build_inputs(ctx):\n    if os.environ.get("FIXTURE_SLEEP"): time.sleep(0.1)\n    if os.environ.get("FIXTURE_INPUT_LOG"):\n        keys = ["OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "GOTO_NUM_THREADS", "OMP_DYNAMIC", "OMP_PLACES", "OMP_PROC_BIND", "PHYOPT_DECLARED_CPU_SET", "PHYOPT_DECLARED_NUMA_NODE", "PHYOPT_RESOURCE_ENFORCEMENT"]\n        with open(os.environ["FIXTURE_INPUT_LOG"], "a") as log: log.write(json.dumps({"case":ctx.subject_id,"role":ctx.role,"threads":ctx.threads,"artifact":ctx.artifact_path,"seed":ctx.seed,"candidate_api":ctx.plan["candidate_api"],"baseline_api":ctx.plan["baseline_api"],"resources":{key:os.environ.get(key) for key in keys},"affinity":sorted(os.sched_getaffinity(0)) if hasattr(os,"sched_getaffinity") else None}) + "\\n")\n    if ctx.subject_id == "case-2": raise IndexError("fixture input overflow")\n    return ctx.parameters\n');
+    fs.writeFileSync(path.join(evaluatorRoot, 'support', 'test-correctness.py'), 'from phyopt_test import TestContext\nfrom test_inputs import build_inputs\nctx = TestContext.for_correctness(__file__)\ninputs = ctx.build_inputs(build_inputs)\n');
   }
   if (options.legacyInputModule) {
     fs.mkdirSync(path.join(evaluatorRoot, 'support'), { recursive: true });
@@ -125,7 +125,7 @@ export function createTestingFixture(options: { testPlan?: boolean; balancedOrde
     const commit = git(['rev-parse', 'HEAD']);
     fs.writeFileSync(path.join(repo, 'kernel.c'), 'int kernel(void) { return 2; }'); git(['add', '.']); git(['commit', '-qm', 'candidate']);
     const nextCommit = git(['rev-parse', 'HEAD']);
-    const configPath = path.join(repo, 'corepilot.yaml');
+    const configPath = path.join(repo, 'phyopt.yaml');
     fs.writeFileSync(configPath, stringifyOptimizationConfig({ model: { model_id: 'fixture', endpoint: 'https://model.invalid/v1', timeout_ms: 1000 },
       target: machine.target, build, validation: { testpack: '' }, output_dir: path.join(root, 'reports') }));
     const now = new Date().toISOString();

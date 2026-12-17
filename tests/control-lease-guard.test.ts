@@ -1,6 +1,4 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { once } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -15,15 +13,15 @@ import { createTestingFixture, testingPlanRef, waitTestingPreparation } from './
 import { sourceOptimizationFixture } from './source-optimization-fixture.js';
 import { startWebFixture } from './web-fixture.js';
 
-test('an expired lease cannot be revived by its former owner', async () => {
+test('an expired lease is renewed by the same host when no other host took over', async () => {
   const f = await startWebFixture();
   const db = new DatabaseSync(path.join(f.root, 'db.sqlite'));
   try {
     db.prepare('UPDATE host_lease SET expires_at = ? WHERE lease_key = 1').run('2000-01-01T00:00:00.000Z');
-    assert.equal(f.store.renewLease(f.host.ownerId, 30_000), false);
-    assert.equal(f.host.executionOwnership(), 'LOST');
+    assert.equal(f.store.renewLease(f.host.ownerId, 30_000), true);
+    assert.equal(f.host.executionOwnership(), 'HELD');
     const api = new ApiClient(f.url, { token: f.token });
-    await assert.rejects(api.health(), (error: ApiClientError) => error.status === 503 && error.code === 'CONTROL_LEASE_LOST');
+    assert.equal((await api.health() as { status: string }).status, 'ok');
     assert.equal((await api.listOptimizationWorkflows()).workflows.length, 0);
     assert.ok(await api.getControlIdentity());
   } finally { db.close(); await f.close(); }
@@ -44,11 +42,10 @@ test('a temporarily unreadable lease is unknown, rather than reported as a confi
   } finally { f.store.getActiveLease = lookup; await f.close(); }
 });
 
-test('a second process taking the lease blocks new work while saved testing facts remain local', async () => {
+test('another host taking the lease blocks new work while saved testing facts remain local', async () => {
   const testing = createTestingFixture();
   const f = await startWebFixture({ testingService: testing.service });
   const sql = new DatabaseSync(path.join(f.root, 'db.sqlite'));
-  let worker: ReturnType<typeof spawn> | undefined;
   try {
     const api = new ApiClient(f.url, { token: f.token });
     const input = { verification_mode: 'source_only', function_name: 'kernel', entry_file: 'kernel.c', config_path: f.configPath,
@@ -84,23 +81,8 @@ test('a second process taking the lease blocks new work while saved testing fact
     }, response => { let value = ''; response.on('data', chunk => { value += String(chunk); }); response.on('end', () => accept({ status: response.statusCode ?? 0, body: value })); });
     delayed.on('error', reject);
     await new Promise<void>((resolve, fail) => delayed.write(body.subarray(0, midpoint), error => error ? fail(error) : resolve()));
-    sql.prepare('UPDATE host_lease SET expires_at = ? WHERE lease_key = 1').run('2000-01-01T00:00:00.000Z');
-    const source = `
-import { SqliteTaskStore } from './src/storage/sqlite-task-store.ts';
-import { TaskHost } from './src/core/task-host.ts';
-const host = new TaskHost(new SqliteTaskStore(process.env.TEST_DB));
-await host.start(); process.stdout.write('ACQUIRED\\n');
-process.stdin.once('data', async () => { await host.stop(); process.stdin.destroy(); });`;
-    worker = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', source], { cwd: process.cwd(), windowsHide: true,
-      stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, TEST_DB: path.join(f.root, 'db.sqlite') } });
-    let output = '', stderr = '';
-    worker.stdout!.on('data', chunk => { output += String(chunk); }); worker.stderr!.on('data', chunk => { stderr += String(chunk); });
-    const workerExit = once(worker, 'exit');
-    const deadline = Date.now() + 15_000;
-    while (!output.includes('ACQUIRED')) {
-      if (worker.exitCode !== null || Date.now() > deadline) throw new Error(`takeover worker failed: ${output} ${stderr}`);
-      await new Promise(resolve => setTimeout(resolve, 10));
-    }
+    // Simulate another control host taking over the lease.
+    sql.prepare('UPDATE host_lease SET owner_id = ?, expires_at = ? WHERE lease_key = 1').run('another-control-host', new Date(Date.now() + 30_000).toISOString());
     delayed.end(body.subarray(midpoint));
     const slow = await delayedResponse;
     assert.equal(slow.status, 503); assert.equal(JSON.parse(slow.body).error.code, 'CONTROL_LEASE_LOST');
@@ -134,9 +116,8 @@ process.stdin.once('data', async () => { await host.stop(); process.stdin.destro
     assert.equal((await api.listOptimizationWorkflows()).workflows.length, 1);
     assert.deepEqual(await api.getControlIdentity(), identity);
     assert.equal(f.modelRequests.inference, 0);
-    worker.stdin!.end('stop'); await workerExit;
   } finally {
-    worker?.kill(); sql.close(); await f.close(); testing.close();
+    sql.close(); await f.close(); testing.close();
   }
 });
 
@@ -148,7 +129,7 @@ test('an unhealthy port observed during startup is not attributed to the newly s
     const manager = new BackendManager({ url: f.url, allowSpawn: true, statePath,
       spec: { host: '127.0.0.1', port: Number(new URL(f.url).port), dbPath: path.join(f.root, 'db.sqlite'), runner: 'workflow', transport: 'mock', sshAlias: null },
       probe: async () => ++probes === 1 ? { kind: 'unreachable', detail: 'fixture' } : { kind: 'unhealthy', code: 'CONTROL_LEASE_LOST', reason: '租约已失效',
-        health: { service: 'corepilot', runner: 'workflow', status: 'unavailable', version: 'fixture', api_version: 1, capabilities: [] } },
+        health: { service: 'phyopt', runner: 'workflow', status: 'unavailable', version: 'fixture', api_version: 1, capabilities: [] } },
       spawn: () => ({ pid: 1234, exited: new Promise(() => {}), stderrTail: () => '', kill: () => { killed++; }, unref: () => { unreferenced++; } }),
       sleep: async () => {},
     });
@@ -182,7 +163,7 @@ test('lease loss does not turn an already in-flight local optimization into canc
     assert.equal(f.held, true);
     const before = f.service.get(id)!;
     assert.equal(before.status, 'GENERATING');
-    db.prepare('UPDATE host_lease SET expires_at = ? WHERE lease_key = 1').run('2000-01-01T00:00:00.000Z');
+    db.prepare('UPDATE host_lease SET owner_id = ?, expires_at = ? WHERE lease_key = 1').run('another-control-host', '2999-01-01T00:00:00.000Z');
     await assert.rejects(f.api.health(), (error: ApiClientError) => error.status === 503 && error.code === 'CONTROL_LEASE_LOST');
     await new Promise(resolve => setTimeout(resolve, 300));
     const after = f.service.get(id)!;

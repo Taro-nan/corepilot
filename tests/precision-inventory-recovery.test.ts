@@ -6,13 +6,13 @@ import { PrecisionAgentService } from '../src/application/precision-agent-servic
 import { precisionGenerationEvidence } from '../src/application/precision-generation-evidence.js';
 import { TestingStore } from '../src/storage/testing-store.js';
 import { startWebFixture } from './web-fixture.js';
+import { addFixtureMachine } from './helpers/machine-fixture.js';
 
 test('interleaved identical scans reuse one inventory, while archived work retains its own mappings after restart', async () => {
   const f = await startWebFixture();
   f.precisionAgent.stopBackground();
   try {
-    const machine = f.projects.machines.save({ name: 'offline fixture', runner: { mode: 'rpc', endpoint: 'http://127.0.0.1:9', token: 'fixture' },
-      target: { ssh_alias: 'fixture', workspace_root: '/tmp/fixture' } });
+    const machine = addFixtureMachine(f.store, { name: 'offline fixture', runner: { endpoint: 'http://127.0.0.1:9', token: 'fixture' } });
     const config = JSON.parse(fs.readFileSync(f.configPath, 'utf8'));
     config.runner = { mode: 'rpc', machine_id: machine.machine_id };
     fs.writeFileSync(f.configPath, JSON.stringify(config));
@@ -96,8 +96,7 @@ test('an archived legacy inventory without package digests is not silently rebou
   const f = await startWebFixture();
   f.precisionAgent.stopBackground();
   try {
-    const machine = f.projects.machines.save({ name: 'offline fixture', runner: { mode: 'rpc', endpoint: 'http://127.0.0.1:9', token: 'fixture' },
-      target: { ssh_alias: 'fixture', workspace_root: '/tmp/fixture' } });
+    const machine = addFixtureMachine(f.store, { name: 'offline fixture', runner: { endpoint: 'http://127.0.0.1:9', token: 'fixture' } });
     const config = JSON.parse(fs.readFileSync(f.configPath, 'utf8'));
     config.runner = { mode: 'rpc', machine_id: machine.machine_id };
     fs.writeFileSync(f.configPath, JSON.stringify(config));
@@ -125,8 +124,7 @@ test('large approval confirms all pinned mappings in one batch and invalidates c
   const f = await startWebFixture();
   f.precisionAgent.stopBackground();
   try {
-    const machine = f.projects.machines.save({ name: 'offline fixture', runner: { mode: 'rpc', endpoint: 'http://127.0.0.1:9', token: 'fixture' },
-      target: { ssh_alias: 'fixture', workspace_root: '/tmp/fixture' } });
+    const machine = addFixtureMachine(f.store, { name: 'offline fixture', runner: { endpoint: 'http://127.0.0.1:9', token: 'fixture' } });
     const config = JSON.parse(fs.readFileSync(f.configPath, 'utf8'));
     config.runner = { mode: 'rpc', machine_id: machine.machine_id };
     fs.writeFileSync(f.configPath, JSON.stringify(config));

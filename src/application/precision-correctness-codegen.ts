@@ -59,7 +59,7 @@ what ties the run to the approved rule, and the call spec is what ties the run t
 import ctypes
 import json
 
-from corepilot_test import TestContext
+from phyopt_test import TestContext
 
 CANDIDATE_SYMBOL = ${q(input.symbols.candidate)}
 CANDIDATE_ALIASES = ${JSON.stringify(input.symbols.candidate_aliases ?? [])}

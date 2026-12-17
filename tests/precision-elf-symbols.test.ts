@@ -37,7 +37,7 @@ function elf(bits: 32 | 64, little: boolean, specs: SymbolSpec[], options: { typ
 }
 
 function withFile(data: Buffer, run: (filename: string) => void) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-elf-test-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-elf-test-'));
   try { const filename = path.join(dir, 'sample.elf'); fs.writeFileSync(filename, data); run(filename); }
   finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
@@ -71,7 +71,7 @@ test('executables and shared objects do not mistake a static symbol table for dy
 });
 
 test('missing, non-ELF, truncated, unsupported and malformed files are unavailable', () => {
-  assert.equal(readElfExports(path.join(os.tmpdir(), 'corepilot-elf-no-such-file-987654321')).status, 'UNAVAILABLE');
+  assert.equal(readElfExports(path.join(os.tmpdir(), 'phyopt-elf-no-such-file-987654321')).status, 'UNAVAILABLE');
   withFile(Buffer.from('not an ELF'), filename => assert.equal(readElfExports(filename).status, 'UNAVAILABLE'));
   const original = elf(64, true, [{ name: 'export' }]);
   for (const length of [0, 4, 16, 63, original.data.length - 1]) {

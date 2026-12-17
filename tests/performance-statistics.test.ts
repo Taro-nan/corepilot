@@ -136,7 +136,7 @@ test('paired drift stays paired and noise crossing the target is not promoted to
 
 test('structured samples retain gaps and duplicates instead of silently re-pairing shifted sample identities', () => {
   const raw = ['small', 'large'].flatMap(id => ['BASELINE', 'CANDIDATE'].flatMap(role => Array.from({ length: 12 }, (_, i) =>
-    'COREPILOT_MEASUREMENT ' + JSON.stringify({ kind: 'PERFORMANCE_SAMPLE', subject_id: id, role, sample_index: role === 'CANDIDATE' && i === 11 ? 10 : i,
+    'PHYOPT_MEASUREMENT ' + JSON.stringify({ kind: 'PERFORMANCE_SAMPLE', subject_id: id, role, sample_index: role === 'CANDIDATE' && i === 11 ? 10 : i,
       value: role === 'CANDIDATE' ? 1 : 2 })))).join('\n');
   const parsed = parsePerformanceMeasurements(raw);
   assert.equal(parsed[0].candidate_samples?.length, 12);
@@ -147,13 +147,13 @@ test('structured samples retain gaps and duplicates instead of silently re-pairi
 
 test('an extra malformed structured sample cannot disappear and turn complete valid samples into a pass', () => {
   const lines = ['small', 'large'].flatMap(id => ['BASELINE', 'CANDIDATE'].flatMap(role => Array.from({ length: 12 }, (_, i) =>
-    'COREPILOT_MEASUREMENT ' + JSON.stringify({ kind: 'PERFORMANCE_SAMPLE', subject_id: id, role, sample_index: i,
+    'PHYOPT_MEASUREMENT ' + JSON.stringify({ kind: 'PERFORMANCE_SAMPLE', subject_id: id, role, sample_index: i,
       value: role === 'CANDIDATE' ? 1 : 2, validity: 'VALID' }))));
   assert.equal(evaluatePerformanceGate(pack(), parsePerformanceMeasurements(lines.join('\n'))).statistics?.verdict, 'PASSED');
   const invalid = [
-    'COREPILOT_MEASUREMENT ' + JSON.stringify({ kind: 'PERFORMANCE_SAMPLE', subject_id: 'small', role: 'CANDIDATE', sample_index: 12, value: 0, validity: 'INVALID' }),
-    'COREPILOT_MEASUREMENT ' + JSON.stringify({ kind: 'PERFORMANCE_SAMPLE', subject_id: 'small', role: 'CANDIDATE', sample_index: 12, value: 1, validity: 'UNKNOWN' }),
-    'COREPILOT_MEASUREMENT {invalid json',
+    'PHYOPT_MEASUREMENT ' + JSON.stringify({ kind: 'PERFORMANCE_SAMPLE', subject_id: 'small', role: 'CANDIDATE', sample_index: 12, value: 0, validity: 'INVALID' }),
+    'PHYOPT_MEASUREMENT ' + JSON.stringify({ kind: 'PERFORMANCE_SAMPLE', subject_id: 'small', role: 'CANDIDATE', sample_index: 12, value: 1, validity: 'UNKNOWN' }),
+    'PHYOPT_MEASUREMENT {invalid json',
   ];
   for (const bad of invalid) {
     const parsed = parsePerformanceMeasurements([...lines, bad].join('\n'));
@@ -171,7 +171,7 @@ test('an extra malformed structured sample cannot disappear and turn complete va
 
 test('truncated command output cannot promote its visible samples to a valid result', async () => {
   const lines = ['small', 'large'].flatMap(id => ['BASELINE', 'CANDIDATE'].flatMap(role => Array.from({ length: 12 }, (_, i) =>
-    'COREPILOT_MEASUREMENT ' + JSON.stringify({ kind: 'PERFORMANCE_SAMPLE', subject_id: id, role, sample_index: i,
+    'PHYOPT_MEASUREMENT ' + JSON.stringify({ kind: 'PERFORMANCE_SAMPLE', subject_id: id, role, sample_index: i,
       value: role === 'CANDIDATE' ? 1 : 2, validity: 'VALID' }))));
   const script = `process.stdout.write(${JSON.stringify(lines.join('\n') + '\n')});process.stdout.write('x'.repeat(2200000));`;
   const command = { executable: process.execPath, args: ['-e', script], cwd: process.cwd(), environment: {}, timeout_ms: 10000 };

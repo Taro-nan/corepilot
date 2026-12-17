@@ -8,7 +8,7 @@ import { SqliteRunnerStore } from '../src/runner/sqlite-runner-store.js';
 import { OPTIMIZATION_DOMAIN_SCHEMA_VERSION } from '../src/contracts/optimization-domain.js';
 
 test('unconfirmed or invalid local precision requests do not create a measurement', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-precision-test-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-precision-test-'));
   const service = new PrecisionLocalService(root);
   const control = { database_id: '12345678-1234-4567-8123-123456789abc', data_root_id: '12345678-1234-4567-8123-123456789abd' };
   try {
@@ -29,7 +29,7 @@ test('unconfirmed or invalid local precision requests do not create a measuremen
 });
 
 test('precision results remain bound to their original Control identity and legacy facts remain unknown', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-precision-control-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-precision-control-'));
   const control = { database_id: '12345678-1234-4567-8123-123456789abc', data_root_id: '12345678-1234-4567-8123-123456789abd' };
   const other = { ...control, database_id: '12345678-1234-4567-8123-123456789abe' };
   const store = new SqliteRunnerStore(path.join(root, 'precision-runner.sqlite')); store.init();

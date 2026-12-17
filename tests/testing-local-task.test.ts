@@ -42,7 +42,7 @@ function savedTask(): TestingTaskRecord {
 }
 
 function fixture(captureCount = 1, captureSize = 1024 * 1024) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-local-task-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-local-task-'));
   const store = new TestingStore(root), task = savedTask();
   const captureRoot = path.join(store.taskRoot(originalId), 'precision-captures');
   fs.mkdirSync(captureRoot, { recursive: true });
@@ -148,12 +148,12 @@ test('paused repair scans skip captured results while reconciling a late testing
   }
 });
 
-test('benchmark periodic stopped-repair scans with active work and usage polling', { skip: process.env.COREPILOT_BENCH_PAUSED_SCAN !== '1', timeout: 45000 }, async () => {
+test('benchmark periodic stopped-repair scans with active work and usage polling', { skip: process.env.PHYOPT_BENCH_PAUSED_SCAN !== '1', timeout: 45000 }, async () => {
   // All records and captures are synthetic and isolated in a temporary directory.
   const f = fixture(16, 4 * 1024 * 1024);
   // If provided, copy the pinned asset once; all timed verification reads use
   // the isolated copy and must still match every saved file digest and length.
-  const assetDir = process.env.COREPILOT_BENCH_ASSET_DIR;
+  const assetDir = process.env.PHYOPT_BENCH_ASSET_DIR;
   let asset: { asset_id: string; sha256: string; files: Array<{ path: string; bytes: number; sha256: string }> } | undefined;
   let assetCopyRoot = '';
   if (assetDir) {

@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { startWebFixture, runFixtureCli } from './web-fixture.js';
+import { startWebFixture } from './web-fixture.js';
 import { ValidationTrialService } from '../src/application/validation-trial-service.js';
 import { ApiClient } from '../src/client/api-client.js';
 import { RUNNER_PROTOCOL_VERSION } from '../src/contracts/runner-rpc.js';
@@ -17,13 +17,13 @@ import { fixtureRunnerStoreId, guardFixtureRunnerRequest } from './guarded-runne
 
 test('CMake build isolation preserves flags, quoting, subdirectory source roots and separate build trees', () => {
   const command = '# build fixture\ncmake -S. -B"build output" -G "Unix Makefiles" \\\n  \'-DCMAKE_CXX_FLAGS=-O2 -DNAME=cmake -B keep\' && cmake --build "build output" --target kernel -j8\ncmake --install "build output"';
-  const expected = '# build fixture\ncmake -S"$COREPILOT_SOURCE_ROOT" -B"$COREPILOT_BUILD_ROOT" -G "Unix Makefiles" \\\n  \'-DCMAKE_CXX_FLAGS=-O2 -DNAME=cmake -B keep\' && cmake --build "$COREPILOT_BUILD_ROOT" --target kernel -j8\ncmake --install "$COREPILOT_BUILD_ROOT"';
+  const expected = '# build fixture\ncmake -S"$PHYOPT_SOURCE_ROOT" -B"$PHYOPT_BUILD_ROOT" -G "Unix Makefiles" \\\n  \'-DCMAKE_CXX_FLAGS=-O2 -DNAME=cmake -B keep\' && cmake --build "$PHYOPT_BUILD_ROOT" --target kernel -j8\ncmake --install "$PHYOPT_BUILD_ROOT"';
   assert.equal(isolateCmakeBuildCommand(command), expected);
   assert.equal(isolateCmakeBuildCommand(expected), expected, 'reloading an isolated command is idempotent');
   assert.equal(isolateCmakeBuildCommand('cmake -S . -B build\ncmake --build ./build', 'native'),
-    'cmake -S . -B "$COREPILOT_BUILD_ROOT"\ncmake --build "$COREPILOT_BUILD_ROOT"');
+    'cmake -S . -B "$PHYOPT_BUILD_ROOT"\ncmake --build "$PHYOPT_BUILD_ROOT"');
   assert.equal(isolateCmakeBuildCommand('cmake -S a -B build-a; cmake -S b -B build-b; cmake --build build-b'),
-    'cmake -S a -B "$COREPILOT_BUILD_ROOT"; cmake -S b -B "$COREPILOT_BUILD_ROOT/tree-2"; cmake --build "$COREPILOT_BUILD_ROOT/tree-2"');
+    'cmake -S a -B "$PHYOPT_BUILD_ROOT"; cmake -S b -B "$PHYOPT_BUILD_ROOT/tree-2"; cmake --build "$PHYOPT_BUILD_ROOT/tree-2"');
   for (const custom of ["printf '%s' 'cmake -S . -B build'", 'bash build-library.sh', 'cmake -P build.cmake',
     'cmake -S src -B "$MY_BUILD_ROOT"', 'cmake -S src -B /opt/custom/build', "cat <<'EOF'\ncmake -S . -B build\nEOF"])
     assert.equal(isolateCmakeBuildCommand(custom), custom, 'custom scripts and explicit external build paths remain literal');
@@ -34,7 +34,7 @@ test('CMake build isolation preserves flags, quoting, subdirectory source roots 
   assert.equal(isolatedCmakeArtifact(commandBuild('cmake -S a -B ba; cmake -S b -B bb', build), 'bb/libkernel.so'), 'tree-2/libkernel.so');
   assert.equal(unrelocatedCmakePath(build), undefined);
   assert.equal(unrelocatedCmakePath(commandBuild(command + '\nls "build output/libkernel.so"', build)), 'build output/libkernel.so');
-  assert.equal(unrelocatedCmakePath(commandBuild(command + '\nls "$COREPILOT_BUILD_ROOT/libkernel.so"', build)), undefined);
+  assert.equal(unrelocatedCmakePath(commandBuild(command + '\nls "$PHYOPT_BUILD_ROOT/libkernel.so"', build)), undefined);
   assert.equal(unrelocatedCmakePath(commandBuild('cmake -S . -B build && cmake --build build --target build', build)), undefined);
 });
 
@@ -47,7 +47,7 @@ test('trial returns its ID before staging finishes, recovers via API and freezes
   let submittedPlan: ExperimentExecutionPlan | null = null;
   const bytes = Buffer.from('Runner-built fixture artifact');
   const rawCommand = 'cmake -S . -B build -DCMAKE_BUILD_TYPE=Release\ncmake --build build -j2';
-  const isolatedCommand = 'cmake -S "$COREPILOT_SOURCE_ROOT" -B "$COREPILOT_BUILD_ROOT" -DCMAKE_BUILD_TYPE=Release\ncmake --build "$COREPILOT_BUILD_ROOT" -j2';
+  const isolatedCommand = 'cmake -S "$PHYOPT_SOURCE_ROOT" -B "$PHYOPT_BUILD_ROOT" -DCMAKE_BUILD_TYPE=Release\ncmake --build "$PHYOPT_BUILD_ROOT" -j2';
   const digest = createHash('sha256').update(bytes).digest('hex');
   const runner = http.createServer((req, res) => {
     if (!guardFixtureRunnerRequest(req, res)) return;
@@ -122,7 +122,7 @@ test('trial returns its ID before staging finishes, recovers via API and freezes
     assert.match(saved.remote_workspace!.run_root, /projects\/Trial-.*\/branches\/main-.*\/runs\/.*-baseline-/);
     assert.equal(saved.build_definition!.args.at(-1), isolatedCommand);
     assert.equal(saved.requested_build_definition!.args.at(-1), rawCommand);
-    assert.equal(saved.build!.environment.COREPILOT_BUILD_ROOT, saved.remote_workspace!.build_root);
+    assert.equal(saved.build!.environment.PHYOPT_BUILD_ROOT, saved.remote_workspace!.build_root);
     assert.ok(submittedPlan);
     assert.equal((submittedPlan as ExperimentExecutionPlan).experiment.declared_context.runner_store_instance_id, fixtureRunnerStoreId);
     assert.equal((submittedPlan as ExperimentExecutionPlan).steps[0].command.args.at(-1), isolatedCommand);
@@ -140,17 +140,17 @@ test('trial returns its ID before staging finishes, recovers via API and freezes
     fs.writeFileSync(frozen.artifact_path, 'changed bytes');
     await assert.rejects(f.projects.freezeBranchBaseline(project.project_id, start.trial_id), /副本发生变化/);
     f.git('branch', 'fix/cmake-cache');
-    const cli = await runFixtureCli(f.url, f.token, ['project', 'baseline-branch', project.project_id, input.package_id,
-      input.package_version, input.target_id, '--branch', 'fix/cmake-cache']);
-    assert.equal(cli.code, 0, cli.stderr);
-    const nextId = JSON.parse(cli.stdout).trial_id;
+    const queued = await api.startProjectTrial(project.project_id, { package_id: input.package_id,
+      package_version: input.package_version, target_id: input.target_id, source_branch: 'fix/cmake-cache',
+      purpose: 'BASELINE_BUILD' }) as { trial_id: string };
+    const nextId = queued.trial_id;
     for (let attempt = 0; attempt < 100; attempt++) {
       if ((await trials.status(project, nextId)).status.status === 'SUCCEEDED') break;
       await delay(20);
     }
     const next = trials.list(project)[0];
     assert.equal(next.source_branch, 'fix/cmake-cache');
-    assert.equal(next.build_definition!.args.at(-1), isolatedCommand, 'a new branch submitted by CLI isolates the package command without a UI conversion');
+    assert.equal(next.build_definition!.args.at(-1), isolatedCommand, 'a new branch submitted by the API isolates the package command without a UI conversion');
     assert.notEqual(next.remote_workspace!.build_root, saved.remote_workspace!.build_root);
     assert.equal((submittedPlan as ExperimentExecutionPlan).steps[0].command.args.at(-1), isolatedCommand);
     assert.equal(submitted, 2);
@@ -241,7 +241,7 @@ for (const matrix of [false, true]) test(`comparison pins ${matrix ? 'matrix' : 
     assert.equal(plan.experiment.evaluator.digest, saved.evaluator_digest);
     assert.equal(plan.experiment.baseline.digest, digest);
     const record = trials.list(project)[0];
-    assert.match(plan.steps[0].command.args.at(-1)!, /cmake --build "\$COREPILOT_BUILD_ROOT" --target kernel -j2/);
+    assert.match(plan.steps[0].command.args.at(-1)!, /cmake --build "\$PHYOPT_BUILD_ROOT" --target kernel -j2/);
     assert.equal(record.artifact_path, record.remote_workspace!.build_root + '/lib/libfixture.so');
     assert.equal(record.requested_build_definition!.args.at(-1), 'cmake -S . -B build -DCMAKE_BUILD_TYPE=Release\ncmake --build build --target kernel -j2');
     for (const step of plan.steps.filter(item => item.formal_context && item.formal_context.role !== 'BASELINE')) {
@@ -257,8 +257,8 @@ for (const matrix of [false, true]) test(`comparison pins ${matrix ? 'matrix' : 
       assert.deepEqual(context.resources, matrix ? { threads: context.parameters.threads,
         cpu_set: isShared ? '2-3' : context.resources.threads === 1 ? '0' : '0-1', numa_node: 0,
         omp_proc_bind: isShared ? 'spread' : 'close' } : { threads: 1, cpu_set: '0-1', numa_node: 0 });
-      assert.equal(sample.command.environment.COREPILOT_TEST_SEED, '42');
-      assert.equal(sample.command.environment.COREPILOT_INNER_ITERATIONS, '17');
+      assert.equal(sample.command.environment.PHYOPT_TEST_SEED, '42');
+      assert.equal(sample.command.environment.PHYOPT_INNER_ITERATIONS, '17');
       assert.equal(sample.formal_context!.parameters.length, 64);
     }
     let running = await trials.status(project, start.trial_id);
@@ -302,10 +302,10 @@ for (const matrix of [false, true]) test(`comparison pins ${matrix ? 'matrix' : 
       const calibration = f.projects.validationAssets.save(project, packageId, version, targetId, { ...current, expected_digest: current.evaluator_digest,
         test_plan: { ...current.test_plan, statistics: DEFAULT_STATISTICS, sampling: { ...current.test_plan.sampling, sample_count: 9 } } });
       submitted = null;
-      const command = await runFixtureCli(f.url, f.token, ['project', 'trial', project.project_id, packageId, version, targetId, '--calibrate']);
-      assert.equal(command.code, 0, command.stderr);
-      const started = JSON.parse(command.stdout) as { trial_id: string };
-      for (let i = 0; i < 100 && !submitted; i++) await delay(20);
+      const started = await api.startProjectTrial(project.project_id, { package_id: packageId, package_version: version,
+        target_id: targetId, mode: 'calibration' }) as { trial_id: string };
+      // Same-submission assertion as before; the poll budget replaces the process-start latency the CLI used to add.
+      for (let i = 0; i < 300 && !submitted; i++) await delay(20);
       assert.ok(submitted);
       const aa = submitted as ExperimentExecutionPlan;
       assert.equal(aa.experiment.declared_context.calibration, 'AA_SAME_ARTIFACT');

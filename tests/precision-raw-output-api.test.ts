@@ -13,7 +13,7 @@ test('precision raw output is exposed only through the bound control identity', 
   try {
     const identity = fixture.controlIdentity.current();
     const path = `/v1/control-identities/${identity.database_id}/${identity.data_root_id}/precision/local/${runId}/raw?library=Intel%20IPPI`;
-    const headers = { authorization: `Bearer ${fixture.token}`, 'x-corepilot-control-guard': '1' };
+    const headers = { authorization: `Bearer ${fixture.token}`, 'x-phyopt-control-guard': '1' };
     const response = await fetch(fixture.url + path, { headers });
     assert.equal(response.status, 200);
     const body = await response.json() as { run_id: string; library: string; base64: string };

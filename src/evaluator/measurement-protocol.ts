@@ -1,6 +1,6 @@
 import type { ValidationCommand } from '../contracts/validation-testpack.js';
 
-export const MEASUREMENT_PREFIX = 'COREPILOT_MEASUREMENT';
+export const MEASUREMENT_PREFIX = 'PHYOPT_MEASUREMENT';
 
 /** The namespace belongs to the producer; payload semantics are independent. */
 export function isMeasurementPrefix(value: unknown): value is string {
@@ -17,10 +17,10 @@ export function measurementPayload(line: string, prefix?: string): string | null
 export function evaluatorCommandEnvironment(command: ValidationCommand, prefix: string): ValidationCommand {
   if (!isMeasurementPrefix(prefix)) throw new Error('Invalid evaluator measurement prefix');
   const namespace = prefix.slice(0, -'_MEASUREMENT'.length);
-  if (namespace === 'COREPILOT') return command;
+  if (namespace === 'PHYOPT') return command;
   const environment = { ...command.environment };
   for (const [name, value] of Object.entries(command.environment)) {
-    if (name.startsWith('COREPILOT_')) environment[namespace + name.slice('COREPILOT'.length)] = value;
+    if (name.startsWith('PHYOPT_')) environment[namespace + name.slice('PHYOPT'.length)] = value;
   }
   return { ...command, environment };
 }

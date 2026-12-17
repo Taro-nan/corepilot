@@ -9,7 +9,7 @@ test('saved code comparison checks the full plan, framework, API and checkpoint 
   const savedFiles = [
     { path: 'support/test_inputs.py', content: 'def build_inputs(ctx):\n    return {}\n' },
     { path: 'support/test-correctness.py', content: '# saved test\n' },
-    { path: 'support/corepilot_test.py', content: '# historical helper\n' },
+    { path: 'support/phyopt_test.py', content: '# historical helper\n' },
   ];
   const draft = { cases, oracle_description: 'independent reference\n', tolerance_rule: 'exact', tolerance_absolute: 0,
     tolerance_relative: 0, supporting_files: savedFiles, test_plan: { candidate_api: 'candidate', baseline_api: 'saved_baseline' } } as unknown as ValidationAssetDraft;

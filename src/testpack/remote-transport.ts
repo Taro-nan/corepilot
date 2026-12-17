@@ -156,7 +156,7 @@ export async function checkSshTarget(target: TargetConfig): Promise<SshTargetChe
   if (username.exit_code !== 0) {
     return { ok: false, message: sshFailureMessage(username.stderr) };
   }
-  const probePath = `${target.workspace_root.replace(/\/$/, '')}/.corepilot-connection-${randomUUID()}`;
+  const probePath = `${target.workspace_root.replace(/\/$/, '')}/.phyopt-connection-${randomUUID()}`;
   const created = await run(['mkdir', '-p', probePath]);
   if (created.exit_code !== 0) {
     return { ok: false, message: created.stderr.trim() || `远端工作目录不可写：${target.workspace_root}` };

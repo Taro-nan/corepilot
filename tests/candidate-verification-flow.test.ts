@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ApiClient, ApiClientError } from '../src/client/api-client.js';
-import { startWebFixture, runFixtureCli } from './web-fixture.js';
+import { startWebFixture } from './web-fixture.js';
 import { seedBlockedValidation } from './validation-recovery-fixture.js';
 
-test('report, HTTP and CLI agree on current verification without altering historical evidence or the branch', async () => {
+test('report and HTTP agree on current verification without altering historical evidence or the branch', async () => {
   const f = await startWebFixture();
   try {
     const seeded = await seedBlockedValidation(f);
@@ -41,9 +41,6 @@ test('report, HTTP and CLI agree on current verification without altering histor
     await assert.rejects(api.requestWorkflowApprove(record.workflow_id, { commit_message: 'fixture only' }),
       error => error instanceof ApiClientError && error.status === 409 && /复验未形成完整有效/.test(error.message)
         && (error.details?.verification as { issues: Array<{ code: string }> }).issues[0].code === 'REVALIDATION_INVALID');
-    const cli = await runFixtureCli(f.url, f.token, ['workflow', 'approve', record.workflow_id, '--commit-message', 'fixture only']);
-    assert.notEqual(cli.code, 0);
-    assert.match(cli.stderr, /复验未形成完整有效/);
     assert.equal(f.git('rev-parse', 'HEAD'), before);
     assert.equal(f.service.get(record.workflow_id)?.status, 'WAITING_APPROVAL');
     assert.equal(JSON.stringify(f.store.getExperiment(seeded.experiment.experiment_id)), originalJson);

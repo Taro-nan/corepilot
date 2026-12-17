@@ -1,11 +1,11 @@
 node_modules/
 # The repository-root CLI configuration is machine-specific; public examples live in examples/.
-/corepilot.yaml
+/phyopt.yaml
 # Codex/工作助手本地记忆，不属于项目源码或发布产物
 .workbuddy/
 dist/
-.corepilot/
-/corepilot-data/
+.phyopt/
+/phyopt-data/
 # Tests and their fixtures are source assets; do not ignore tests/.
 /docs/dev-log/
 *.sqlite
@@ -17,10 +17,8 @@ evidence/
 source-archives/**/*.tar.gz
 
 # VS Code extension test download cache
-.vscode-test/
 
 # VS Code extension package
-*.vsix
 
 # Local build/package output; retention rules: docs/development/repository-layout.md.
 /build/
@@ -42,3 +40,4 @@ __pycache__/
 /playwright-extension.crx
 /data/
 /test-results/
+.phyopt-data/

@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { validationTestpackDigest } from '../src/testpack/validation-freeze.js';
-import { recalculateFrozenEvidenceArchive } from '../src/application/evidence-statistics-recalculation.js';
+import { recalculateFrozenEvidenceArchive } from './helpers/evidence-statistics-recalculation.js';
 import { startWebFixture } from './web-fixture.js';
 import { seedBlockedValidation } from './validation-recovery-fixture.js';
 import { seedApprovalFacts, seedLegacyApprovedEvidence } from './workflow-approval-fixture.js';
@@ -68,7 +68,7 @@ test('offline CLI separately recalculates original and revalidation measurements
     const cli = spawnSync(process.execPath,
       ['--import', pathToFileURL(path.resolve('node_modules/tsx/dist/loader.mjs')).href, path.resolve('src/entry.ts'), 'evidence', 'verify', untrusted.output,
         '--sha256', untrusted.sha256, '--recalculate-performance', '--json'],
-      { cwd: f.root, encoding: 'utf8', windowsHide: true, env: { ...process.env, COREPILOT_SERVER_URL: 'http://127.0.0.1:1' } });
+      { cwd: f.root, encoding: 'utf8', windowsHide: true, env: { ...process.env, PHYOPT_SERVER_URL: 'http://127.0.0.1:1' } });
     assert.equal(cli.status, 0, cli.stderr);
     const output = JSON.parse(cli.stdout);
     assert.equal(output.ok, true); assert.equal(output.performance_recalculation.status, 'MATCH');

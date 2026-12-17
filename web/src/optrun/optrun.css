@@ -1,0 +1,505 @@
+/* 源码优化 —— 按 D:\Projects\UI\新设计 的交互设计实现，作用域限定在 .optrun */
+.optrun {
+  --bg: #f5f7fb;
+  --ink: #14233e;
+  --text: #394c68;
+  --muted: #63748d;
+  --edge: #dfe6f0;
+  --rule: #e9eef5;
+  --blue: #2458e6;
+  --pale: #edf3ff;
+  --green: #05846d;
+  --pad: clamp(18px, 1.7vw, 28px);
+  --gap: clamp(14px, 1.3vw, 22px);
+  --shadow: 0 2px 5px #223e6805, 0 6px 17px #223e6803;
+  display: block;
+  color: var(--ink);
+  font: 15px/1.5 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+.optrun * { box-sizing: border-box; }
+.optrun :is(h1, h2, h3, p, dl, dd, ol, pre) { margin: 0; }
+.optrun ol { padding: 0; list-style: none; }
+.optrun h1 { font-size: 26px; line-height: 1.4; font-weight: 650; letter-spacing: -.03em; color: var(--ink); }
+.optrun h2 { font-size: 18px; line-height: 1.4; font-weight: 650; letter-spacing: -.02em; color: var(--ink); }
+.optrun h3 { font-size: 16px; font-weight: 620; color: var(--ink); }
+.optrun small { display: block; font-size: 13px; color: var(--muted); font-weight: 400; }
+.optrun a { color: var(--blue); text-decoration: none; cursor: pointer; }
+.optrun code, .optrun pre { font-family: 'Cascadia Mono', Consolas, 'Microsoft YaHei', monospace; }
+.optrun pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.optrun svg { display: block; flex: none; }
+
+.optrun button, .optrun input, .optrun select { font: inherit; color: inherit; }
+.optrun button, .optrun input, .optrun select {
+  border: 1px solid #d7e0ee; background: #fff; border-radius: 9px;
+  min-height: 41px; max-width: 100%; min-width: 0;
+}
+.optrun button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  padding: 8px 14px; font-weight: 500; font-size: 14px; line-height: 1.45;
+  color: var(--text); cursor: pointer; white-space: nowrap;
+  transition: background .16s, color .16s, box-shadow .16s, border-color .16s, transform .16s;
+}
+.optrun button:hover:not(:disabled) { border-color: #b8caee; background: #f6f9ff; color: var(--blue); }
+.optrun button:active:not(:disabled) { transform: translateY(1px); }
+.optrun button:disabled, .optrun .button[aria-disabled="true"] {
+  opacity: .55; cursor: not-allowed; color: #67768a; background: #f3f5f8; border-color: var(--edge); box-shadow: none;
+}
+.optrun button.primary, .optrun a.button.primary {
+  background: #2759e6; color: #fff; border-color: #2152dc; font-weight: 600;
+  box-shadow: inset 0 1px #ffffff35, 0 3px 7px #1e50e51d; padding-inline: 18px;
+}
+.optrun button.primary:hover:not(:disabled), .optrun a.button.primary:hover {
+  background: #1747ce; box-shadow: 0 5px 13px #2355e62c; color: #fff;
+}
+.optrun button.primary:disabled { background: #96adec; border-color: #96adec; color: #fff; opacity: 1; }
+.optrun button.large, .optrun a.button.large { padding: 10px 24px; min-height: 45px; font-size: 15px; }
+.optrun button.danger { color: #bc3945; background: #fff5f4; border-color: #f3c6c8; }
+.optrun button.danger:hover:not(:disabled) { background: #ffe9e9; color: #ae2638; border-color: #f3c6c8; }
+.optrun button.square { min-height: 30px; min-width: 30px; padding: 4px; border: 0; background: transparent; color: #afc4e3; }
+.optrun button.square:hover { background: #ffffff1c; color: #fff; }
+.optrun .link, .optrun a.link {
+  display: inline-flex; align-items: center; gap: 6px; border: 0; background: transparent;
+  color: var(--blue); min-height: 30px; padding: 4px 6px; font-size: 13px; font-weight: 500; cursor: pointer;
+}
+.optrun .link:hover:not(:disabled), .optrun a.link:hover { background: var(--pale); border-radius: 6px; color: var(--blue); }
+.optrun a.button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  min-height: 41px; padding: 8px 16px; border: 1px solid #d7e0ee; border-radius: 9px;
+  color: var(--text); background: #fff; font-size: 14px; font-weight: 500; white-space: nowrap;
+}
+.optrun a.button:hover { border-color: #b8caee; background: #f6f9ff; color: var(--blue); }
+.optrun :is(a, button, input, select):focus-visible { outline: 3px solid #7aa3ff; outline-offset: 3px; }
+
+/* 页头 + 页签 */
+.optrun .page-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 42px; margin-bottom: 20px; }
+.optrun .page-head .row { display: flex; align-items: center; gap: 14px; }
+.optrun .project { display: flex; align-items: center; gap: 9px; font-weight: 600; color: var(--text); font-size: 14px; white-space: nowrap; }
+.optrun .project > span { display: flex; align-items: center; gap: 7px; border-left: 1px solid #d5dfea; padding-left: 14px; margin-left: 4px; color: var(--muted); font-size: 13px; font-weight: 400; }
+.optrun .project svg { color: #6d7f9b; }
+.optrun .tabs { display: flex; gap: 28px; border-bottom: 1px solid #dce4ef; margin-bottom: var(--gap); }
+.optrun .tabs button {
+  background: none; color: #5c6e8a; border: 0; border-radius: 0; font-size: 15px;
+  padding: 0 2px 11px; min-height: 38px; position: relative; font-weight: 500;
+}
+.optrun .tabs button:hover { color: var(--blue); background: none; }
+.optrun .tabs button.selected { color: var(--blue); font-weight: 650; }
+.optrun .tabs button.selected::after { content: ''; position: absolute; bottom: -1px; left: 0; right: 0; height: 3px; border-radius: 3px; background: var(--blue); }
+
+/* 面板 */
+.optrun .panel {
+  min-width: 0; margin: 0; border-radius: 15px; border: 1px solid var(--edge);
+  box-shadow: var(--shadow); background: #fff; overflow: hidden;
+}
+.optrun .panel .heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 62px; padding: 14px var(--pad); border-bottom: 1px solid var(--rule); }
+.optrun .heading h2 { display: flex; align-items: center; gap: 9px; }
+.optrun .heading h2 > svg { color: var(--blue); }
+.optrun .heading h2 > .count { margin-left: 1px; }
+.optrun .count { font-size: 13px; line-height: 1.6; padding: 0 8px; background: var(--pale); color: var(--blue); border-radius: 7px; letter-spacing: 0; }
+.optrun .tag { display: inline-flex; align-items: center; justify-content: center; gap: 7px; flex-shrink: 0; font-size: 13px; font-weight: 500; border-radius: 6px; padding: 3px 10px; white-space: nowrap; background: #e7f8f1; color: #02745e; vertical-align: middle; }
+.optrun .tag::before { content: ''; width: 7px; height: 7px; border-radius: 100%; background: currentColor; }
+.optrun .tag.ok::before { background: #0eaf8a; }
+.optrun .tag.info { color: #2555d0; background: #edf3ff; }
+.optrun .tag.warn { color: #96500a; background: #fff4e1; }
+.optrun .tag.bad { color: #bd3e4c; background: #fff0ef; }
+.optrun .tag.quiet { color: #667489; background: #eff2f7; }
+.optrun .pad, .optrun .body { padding: var(--pad); }
+.optrun .stack { display: flex; flex-direction: column; gap: 18px; }
+.optrun .panel > footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px var(--pad); border-top: 1px solid var(--rule); color: var(--muted); font-size: 13.5px; }
+.optrun .panel > footer .actions { display: flex; align-items: center; gap: 10px; }
+.optrun .empty { padding: 42px 16px; display: grid; justify-items: center; gap: 8px; color: var(--muted); text-align: center; }
+.optrun .empty b { font-size: 15px; font-weight: 600; color: var(--ink); }
+.optrun .empty span { font-size: 13px; }
+.optrun .empty svg { color: #9bb0cc; }
+.optrun .notice { display: flex; align-items: center; gap: 10px; padding: 11px 14px; border-radius: 10px; background: var(--pale); color: #2351a3; font-size: 13px; margin-bottom: 14px; }
+.optrun .notice.warn { color: #96500a; background: #fff4e1; }
+.optrun .notice > span { flex: 1; min-width: 0; }
+.optrun .notice .link { margin-left: auto; }
+.optrun .notice.warn .link { color: #8a4a05; }
+.optrun .optrun-empty { display: grid; justify-items: center; gap: 10px; text-align: center; color: var(--muted); }
+
+/* 两栏 */
+.optrun .split { display: grid; grid-template-columns: minmax(340px, .83fr) minmax(0, 1.25fr); gap: var(--gap); align-items: stretch; }
+.optrun .files, .optrun .setup { display: flex; flex-direction: column; }
+.optrun .files .pad { display: flex; flex-direction: column; gap: 15px; flex: 1; }
+.optrun .setup .stack { flex: 1; justify-content: space-between; }
+
+/* 函数清单 */
+.optrun .drop {
+  width: 100%; display: flex; align-items: center; justify-content: flex-start; gap: 12px;
+  min-height: 96px; padding: 12px; text-align: left; background: #f5f8ff;
+  border: 1px dashed #abc4fb; border-radius: 12px;
+}
+.optrun .drop:hover:not(:disabled), .optrun .drop.over { background: #edf3ff; border-color: #427aff; }
+.optrun .drop:disabled { opacity: .62; }
+.optrun .drop .art {
+  display: grid; place-items: center; width: 46px; height: 52px; flex: none;
+  color: var(--blue); background: #e8f0ff; border-radius: 10px;
+}
+.optrun .drop .grow { flex: 1; min-width: 0; }
+.optrun .drop b { display: block; font-size: 15px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--ink); }
+.optrun .drop small { display: flex; align-items: center; gap: 5px; margin-top: 4px; color: var(--muted); font-size: 12.5px; white-space: nowrap; }
+.optrun .drop small.good { color: var(--green); }
+.optrun .drop small.bad { color: #b3261e; }
+.optrun .drop small svg { width: 15px; height: 15px; }
+.optrun .upload { display: flex; align-items: center; gap: 6px; flex: none; color: var(--blue); font-size: 13px; font-weight: 500; white-space: nowrap; }
+.optrun .project-location { display: flex; flex-direction: column; gap: 7px; margin-top: 14px; padding: 12px 14px; border: 1px solid #d7e3f8; border-radius: 10px; background: #f8fbff; }
+.optrun .project-location .field-title { font-size: 13px; }
+.optrun .project-location input { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12.5px; }
+.optrun .project-location small { color: var(--muted); font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
+.optrun .project-location .field-note { margin-top: -1px; }
+.optrun .project-location-actions { display: flex; justify-content: flex-end; margin-top: 2px; }
+.optrun .project-location-actions .primary { display: inline-flex; align-items: center; gap: 7px; }
+.optrun .project-location-saved { display: flex; align-items: flex-start; gap: 8px; margin-top: 12px; padding: 9px 12px; border: 1px solid #e1e9f5; border-radius: 9px; background: #f8faff; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.optrun .project-location-saved span { flex: none; }
+.optrun .project-location-saved code { min-width: 0; color: #40536f; overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+.optrun .search { position: relative; display: block; }
+.optrun .search > svg { position: absolute; left: 12px; top: 50%; transform: translateY(-50%); color: #6e7f9a; pointer-events: none; }
+.optrun .search input { width: 100%; height: 39px; padding: 0 12px 0 38px; font-size: 13.5px; }
+.optrun .functions { max-height: 330px; min-height: 0; overflow: auto; scrollbar-width: thin; scrollbar-color: #c4cfe0 transparent; }
+.optrun .functions li { display: flex; align-items: center; gap: 14px; padding: 8px 4px; border-bottom: 1px solid var(--rule); color: #263e62; }
+.optrun .functions li:last-child { border: 0; }
+.optrun .functions li:hover { background: #f5f8ff; }
+.optrun .functions li > span { flex: none; font-size: 12.5px; color: #73839b; font-variant-numeric: tabular-nums; }
+.optrun .functions code { font-size: 13px; overflow-wrap: anywhere; white-space: normal; color: #263e62; }
+
+/* 运行配置 */
+.optrun .pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.optrun .model-line { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 16px; align-items: end; }
+.optrun .field { display: flex; flex-direction: column; gap: 7px; min-width: 0; margin: 0; font-size: inherit; color: inherit; }
+.optrun .field > span:first-child, .optrun .field-title { font-size: 13.5px; color: #30415d; font-weight: 550; }
+.optrun .field-title { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.optrun .field-title small { font-size: 12px; text-align: right; }
+.optrun .select, .optrun .brand-input { display: block; position: relative; min-width: 0; }
+.optrun .select > svg, .optrun .brand-input > svg { position: absolute; top: 50%; right: 11px; transform: translateY(-50%); color: #6e7f9a; pointer-events: none; }
+.optrun .brand-input .mark {
+  position: absolute; top: 50%; left: 9px; transform: translateY(-50%); z-index: 1;
+  display: grid; place-items: center; width: 24px; height: 24px; color: var(--blue);
+  background: var(--pale); border-radius: 7px; pointer-events: none;
+}
+.optrun .brand-input select { padding-left: 40px; }
+.optrun input, .optrun select {
+  width: 100%; height: 41px; padding: 8px 12px; font-size: 13.5px;
+  border: 1px solid #d7e0ee; border-radius: 9px; background: #fff; color: #24354f; min-height: 0;
+}
+.optrun input::placeholder { color: #78879e; }
+.optrun input:hover, .optrun select:hover { border-color: #aebfda; }
+.optrun :is(input, select):focus { border-color: #5686fc; box-shadow: 0 0 0 3px #2e62ff12; outline: 0; }
+.optrun select { appearance: none; -webkit-appearance: none; cursor: pointer; padding-right: 34px; text-overflow: ellipsis; }
+.optrun select:disabled, .optrun input:disabled { background: #f5f7fa; color: #98a4b6; cursor: not-allowed; }
+.optrun .think { display: flex; align-items: center; gap: 7px; min-height: 41px; font-size: 13px; color: var(--text); white-space: nowrap; }
+.optrun .think > svg { color: #6d55db; }
+.optrun .switch {
+  width: 38px; height: 22px; min-height: 0; border-radius: 14px; background: #aebbd0;
+  border: 0; padding: 3px; display: inline-flex; align-items: center; justify-content: flex-start; margin-left: 2px;
+}
+.optrun .switch::before { content: ''; width: 16px; height: 16px; background: #fff; border-radius: 50%; box-shadow: 0 1px 3px #09204524; transition: transform .16s; }
+.optrun .switch[aria-checked="true"] { background: var(--blue); }
+.optrun .switch[aria-checked="true"]::before { transform: translateX(16px); }
+.optrun .switch:hover:not(:disabled) { background: #9fb0c9; border: 0; }
+.optrun .switch[aria-checked="true"]:hover:not(:disabled) { background: #1747ce; }
+.optrun .switch:disabled { opacity: .55; }
+.optrun .nodes { display: flex; gap: 7px; margin-top: 9px; flex-wrap: wrap; }
+.optrun .nodes button { padding: 7px 10px; flex: 1 0 auto; font-size: 13px; min-height: 37px; }
+.optrun .nodes button.chosen { background: #f0f5ff; border: 1px solid #638bf4; color: #1e50dc; font-weight: 600; }
+.optrun .command { border-radius: 11px; background: #14243d; color: #e4ecff; overflow: hidden; padding: 11px 16px 15px; }
+.optrun .command > div { display: flex; align-items: center; gap: 8px; color: #afc4e3; font-size: 13px; min-height: 32px; margin-bottom: 5px; }
+.optrun .command > div > svg { color: #afc4e3; }
+.optrun .command .copied { margin-left: 2px; color: #77e8cb; font-size: 11.5px; }
+.optrun .command code { display: block; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.85; color: #e4ecff; background: none; border: 0; padding: 0; font-size: 12.5px; }
+.optrun .command em { font-style: normal; color: #77e8cb; }
+.optrun .command i { font-style: normal; color: #8fbcff; }
+.optrun .command span { color: #9db5dd; }
+.optrun .feedback { font-size: 13px; }
+.optrun .optrun-raw { padding: 12px; background: #f6f8fc; border-radius: 8px; max-height: 62vh; overflow: auto; font-size: 12.5px; line-height: 1.65; color: #2c3c54; }
+
+/* 运行记录 */
+.optrun .tablewrap { overflow: auto; }
+.optrun table { border-collapse: collapse; width: 100%; font-size: 13.5px; white-space: nowrap; color: var(--text); }
+.optrun th, .optrun td { border-bottom: 1px solid var(--rule); padding: 13px 11px; text-align: left; }
+.optrun th { background: #f7f9fd; font-weight: 500; color: var(--muted); padding-block: 11px; }
+.optrun tr > :first-child { padding-left: var(--pad); }
+.optrun tr > :last-child { padding-right: var(--pad); text-align: right; }
+.optrun tbody tr:hover { background: #f9fbff; }
+.optrun tbody tr:last-child td { border-bottom: 0; }
+.optrun table code { font-size: 13px; color: #273e61; }
+.optrun .run-row { cursor: pointer; }
+.optrun .view-link { display: inline-flex; align-items: center; gap: 4px; color: var(--blue); font-size: 13px; }
+.optrun progress { appearance: none; -webkit-appearance: none; width: 80px; height: 7px; border-radius: 10px; overflow: hidden; vertical-align: middle; margin-right: 7px; background: #e7edf8; border: 0; padding: 0; }
+.optrun progress::-webkit-progress-bar { background: #e7edf8; border-radius: 10px; }
+.optrun progress::-webkit-progress-value { background: var(--blue); border-radius: 10px; }
+.optrun progress::-moz-progress-bar { background: var(--blue); border-radius: 10px; }
+.optrun tr:has(.tag.ok) progress::-webkit-progress-value { background: #16ac95; }
+.optrun tr:has(.tag.bad) progress::-webkit-progress-value { background: #ea6974; }
+.optrun .progress { display: flex; align-items: center; gap: 2px; }
+.optrun progress.big { width: 100%; height: 10px; margin: 10px 0 0; }
+
+/* 详情 */
+.optrun .runInfo { display: flex; align-items: center; gap: 22px; flex-wrap: wrap; color: var(--text); font-size: 13.5px; }
+.optrun .runInfo span { display: flex; align-items: center; gap: 8px; }
+.optrun .runInfo svg { color: #6e7f9a; }
+.optrun .runInfo .run-info-model-icon { width: 18px; height: 18px; flex: none; object-fit: contain; }
+.optrun .field-title b { font-weight: 600; color: var(--ink); margin-left: 4px; }
+.optrun .run-summary { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; min-width: 0; padding: 14px 16px; border: 1px solid #dfe9f8; border-radius: 12px; background: #f7faff; }
+.optrun .run-summary.warn { border-color: #f3dfc1; background: #fffaf3; }
+.optrun .run-summary.ok { border-color: #ccebdf; background: #f4fcf8; }
+.optrun .run-summary.bad { border-color: #f1d7da; background: #fff7f7; }
+.optrun .run-summary-icon { display: grid; place-items: center; flex: none; width: 38px; height: 38px; border: 1px solid #dbe7f8; border-radius: 10px; color: #3b67c7; background: rgba(255, 255, 255, .78); }
+.optrun .run-summary.warn .run-summary-icon { border-color: #f0d6ae; color: #b66c12; }
+.optrun .run-summary.ok .run-summary-icon { border-color: #bde7db; color: #0f9f86; }
+.optrun .run-summary.bad .run-summary-icon { border-color: #efc8cd; color: #d0505c; }
+.optrun .run-summary-copy { flex: 1 1 220px; min-width: 0; }
+.optrun .run-summary-copy strong { display: block; color: var(--ink); font-size: 14.5px; font-weight: 650; }
+.optrun .run-summary-copy p { margin: 3px 0 0; color: var(--muted); font-size: 12.5px; line-height: 1.5; }
+.optrun .run-summary-stats { display: flex; align-items: center; gap: 22px; margin-left: auto; }
+.optrun .run-summary-stats div { display: flex; flex-direction: column; gap: 2px; min-width: 56px; }
+.optrun .run-summary-stats span { color: var(--muted); font-size: 11px; }
+.optrun .run-summary-stats b { color: var(--ink); font-size: 13.5px; font-weight: 600; white-space: nowrap; }
+.optrun .run-summary .button { flex: none; white-space: nowrap; }
+.optrun .optrun-terminal { min-width: 0; overflow: hidden; background: #14243d; color: #dbe7fb; border: 1px solid #22334f; border-radius: 11px; }
+.optrun .optrun-terminal > div { display: flex; justify-content: space-between; align-items: center; padding: 10px 16px; border-bottom: 1px solid #2b3e5a; }
+.optrun .optrun-terminal h2 { display: flex; align-items: center; gap: 8px; color: #eef5ff; font-size: 13px; font-weight: 600; }
+.optrun .optrun-terminal h2 svg { color: #9db5dd; }
+.optrun .optrun-terminal > div > span { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #9db5dd; }
+.optrun .optrun-terminal code { color: #b7c9e6; font-size: 12px; }
+.optrun .optrun-terminal i { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: #8497ae; }
+.optrun .optrun-terminal i.running { background: #73d9b6; }
+.optrun .optrun-terminal pre { margin: 0; min-height: 180px; max-height: 50vh; overflow: auto; padding: 14px 16px; background: transparent; border: 0; color: inherit; white-space: pre; font-size: 12.5px; line-height: 1.6; }
+.optrun .optrun-terminal-cursor { display: inline-block; width: .56em; height: 1em; background: #73d9b6; vertical-align: -.13em; }
+
+@media (max-width: 1240px) {
+  .optrun { --pad: 18px; --gap: 15px; }
+  .optrun .split { grid-template-columns: minmax(314px, .8fr) minmax(0, 1.22fr); }
+  .optrun .drop { padding: 11px 10px; gap: 9px; }
+  .optrun .drop .art { width: 40px; height: 46px; }
+  .optrun .nodes { gap: 6px; }
+  .optrun .nodes button { font-size: 12.5px; padding-inline: 7px; }
+}
+@media (max-width: 1090px) {
+  .optrun { --pad: 16px; --gap: 13px; }
+  .optrun .split { grid-template-columns: 296px minmax(0, 1fr); }
+  .optrun .pair { gap: 12px; }
+  .optrun .model-line { gap: 10px; }
+  .optrun .think { gap: 6px; }
+  .optrun .drop { flex-wrap: wrap; }
+  .optrun .nodes button { flex-basis: 28%; }
+  .optrun h1 { font-size: 24px; }
+}
+@media (max-width: 980px) {
+  .optrun .split { grid-template-columns: 1fr; }
+  .optrun .functions { max-height: 210px; }
+  .optrun .files .pad { gap: 12px; }
+  .optrun .nodes button { flex-basis: auto; }
+}
+@media (max-width: 790px) {
+  .optrun h1 { font-size: 22px; }
+  .optrun .page-head { margin-bottom: 15px; }
+  .optrun .project { font-size: 13px; }
+  .optrun .functions { max-height: 190px; }
+  .optrun .functions li { padding: 7px 3px; gap: 12px; }
+  .optrun .field-title small { display: none; }
+}
+@media (max-width: 620px) {
+  .optrun { --pad: 15px; --gap: 14px; }
+  .optrun h1 { font-size: 21px; }
+  .optrun h2 { font-size: 16px; }
+  .optrun .page-head { flex-wrap: wrap; gap: 8px; }
+  .optrun .project { width: 100%; }
+  .optrun .project > span { display: none; }
+  .optrun .tabs { gap: 22px; }
+  .optrun .tabs button { font-size: 14px; min-height: 35px; padding-bottom: 9px; }
+  .optrun .panel { border-radius: 12px; }
+  .optrun .heading { min-height: 54px; padding: 12px var(--pad); }
+  .optrun .pair { grid-template-columns: 1fr; gap: 15px; }
+  .optrun .model-line { grid-template-columns: 1fr; gap: 12px; }
+  .optrun .think { min-height: 28px; }
+  .optrun .think .switch { margin-left: auto; }
+  .optrun .nodes button { flex-basis: 28%; }
+  .optrun .drop { min-height: 84px; }
+  .optrun .functions { max-height: 165px; }
+  .optrun .stack { gap: 15px; }
+  .optrun .panel > footer { padding-block: 13px; flex-wrap: wrap; gap: 8px; font-size: 13px; }
+  .optrun .panel > footer .actions { width: 100%; justify-content: flex-end; }
+  .optrun .panel > footer button, .optrun .panel > footer a.button { padding: 8px 12px; font-size: 13px; min-height: 38px; }
+  .optrun .command { padding: 9px 12px 13px; }
+  .optrun .command code { font-size: 12px; }
+  .optrun .upload { display: none; }
+  .optrun .runInfo { gap: 12px 18px; }
+  .optrun .optrun-terminal > div { padding: 9px 12px; }
+  .optrun .optrun-terminal pre { padding: 11px 12px; font-size: 12px; }
+  .optrun th, .optrun td { padding: 10px 8px; }
+}
+
+.optrun .sr-only {
+  position: absolute !important; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; min-height: 0;
+}
+
+.optrun .command button.square { margin-left: auto; }
+.optrun .progress-title { display: flex; align-items: baseline; gap: 6px; font-size: 13.5px; color: #30415d; font-weight: 550; }
+.optrun .progress-title b { color: var(--ink); font-weight: 600; }
+.optrun .progress-title small { display: inline; font-size: 12px; color: var(--muted); }
+/* ── 高级下拉（复用概览的 Picker 组件） ───────────────────────── */
+.optrun .picker { position: relative; }
+
+.optrun .picker-trigger {
+  display: inline-flex; align-items: center; gap: 9px;
+  height: 36px; padding: 0 9px 0 8px;
+  border: 1px solid #e2e8f2; border-radius: 10px;
+  background: linear-gradient(180deg, #ffffff 0%, #fbfcfe 100%);
+  color: #24344d; font: inherit; text-align: left; cursor: pointer;
+  box-shadow: 0 1px 1px rgba(16, 32, 64, .04), 0 3px 10px -6px rgba(16, 32, 64, .16);
+  transition: transform .16s ease, border-color .16s ease, box-shadow .16s ease, background .16s ease;
+}
+.optrun .picker-trigger:hover {
+  border-color: #ccd8ea; transform: translateY(-1px);
+  box-shadow: 0 2px 4px rgba(16, 32, 64, .05), 0 10px 20px -12px rgba(16, 32, 64, .28);
+}
+.optrun .picker-trigger:focus-visible {
+  outline: none; border-color: #b9c8e4;
+  box-shadow: 0 0 0 3px rgba(36, 87, 230, .14), 0 2px 6px rgba(16, 32, 64, .06);
+}
+.optrun .picker.is-open .picker-trigger {
+  border-color: #b7c6e6; background: #fff;
+  box-shadow: 0 0 0 3px rgba(36, 87, 230, .12), 0 8px 18px -10px rgba(16, 32, 64, .3);
+}
+
+.optrun .picker-icon {
+  display: grid; place-items: center; flex: none;
+  width: 22px; height: 22px; border-radius: 6px;
+  background: #eef3ff; color: #3d68d8;
+  transition: background .16s ease, color .16s ease;
+}
+.optrun .picker-icon svg {
+  width: 13px; height: 13px; stroke: currentColor; stroke-width: 1.9;
+  fill: none; stroke-linecap: round; stroke-linejoin: round;
+}
+.optrun .picker-trigger:hover .picker-icon { background: #e6eeff; color: #2450e0; }
+
+.optrun .picker-text { display: flex; align-items: baseline; gap: 7px; min-width: 0; }
+.optrun .picker-label {
+  color: #8794a8; font-size: 11.5px; letter-spacing: .02em; white-space: nowrap;
+}
+.optrun .picker-value {
+  color: #1b2b45; font-size: 13px; font-weight: 550; white-space: nowrap;
+  max-width: 220px; overflow: hidden; text-overflow: ellipsis;
+}
+.optrun .picker-value.is-placeholder { color: #6b7a90; font-weight: 450; }
+
+.optrun .picker-caret {
+  display: grid; place-items: center; flex: none; color: #90a0b8;
+  transition: transform .18s ease, color .16s ease;
+}
+.optrun .picker-caret svg { width: 12px; height: 12px; }
+.optrun .picker-trigger:hover .picker-caret { color: #5f7391; }
+.optrun .picker.is-open .picker-caret { transform: rotate(180deg); color: #3d68d8; }
+
+.optrun .picker-menu {
+  position: absolute; z-index: 40; top: calc(100% + 7px); left: 0;
+  min-width: 100%; width: max-content; max-width: 340px; max-height: 268px;
+  padding: 6px; overflow-y: auto; overscroll-behavior: contain;
+  background: #fff; border: 1px solid #e4e9f2; border-radius: 12px;
+  box-shadow: 0 18px 40px -16px rgba(16, 32, 64, .28), 0 4px 10px -6px rgba(16, 32, 64, .14);
+  animation: picker-in .14s ease-out;
+}
+@keyframes picker-in {
+  from { opacity: 0; transform: translateY(-5px) scale(.985); }
+  to { opacity: 1; transform: none; }
+}
+.optrun .picker-menu::-webkit-scrollbar { width: 8px; }
+.optrun .picker-menu::-webkit-scrollbar-thumb { background: #dfe6f0; border-radius: 8px; border: 2px solid #fff; }
+.optrun .picker-menu::-webkit-scrollbar-thumb:hover { background: #cdd8e8; }
+
+.optrun .picker-option {
+  display: flex; align-items: center; gap: 8px;
+  height: 32px; padding: 0 9px 0 10px; border-radius: 7px;
+  color: #3a4a63; font-size: 13px; cursor: pointer;
+  transition: background .12s ease, color .12s ease;
+}
+.optrun .picker-option.is-active { background: #f4f7fd; }
+.optrun .picker-option.is-selected { color: #1d4ed8; background: #eef3ff; font-weight: 550; }
+.optrun .picker-option.is-selected.is-active { background: #e7efff; }
+.optrun .picker-option-label {
+  flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.optrun .picker-option-hint {
+  flex: none; color: #97a3b6; font-size: 11.5px; font-weight: 400;
+}
+.optrun .picker-option.is-selected .picker-option-hint { color: #6f8ecf; }
+.optrun .picker-tick { display: grid; place-items: center; flex: none; color: #2f5ce0; }
+.optrun .picker-tick svg { width: 12px; height: 12px; }
+.optrun .picker-empty { padding: 10px; color: #8794a8; font-size: 12.5px; text-align: center; }
+
+@media (max-width: 760px) {
+  .optrun .picker-trigger { height: 33px; gap: 7px; min-width: 0; }
+  .optrun .picker-icon { width: 20px; height: 20px; }
+  .optrun .picker-value { max-width: 132px; font-size: 12.5px; }
+  .optrun .picker-label { display: none; }
+  .optrun .picker-menu { max-width: min(88vw, 320px); }
+}
+.optrun .picker.is-open { z-index: 41; }
+.optrun .picker-trigger { min-width: 158px; }
+.optrun .picker-menu { scrollbar-width: thin; }
+/* 可滚动时首尾渐隐，避免出现“被裁掉半行”的错觉 */
+.optrun .picker-menu.is-scrollable {
+  mask-image: linear-gradient(to bottom, transparent 0, #000 10px, #000 calc(100% - 10px), transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 10px, #000 calc(100% - 10px), transparent 100%);
+}
+
+/* 运行配置中的字段下拉：填满字段、与输入框同高，并允许浮层盖住下方内容 */
+.optrun .panel.setup { overflow: visible; }
+.optrun .panel.setup .heading { border-radius: 14px 14px 0 0; }
+.optrun .panel.setup .stack { position: relative; }
+.optrun .field .picker { display: block; position: relative; z-index: 1; }
+.optrun .field .picker.is-open { z-index: 70; }
+.optrun .field .picker-trigger {
+  display: flex; width: 100%; min-width: 0; height: 41px; padding: 0 11px 0 9px; gap: 8px;
+  border: 1px solid #d7e0ee; border-radius: 9px; background: #fff; color: #24354f;
+  box-shadow: none; transform: none; text-align: left;
+}
+.optrun .field .picker-trigger:hover:not(:disabled) {
+  border-color: #aebfda; background: #fff; transform: none;
+  box-shadow: 0 2px 7px rgba(16, 32, 64, .07);
+}
+.optrun .field .picker-trigger:focus-visible {
+  outline: none; border-color: #5686fc; box-shadow: 0 0 0 3px #2e62ff12;
+}
+.optrun .field .picker.is-open .picker-trigger {
+  border-color: #5686fc; background: #fff; box-shadow: 0 0 0 3px #2e62ff12;
+}
+.optrun .field .picker-trigger:disabled {
+  opacity: 1; background: #f5f7fa; color: #98a4b6; border-color: #dfe6f0;
+  cursor: not-allowed; box-shadow: none;
+}
+.optrun .field .picker-icon { width: 24px; height: 24px; border-radius: 7px; background: #edf4ff; color: #3d68d8; }
+.optrun .field .picker-icon svg { width: 14px; height: 14px; }
+.optrun .field .picker-trigger:hover .picker-icon { background: #e6eeff; color: #2450e0; }
+.optrun .field .picker-trigger:disabled .picker-icon { background: #f0f3f8; color: #9fb0c6; }
+.optrun .field .picker-text { display: flex; align-items: center; flex: 1; min-width: 0; }
+.optrun .field .picker-value { max-width: none; flex: 1; font-size: 13.5px; font-weight: 500; color: #24354f; }
+.optrun .field .picker-value.is-placeholder { color: #78879e; font-weight: 400; }
+.optrun .field .picker-caret { color: #8794a8; }
+.optrun .field .picker-menu {
+  width: max-content; min-width: 100%; max-width: 360px; max-height: 260px;
+  z-index: 80; top: calc(100% + 6px);
+}
+.optrun .field .picker-option { height: 34px; font-size: 13px; }
+.optrun .field .picker-option.is-disabled { opacity: .42; cursor: not-allowed; }
+.optrun .field .picker-option.is-disabled.is-active { background: transparent; }
+.optrun .field .picker-option.is-disabled.is-selected { background: #eef3ff; }
+.optrun .picker-empty { padding: 10px; color: #8794a8; font-size: 12.5px; text-align: center; }
+
+/* 下拉字段里去掉原生 select 箭头区域 */
+.optrun .field .picker-label { display: none; }
+
+@media (max-width: 620px) {
+  .optrun .field .picker-menu { max-width: min(86vw, 320px); }
+}
+.optrun .field-note { font-size: 12px; line-height: 1.45; color: #b3261e; white-space: normal; }
+
+.optrun .panel.setup .optrun-terminal pre { min-height: 96px; max-height: 210px; }
+
+/* 优化模型下拉：厂商标志替换矢量图标 */
+.optrun .field .picker-icon img { display: block; width: 16px; height: 16px; object-fit: contain; }
+.optrun .picker-option-icon { width: 16px; height: 16px; flex: none; object-fit: contain; }
+.optrun .field .picker-option-icon { width: 17px; height: 17px; }

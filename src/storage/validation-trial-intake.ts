@@ -8,7 +8,7 @@ export function trialRequestIdentity(projectId: string, requestId: string) {
   if (typeof requestId !== 'string' || !requestId.trim() || requestId.length > 200) {
     throw new ApiError(400, 'INVALID_REQUEST_ID', '请求标识应为 1 到 200 个字符。');
   }
-  const keyDigest = createHash('sha256').update('corepilot-trial-request-v1\0').update(projectId).update('\0').update(requestId).digest('hex');
+  const keyDigest = createHash('sha256').update('phyopt-trial-request-v1\0').update(projectId).update('\0').update(requestId).digest('hex');
   const variant = ((Number.parseInt(keyDigest[16], 16) & 3) | 8).toString(16);
   const uuid = `${keyDigest.slice(0, 8)}-${keyDigest.slice(8, 12)}-8${keyDigest.slice(13, 16)}-${variant}${keyDigest.slice(17, 20)}-${keyDigest.slice(20, 32)}`;
   return { keyDigest, trialId: `validation:${uuid}` };

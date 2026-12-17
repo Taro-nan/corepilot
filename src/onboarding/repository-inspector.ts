@@ -34,7 +34,7 @@ export interface RepositoryInspection {
   unknowns: string[];
 }
 
-const SKIP_DIRS = new Set(['.git', '.corepilot', 'node_modules', 'dist', 'build', '.cache', '.venv', 'vendor']);
+const SKIP_DIRS = new Set(['.git', '.phyopt', 'node_modules', 'dist', 'build', '.cache', '.venv', 'vendor']);
 const MAX_FILES = 50_000;
 const MAX_TEXT_BYTES = 2 * 1024 * 1024;
 const SOURCE = /\.(?:c|cc|cpp|cxx|s|S)$/;

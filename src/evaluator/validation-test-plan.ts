@@ -63,6 +63,6 @@ export function parseValidationTestPlan(value: unknown): ValidationTestPlan {
 }
 
 export function testPlanEnvironment(plan: ValidationTestPlan): Record<string, string> {
-  return { COREPILOT_TEST_SEED: String(plan.seed), COREPILOT_INNER_ITERATIONS: String(plan.inner_iterations),
-    COREPILOT_TIMING_SCOPE: plan.timing_scope };
+  return { PHYOPT_TEST_SEED: String(plan.seed), PHYOPT_INNER_ITERATIONS: String(plan.inner_iterations),
+    PHYOPT_TIMING_SCOPE: plan.timing_scope };
 }

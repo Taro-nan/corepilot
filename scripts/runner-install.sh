@@ -2,7 +2,7 @@
 set -euo pipefail
 
 package_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-install_root="$HOME/corepilot-runner"
+install_root="$HOME/phyopt-runner"
 port=4327
 rpc_address=
 non_interactive=0
@@ -28,23 +28,23 @@ systemctl --user show-environment >/dev/null || { echo 'User systemd is unavaila
 
 config="$install_root/config/runner.conf"
 secret="$install_root/config/runner.env"
-unit="$HOME/.config/systemd/user/corepilot-runner.service"
+unit="$HOME/.config/systemd/user/phyopt-runner.service"
 if [[ -f "$config" || -f "$secret" ]]; then
   if [[ -f "$config" && -f "$secret" && -d "$install_root/current/app" && -d "$install_root/current/node" ]]; then
     fingerprint() {
       (cd "$1" && find app node -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
     }
     if [[ "$(fingerprint "$package_root")" == "$(fingerprint "$install_root/current")" ]]; then
-      echo 'CorePilot Runner is already installed. Existing configuration and database were retained.'
-      systemctl --user is-active corepilot-runner.service
+      echo 'Phyopt Runner is already installed. Existing configuration and database were retained.'
+      systemctl --user is-active phyopt-runner.service
       exit $?
     fi
   fi
   echo 'Existing installation found. Keep its configuration and stop its service before upgrading.' >&2
   exit 1
 fi
-if systemctl --user is-active --quiet corepilot-runner.service; then
-  echo 'A corepilot-runner user service is already running.' >&2
+if systemctl --user is-active --quiet phyopt-runner.service; then
+  echo 'A phyopt-runner user service is already running.' >&2
   exit 1
 fi
 if [[ -e "$unit" ]] && ((!replace_service)); then
@@ -58,10 +58,10 @@ fi
 
 if [[ -z "$rpc_address" ]]; then
   if ((non_interactive)) || [[ ! -t 0 ]]; then
-    echo 'Provide the RPC URL reachable from the CorePilot control server with --rpc-address.' >&2
+    echo 'Provide the RPC URL reachable from the Phyopt control server with --rpc-address.' >&2
     exit 1
   fi
-  read -r -p 'CorePilot 可访问的 Runner RPC 地址（例如 http://服务器IP:4327）: ' rpc_address
+  read -r -p 'Phyopt 可访问的 Runner RPC 地址（例如 http://服务器IP:4327）: ' rpc_address
 fi
 url_pattern='^https?://[a-zA-Z0-9._:-]+/?$'
 [[ "$rpc_address" =~ $url_pattern ]] || { echo 'Invalid RPC address.' >&2; exit 1; }
@@ -70,23 +70,23 @@ mkdir -p "$install_root"/{config,releases,state,workspace,logs,bin}
 chmod 700 "$install_root/config"
 release=$(mktemp -d "$install_root/releases/runner-XXXXXXXX")
 cp -a "$package_root/app" "$package_root/node" "$package_root/bin" "$release/"
-chmod +x "$release/node/bin/node" "$release/bin/corepilot-runner"
+chmod +x "$release/node/bin/node" "$release/bin/phyopt-runner"
 ln -s "$release" "$install_root/current"
 
 umask 077
 token=$(openssl rand -hex 32)
-printf 'COREPILOT_RUNNER_TOKEN=%s\n' "$token" > "$secret"
+printf 'PHYOPT_RUNNER_TOKEN=%s\n' "$token" > "$secret"
 printf 'RPC_ADDRESS=%s\nPORT=%s\n' "$rpc_address" "$port" > "$config"
 mkdir -p "$HOME/.config/systemd/user"
 cat > "$unit" <<EOF
 [Unit]
-Description=CorePilot Runner
+Description=Phyopt Runner
 After=network.target
 
 [Service]
 Type=simple
 EnvironmentFile=$secret
-ExecStart=$install_root/current/bin/corepilot-runner --host 0.0.0.0 --port $port --db $install_root/state/runner-current.sqlite --workspace-root $install_root/workspace --resource-enforcement required
+ExecStart=$install_root/current/bin/phyopt-runner --host 0.0.0.0 --port $port --db $install_root/state/runner-current.sqlite --workspace-root $install_root/workspace --resource-enforcement required
 Restart=on-failure
 RestartSec=3
 
@@ -94,7 +94,7 @@ RestartSec=3
 WantedBy=default.target
 EOF
 systemctl --user daemon-reload
-systemctl --user enable --now corepilot-runner.service >/dev/null
+systemctl --user enable --now phyopt-runner.service >/dev/null
 for attempt in {1..30}; do
   if curl --silent --fail -H "Authorization: Bearer $token" "http://127.0.0.1:$port/health" >/dev/null; then
     break
@@ -102,16 +102,16 @@ for attempt in {1..30}; do
   sleep 1
 done
 if ! curl --silent --fail -H "Authorization: Bearer $token" "http://127.0.0.1:$port/health" >/dev/null; then
-  echo 'Runner failed its local health check. Inspect systemctl --user status corepilot-runner.' >&2
+  echo 'Runner failed its local health check. Inspect systemctl --user status phyopt-runner.' >&2
   exit 1
 fi
 
-echo 'CorePilot Runner 安装成功。'
+echo 'Phyopt Runner 安装成功。'
 echo "Runner RPC 地址：$rpc_address"
 if ((non_interactive)); then
-  echo "Token 已保存至 $secret，请在执行机上查看并填写到 CorePilot。"
+  echo "Token 已保存至 $secret，请在执行机上查看并填写到 Phyopt。"
 else
   echo "Runner Token：$token"
-  echo '请在 CorePilot → 维护者 → 执行机器中注册，然后测试连接。'
+  echo '请在 Phyopt → 维护者 → 执行机器中注册，然后测试连接。'
   read -r -p '复制后按回车关闭。' _
 fi

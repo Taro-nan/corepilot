@@ -88,7 +88,7 @@ export class ProjectSetupService {
   }
 
   private async baseline(filename: string | undefined, expected: string, add: (id: SetupCheck['id'], title: string, state: SetupCheck['state'], message: string) => void) {
-    if (!filename?.trim()) { add('baseline', '比较基线', 'MISSING', '填写运行 CorePilot 的服务器能够读取的基线产物路径。'); return; }
+    if (!filename?.trim()) { add('baseline', '比较基线', 'MISSING', '填写运行 Phyopt 的服务器能够读取的基线产物路径。'); return; }
     if (/^0+$/.test(expected)) { add('baseline', '比较基线', 'NEEDS_REVIEW', '方案尚未冻结基线身份，请先核对原始产物、构建条件并记录真实 SHA-256。'); return; }
     try {
       if (!fs.statSync(filename).isFile()) throw new Error('基线路径必须指向文件。');
@@ -97,6 +97,6 @@ export class ProjectSetupService {
       const matches = digest.digest('hex') === expected.toLowerCase();
       add('baseline', '比较基线', matches ? 'CONFIGURED' : 'INVALID', matches ? '基线文件存在，内容与验证方案记录的身份一致。' : '基线文件与验证方案的 SHA-256 不一致，请核对版本与构建条件。');
     } catch (error) { add('baseline', '比较基线', 'INVALID', (error as NodeJS.ErrnoException).code === 'ENOENT'
-      ? '找不到基线产物，请确认文件存在于运行 CorePilot 的服务器上。' : `无法读取基线产物：${(error as Error).message}`); }
+      ? '找不到基线产物，请确认文件存在于运行 Phyopt 的服务器上。' : `无法读取基线产物：${(error as Error).message}`); }
   }
 }

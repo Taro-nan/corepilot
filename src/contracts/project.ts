@@ -20,6 +20,8 @@ export interface ProjectRecord {
   category?: string;
   archived?: boolean;
   repository_root: string;
+  /** 绑定的源码仓库（project_sources.source_id）；有值时 repository_root 以它为准。 */
+  source_id?: string;
   config_path: string;
   /** Default local Git branch; each workflow may select another branch. */
   source_branch?: string;

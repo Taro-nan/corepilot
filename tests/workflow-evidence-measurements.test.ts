@@ -8,7 +8,7 @@ import { freezeEvidenceFiles } from '../src/workspace/freeze-evidence.js';
 import type { CommandExecution, Measurement } from '../src/contracts/optimization-domain.js';
 import { seedApprovalFacts, seedLegacyApprovedEvidence } from './workflow-approval-fixture.js';
 import { seedBlockedValidation } from './validation-recovery-fixture.js';
-import { runFixtureCli, startWebFixture } from './web-fixture.js';
+import { startWebFixture } from './web-fixture.js';
 
 test('new evidence rejects missing, reversed or overlapping command times', async () => {
   const f = await startWebFixture();
@@ -61,7 +61,7 @@ test('new evidence rejects wrong units, parameters, binary identities, missing p
         delete rawPayload.runner_artifact_path_check;
         const observation = { kind: next.kind, role: next.role, subject_id: next.subject_id, sample_index: next.sample_index,
           value: next.value, unit: next.unit, validity: next.validity, domain_payload: rawPayload };
-        writeCommand.run(JSON.stringify({ ...command, stdout: `COREPILOT_MEASUREMENT ${JSON.stringify(observation)}\n` }), command.command_execution_id);
+        writeCommand.run(JSON.stringify({ ...command, stdout: `PHYOPT_MEASUREMENT ${JSON.stringify(observation)}\n` }), command.command_execution_id);
       }
     };
     const scenarios: Array<{ experiment: string; kind: Measurement['kind']; role: Measurement['role']; change: (row: Measurement) => void; outputMatches?: boolean }> = [
@@ -104,8 +104,6 @@ test('new evidence rejects wrong units, parameters, binary identities, missing p
     const noPlan = structuredClone(first); delete noPlan.declared_context.runner_execution_plan;
     f.store.saveExperiment(noPlan);
     await assert.rejects(api.prepareWorkflowEvidence(seeded.workflowId), /缺少原始 RPC 执行计划/);
-    const cli = await runFixtureCli(f.url, f.token, ['workflow', 'evidence', seeded.workflowId, '--prepare', '--json']);
-    assert.notEqual(cli.code, 0); assert.match(cli.stderr, /缺少原始 RPC 执行计划/);
     f.store.saveExperiment(first);
     // Runner permits a producer to omit threads in the payload when they are
     // independently specified and enforced by the execution context.
@@ -133,7 +131,7 @@ test('new evidence permits a remote alias only with a consistent Runner file ide
     const raw = { ...altered.domain_payload }; delete raw.evaluator_identity; delete raw.resource_policy; delete raw.runner_artifact_path_check;
     const observation = { kind: altered.kind, role: altered.role, subject_id: altered.subject_id, sample_index: altered.sample_index,
       value: altered.value, unit: altered.unit, validity: altered.validity, domain_payload: raw };
-    writeCommand.run(JSON.stringify({ ...command, stdout: `COREPILOT_MEASUREMENT ${JSON.stringify(observation)}\n` }), command.command_execution_id);
+    writeCommand.run(JSON.stringify({ ...command, stdout: `PHYOPT_MEASUREMENT ${JSON.stringify(observation)}\n` }), command.command_execution_id);
     delete altered.domain_payload.runner_artifact_path_check;
     writeRow.run(JSON.stringify(altered), altered.measurement_id);
     await assert.rejects(api.prepareWorkflowEvidence(seeded.workflowId), /缺少 Runner 库路径核对记录/);

@@ -1,3 +1,4 @@
+import { loginAsRoot } from './auth-fixture.js';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test, expect } from '@playwright/test';
@@ -5,26 +6,38 @@ import { startWebFixture } from '../../tests/web-fixture.js';
 import { createTestingFixture, testingPlanRef, waitTestingPreparation } from '../../tests/testing-fixture.js';
 
 test('the workbench keeps history visible and warns when the connected control loses its lease', async ({ page }) => {
-  const f = await startWebFixture();
+  let uploads = 0;
+  const f = await startWebFixture({ optExecutor: {
+    online: async () => true,
+    probe: async () => ({ online: true, nodes: [{ id: 0, freeMem: 1024, busy: false }], recommended: 0 }),
+    branches: async () => ({ branches: ['main'], current: 'main' }),
+    upload: async () => { uploads++; },
+    read: async () => Buffer.alloc(0),
+    launch: async () => { throw new Error('No remote run expected'); },
+    inspect: async () => ({ state: null, output: '', offset: 0, more: false }),
+    interrupt: async () => {},
+  } });
   const db = new DatabaseSync(path.join(f.root, 'db.sqlite'));
   try {
     f.projects.add({ name: 'Lease fixture', repository_root: f.repo, config_path: f.configPath });
+    const machine = f.projects.machines.save({ name: 'Lease machine', runner: { mode: 'rpc', endpoint: 'http://127.0.0.1:9', token: 'fixture' },
+      target: { ssh_alias: 'fixture', workspace_root: '/tmp/lease-fixture' } });
+    f.store.projectSources.insert({ source_id: 'lease-source', name: 'IPPI-FT',
+      repository_root: '/home/chenmn/phyopt-work/baselib/ippi-ft', created_at: new Date().toISOString(), machine_id: machine.machine_id, removed_at: null });
     await page.goto(f.url);
-    await page.getByLabel('管理员访问凭据').fill(f.token);
-    await page.getByRole('button', { name: '进入工作台' }).click();
+    await loginAsRoot(page);
     await expect(page.getByRole('heading', { name: 'Lease fixture' })).toBeVisible();
-    db.prepare('UPDATE host_lease SET expires_at = ? WHERE lease_key = 1').run('2000-01-01T00:00:00.000Z');
+    db.prepare('UPDATE host_lease SET owner_id = ?, expires_at = ? WHERE lease_key = 1').run('another-control-host', new Date(Date.now() + 30_000).toISOString());
     await expect(page.getByRole('alert').filter({ hasText: '后台已失去执行权' })).toBeVisible();
     await expect(page.getByRole('heading', { name: 'Lease fixture' })).toBeVisible();
     await page.getByRole('button', { name: '创建优化任务', exact: true }).click();
-    const dialog = page.getByRole('dialog', { name: '创建优化任务' });
-    await dialog.getByRole('radio', { name: /仅生成优化代码/ }).check();
-    await dialog.getByLabel('优化函数').fill('kernel');
-    await dialog.getByLabel('允许修改的源码文件或目录').fill('kernel.c');
-    await dialog.getByRole('button', { name: '开始优化', exact: true }).click();
-    await expect(dialog.getByRole('alert')).toContainText('失去执行权');
-    await expect(dialog.getByRole('region', { name: '待核对的任务请求' })).toBeVisible();
-    expect(f.service.list()).toHaveLength(0);
+    await expect(page.getByRole('heading', { name: '函数批量优化' })).toBeVisible();
+    await page.locator('input[type=file]').setInputFiles({ name: 'prompt.txt', mimeType: 'text/plain',
+      buffer: Buffer.from('ippiFirst\n') });
+    await expect(page.locator('.optrun-config')).toContainText('失去执行权');
+    await expect(page.getByRole('button', { name: '启动优化' })).toBeDisabled();
+    expect(f.store.optRuns.list()).toHaveLength(0);
+    expect(uploads).toBe(0);
     expect(f.modelRequests.inference).toBe(0);
   } finally { db.close(); await f.close(); }
 });
@@ -47,10 +60,9 @@ test('a testing task is shown as a saved snapshot after lease loss and cannot be
     testing.complete(sourceTask);
     expect((await testing.service.get(sourceTask.task_id)).task.execution.status).toBe('SUCCEEDED');
     const reads = testing.getCalls;
-    db.prepare('UPDATE host_lease SET expires_at = ? WHERE lease_key = 1').run('2000-01-01T00:00:00.000Z');
+    db.prepare('UPDATE host_lease SET owner_id = ?, expires_at = ? WHERE lease_key = 1').run('another-control-host', new Date(Date.now() + 30_000).toISOString());
     await page.goto(f.url);
-    await page.getByLabel('管理员访问凭据').fill(f.token);
-    await page.getByRole('button', { name: '进入工作台' }).click();
+    await loginAsRoot(page);
     await page.getByRole('navigation').getByRole('button', { name: '测试任务', exact: true }).click();
     await expect(page.getByText('当前仅显示已保存记录，未查询 Runner。', { exact: false })).toBeVisible();
     await expect(page.getByRole('button', { name: '创建测试任务' })).toBeDisabled();
@@ -58,7 +70,7 @@ test('a testing task is shown as a saved snapshot after lease loss and cannot be
     const progress = page.getByRole('region', { name: '测试执行进展' });
     await expect(progress.getByRole('heading', { name: '上次保存的执行状态' })).toBeVisible();
     await expect(progress.locator('.pulse')).toHaveCount(0);
-    await expect(page.getByText('仅显示上次保存的状态，未向 Runner 查询或发送取消请求。')).toBeVisible();
+    await expect(page.getByRole('status').filter({ hasText: '当前仅显示已保存记录，未查询 Runner。' })).toBeVisible();
     await expect(page.getByRole('button', { name: '取消测试' })).toBeDisabled();
     await page.getByRole('button', { name: '返回测试任务' }).click();
     await page.getByRole('row').filter({ hasText: '已完成的源码测试' }).getByRole('button', { name: '查看任务' }).click();
@@ -79,8 +91,7 @@ test('a healthy control keeps test creation and source optimization available', 
     testing.complete(task);
     expect((await testing.service.get(task.task_id)).task.execution.status).toBe('SUCCEEDED');
     await page.goto(f.url);
-    await page.getByLabel('管理员访问凭据').fill(f.token);
-    await page.getByRole('button', { name: '进入工作台' }).click();
+    await loginAsRoot(page);
     await page.getByRole('navigation').getByRole('button', { name: '测试任务', exact: true }).click();
     await expect(page.getByRole('button', { name: '创建测试任务' })).toBeEnabled();
     await page.getByRole('row').filter({ hasText: '源码测试' }).getByRole('button', { name: '查看任务' }).click();

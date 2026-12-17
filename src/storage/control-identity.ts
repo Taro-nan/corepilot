@@ -3,7 +3,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { isControlIdentityId, type ControlIdentity } from '../contracts/control-identity.js';
 
-export const CONTROL_DATA_IDENTITY_FILE = '.corepilot-control-data-identity.json';
+export const CONTROL_DATA_IDENTITY_FILE = '.phyopt-control-data-identity.json';
 const unavailable = '无法核对控制端数据库与数据目录身份。请恢复原目录标识；若确为新目录，请由维护者按部署指南明确初始化。';
 
 interface IdentityDatabase {

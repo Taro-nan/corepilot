@@ -157,8 +157,8 @@ export function TestingAutoStart({ projectId, functionName, assetId, assetIds = 
   }
 
   async function runBackgroundBuild(ref: TestingPlanRef, machineId: string, branch: string, signal: AbortSignal, forceNew = false, instructions = '') {
-    const key = `corepilot-build-preparation:${projectId}:${functionName}:${machineId}:${JSON.stringify(ref)}`;
-    const legacyKey = `corepilot-build-preflight:${projectId}:${functionName}:${machineId}`;
+    const key = `phyopt-build-preparation:${projectId}:${functionName}:${machineId}:${JSON.stringify(ref)}`;
+    const legacyKey = `phyopt-build-preflight:${projectId}:${functionName}:${machineId}`;
     if (localStorage.getItem(legacyKey)) throw new Error('检测到旧版构建预检请求，请先使用原请求标识核对其状态；后台不会重复提交。');
     if (!navigator.locks) throw new Error('浏览器无法安全协调构建准备，请使用支持跨页面锁的浏览器。');
     const identity = await api.getControlIdentity();

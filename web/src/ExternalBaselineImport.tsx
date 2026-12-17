@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { BaselineImportStatus } from '../../src/contracts/baseline-bundle';
 import { request } from './api';
+import { sessionFetch } from './auth/session';
 import { Feedback, Field, Icon } from './components';
 
 interface SelectedFile { path: string; file: File }
@@ -67,7 +68,7 @@ export function ExternalBaselineImport({ projectId, packageId, version, targetId
     try {
       for (const item of selected) {
         setProgress(`正在上传 ${completed + 1}/${selected.length}：${item.path}`);
-        const response = await fetch(`${base}/${id}/files?path=${encodeURIComponent(item.path)}`, { method: 'PUT',
+        const response = await sessionFetch(`${base}/${id}/files?path=${encodeURIComponent(item.path)}`, { method: 'PUT',
           headers: { 'content-type': 'application/octet-stream' }, body: item.file, signal: AbortSignal.timeout(600_000) });
         const value = await response.json(); if (!response.ok) throw new Error(value.error?.message ?? `上传失败：HTTP ${response.status}`);
         completed++;

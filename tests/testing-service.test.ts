@@ -57,7 +57,7 @@ test('independent testing pairs fixed cases with separate artifacts and preserve
     assert.deepEqual(steps.map(step => step.formal_context?.role), ['CANDIDATE', 'BASELINE']);
     assert.deepEqual(steps.map(step => step.formal_context?.artifact.path), [prepared.subjects.candidate?.artifact_path, prepared.subjects.baseline?.artifact_path]);
     assert.deepEqual(steps.map(step => step.formal_context?.parameters), [steps[0].formal_context?.parameters, steps[0].formal_context?.parameters]);
-    assert.ok(steps.every(step => step.independent_correctness && step.command.environment.COREPILOT_BASELINE_API === 'other_symbol'));
+    assert.ok(steps.every(step => step.independent_correctness && step.command.environment.PHYOPT_BASELINE_API === 'other_symbol'));
     f.setMeasurements([f.measurement(task, { kind: 'CORRECTNESS_CASE', role: 'CANDIDATE', subject_id: 'case-1', sample_index: null, value: 'FAIL', unit: null }),
       f.measurement(task, { kind: 'CORRECTNESS_CASE', role: 'BASELINE', subject_id: 'case-1', sample_index: null, value: 'PASS', unit: null })]);
     f.setStatus('FAILED');
@@ -385,13 +385,13 @@ test('source-source freezes explicit candidate commit and builds each side in an
     assert.match(f.uploads[2].workspacePath, /development\/assets\/source$/);
     const builds = f.plans[0].steps.filter(step => step.step === 'BUILD'); assert.equal(builds.length, 2);
     assert.equal(builds[1].command.timeout_ms, 600000);
-    assert.match(builds[0].command.environment.COREPILOT_BUILD_ROOT, /subjects\/candidate\/build$/);
-    assert.match(builds[1].command.environment.COREPILOT_BUILD_ROOT, /subjects\/baseline\/build$/);
+    assert.match(builds[0].command.environment.PHYOPT_BUILD_ROOT, /subjects\/candidate\/build$/);
+    assert.match(builds[1].command.environment.PHYOPT_BUILD_ROOT, /subjects\/baseline\/build$/);
     assert.equal(prepared.subjects.baseline?.artifact_path.endsWith('subjects/baseline/build/libfixture.so'), true);
     assert.deepEqual(fs.readFileSync(source.project.config_path), before);
     assert.equal(execFileSync('git', ['-C', source.project.repository_root, 'rev-parse', 'HEAD'], { windowsHide: true, encoding: 'utf8' }).trim(), source.nextCommit);
     const correct = f.plans[0].steps.find(step => step.step === 'CORRECTNESS')!;
-    assert.equal(correct.command.environment.COREPILOT_BASELINE_SOURCE_ROOT, prepared.subjects.baseline?.source?.workspace);
+    assert.equal(correct.command.environment.PHYOPT_BASELINE_SOURCE_ROOT, prepared.subjects.baseline?.source?.workspace);
     f.complete(task); assert.equal((await f.service.get(task.task_id)).summary.correctness.status, 'PASSED');
   } finally { f.close(); }
 });
@@ -536,7 +536,7 @@ test('cancellation during preparation never submits and running cancellation wai
     assert.equal((await f.service.get(preparing.task_id)).task.execution.status, 'CANCELLED'); assert.equal(f.plans.length, 0);
     f.setStagingGate(null);
     const running = await f.service.start(input); await waitTestingPreparation(f.service, running.task_id);
-    assert.equal(f.plans[0].steps.find(step => step.step === 'CORRECTNESS')!.command.environment.COREPILOT_BASELINE_ARTIFACT, '', 'no comparison selection must not silently compare a library with itself');
+    assert.equal(f.plans[0].steps.find(step => step.step === 'CORRECTNESS')!.command.environment.PHYOPT_BASELINE_ARTIFACT, '', 'no comparison selection must not silently compare a library with itself');
     const pending = await f.service.cancel(running.task_id);
     assert.equal(pending.task.execution.status, 'RUNNING'); assert.equal(pending.task.execution.cancel_requested, true);
     f.setStatus('CANCELLED'); assert.equal((await f.service.get(running.task_id)).task.execution.status, 'CANCELLED');
@@ -592,9 +592,9 @@ test('legacy evaluator without test-plan.json still receives explicit two-librar
     const task = await f.service.start({ machine_id: f.machine.identity.machine_id, plan: testingPlanRef, mode: 'both', candidate: await f.binary('candidate'), baseline: await f.binary('baseline') });
     const prepared = await waitTestingPreparation(f.service, task.task_id); assert.equal(prepared.execution.status, 'PENDING', prepared.execution.failure?.message);
     for (const step of f.plans[0].steps) {
-      assert.equal(step.command.environment.COREPILOT_TEST_ASSETS_ROOT, task.workspace.assets_root);
-      assert.equal(step.command.environment.COREPILOT_CANDIDATE_ARTIFACT, prepared.subjects.candidate?.artifact_path);
-      assert.equal(step.command.environment.COREPILOT_BASELINE_ARTIFACT, prepared.subjects.baseline?.artifact_path);
+      assert.equal(step.command.environment.PHYOPT_TEST_ASSETS_ROOT, task.workspace.assets_root);
+      assert.equal(step.command.environment.PHYOPT_CANDIDATE_ARTIFACT, prepared.subjects.candidate?.artifact_path);
+      assert.equal(step.command.environment.PHYOPT_BASELINE_ARTIFACT, prepared.subjects.baseline?.artifact_path);
     }
     f.complete(task); const details = await f.service.get(task.task_id);
     assert.equal(details.summary.performance.status, 'INCONCLUSIVE'); assert.equal(details.summary.performance.interval, null);

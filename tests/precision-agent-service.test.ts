@@ -5,6 +5,7 @@ import path from 'node:path';
 import { PrecisionAgentService, failedCorrectnessCaseIds, hasUnchangedNumericalFailure, isRepairableHarnessFailure, isRepeatedRepairFailure, isRetryableStagingFailure, nonFiniteProtocolOutput, numericalFailureEvidence } from '../src/application/precision-agent-service.js';
 import { recordedHarnessException } from '../src/application/testing-results.js';
 import { startWebFixture } from './web-fixture.js';
+import { addFixtureMachine } from './helpers/machine-fixture.js';
 
 test('repair feedback preserves the actual structured failure and bounds unrelated data', () => {
   const details = { task: { execution: { failure: { code: 'CANDIDATE_CORRECTNESS_FAILED', stage: 'CORRECTNESS' } } }, measurements: [
@@ -111,7 +112,7 @@ test('replanning a failed interface preserves its tasks and resumes with a versi
         plan_generation_id: 'old-plan', code_generation_id: 'old-code', task_ids: { baseline: 'first-task' }, repair_ids: { baseline: 'repair' }, analysis: { baseline: 'COMPLETED' }, results: { baseline: oldResult } }],
       events: [], created_at: now, updated_at: now });
     const response = await fetch(`${f.url}/v1/control-identities/${control.database_id}/${control.data_root_id}/precision-agent/work/${id}/replan`, {
-      method: 'POST', headers: { authorization: `Bearer ${f.token}`, 'content-type': 'application/json', 'x-corepilot-control-guard': '1' },
+      method: 'POST', headers: { authorization: `Bearer ${f.token}`, 'content-type': 'application/json', 'x-phyopt-control-guard': '1' },
       body: JSON.stringify({ mapping_id: 'm', reason: 'The saved example conflicts with its actual inputs.' }) });
     assert.equal(response.status, 202, await response.clone().text());
     const revised = (await response.json() as { work: import('../src/contracts/precision-agent.js').PrecisionWork }).work;
@@ -201,12 +202,12 @@ test('automatic repair accepts a test script exception but not numerical or miss
   assert.equal(isRepairableHarnessFailure({ ...error, message: 'Traceback: support/test-correctness.py\nRuntimeError: logical element 1 (inc=-2) outside allocated buffer' }), true);
   assert.equal(isRepairableHarnessFailure({ ...error, message: 'Traceback: support/test-correctness.py\nRuntimeError: pass pointer (inc=-2) outside allocated buffer' }), true);
   assert.equal(isRepairableHarnessFailure({ ...error, message: 'Traceback: support/test-correctness.py\nRuntimeError: unknown input stream a-s1' }), true);
-  assert.equal(isRepairableHarnessFailure({ ...error, message: 'Traceback: support/test-correctness.py\nFileNotFoundError: support/support/corepilot_test.py' }), true);
-  assert.equal(isRepairableHarnessFailure({ ...error, message: 'Traceback: support/corepilot_test.py\nValueError: Unsupported scalar return type for captured comparison' }), true);
-  assert.equal(isRepairableHarnessFailure({ ...error, message: 'Traceback: support/corepilot_test.py\nValueError: Capture names must be nonempty and buffers must be ctypes arrays' }), true);
-  assert.equal(isRepairableHarnessFailure({ ...error, message: "Traceback: support/corepilot_test.py\nValueError: Capture buffer 'roi' must be a ctypes array; got Shape" }), true);
-  assert.equal(isRepairableHarnessFailure({ ...error, message: 'Traceback: support/corepilot_test.py\nRuntimeError: Large diagnostics require a Runner with file-backed diagnostics support' }), true);
-  assert.equal(isRepairableHarnessFailure({ ...error, message: 'Traceback: support/corepilot_test.py\nRuntimeError: Large precision records require a Runner with file-backed capture support' }), false);
+  assert.equal(isRepairableHarnessFailure({ ...error, message: 'Traceback: support/test-correctness.py\nFileNotFoundError: support/support/phyopt_test.py' }), true);
+  assert.equal(isRepairableHarnessFailure({ ...error, message: 'Traceback: support/phyopt_test.py\nValueError: Unsupported scalar return type for captured comparison' }), true);
+  assert.equal(isRepairableHarnessFailure({ ...error, message: 'Traceback: support/phyopt_test.py\nValueError: Capture names must be nonempty and buffers must be ctypes arrays' }), true);
+  assert.equal(isRepairableHarnessFailure({ ...error, message: "Traceback: support/phyopt_test.py\nValueError: Capture buffer 'roi' must be a ctypes array; got Shape" }), true);
+  assert.equal(isRepairableHarnessFailure({ ...error, message: 'Traceback: support/phyopt_test.py\nRuntimeError: Large diagnostics require a Runner with file-backed diagnostics support' }), true);
+  assert.equal(isRepairableHarnessFailure({ ...error, message: 'Traceback: support/phyopt_test.py\nRuntimeError: Large precision records require a Runner with file-backed capture support' }), false);
   assert.equal(isRepairableHarnessFailure({ ...error, message: "Traceback: support/test-correctness.py\nTypeError: unhashable type: 'dict'" }), true);
   assert.equal(isRepairableHarnessFailure({ ...error, message: 'Traceback: support/test-correctness.py\nRuntimeError: numerical result differs' }), false);
   assert.equal(isRepairableHarnessFailure(null), false);
@@ -360,12 +361,12 @@ for (const role of ['CANDIDATE', 'BASELINE'] as const) test(`SIGILL on cgemv ${r
 });
 
 test('protocol diagnosis uses only the specific failed command and preserves non-finite output', () => {
-  const output = 'COREPILOT_MEASUREMENT {"diagnostics":{"actual": Infinity}}';
+  const output = 'PHYOPT_MEASUREMENT {"diagnostics":{"actual": Infinity}}';
   const details = { task: { execution: { failure: { code: 'FORMAL_CONTRACT_VIOLATION', stage: 'CORRECTNESS', message: 'measurement output contains invalid JSON' } } },
     status: { failure: { command_execution_id: 'failed-command' } }, commands: [{ command_execution_id: 'failed-command', step: 'CORRECTNESS', stdout: output }] };
   assert.equal(nonFiniteProtocolOutput(details as never), output);
   assert.equal(nonFiniteProtocolOutput({ ...details, status: { failure: { command_execution_id: 'other' } } } as never), null);
-  assert.equal(nonFiniteProtocolOutput({ ...details, commands: [{ ...details.commands[0], stdout: 'COREPILOT_MEASUREMENT {"value":"FAIL"}' }] } as never), null);
+  assert.equal(nonFiniteProtocolOutput({ ...details, commands: [{ ...details.commands[0], stdout: 'PHYOPT_MEASUREMENT {"value":"FAIL"}' }] } as never), null);
 });
 
 test('repeated failure requires the same test revision, scope and diagnostic evidence', () => {
@@ -820,7 +821,7 @@ test('multi-interface planning and reporting pause active model requests and res
     fs.writeFileSync(path.join(f.repo, 'kernel.c'), 'int kernel(void) { return 2; }\nint kernel_other(void) { return 3; }\n');
     fs.writeFileSync(path.join(f.repo, 'include', 'kernel.h'), 'int kernel(void);\nint kernel_other(void);\n');
     f.git('add', '.'); f.git('commit', '-m', 'two functions');
-    const machine = f.projects.machines.save({ name: 'fixture', runner: { mode: 'rpc', endpoint: 'http://127.0.0.1:9', token: 'fixture-token' }, target: { ssh_alias: 'fixture', workspace_root: '/tmp/fixture' } });
+    const machine = addFixtureMachine(f.store, { name: 'fixture', runner: { endpoint: 'http://127.0.0.1:9', token: 'fixture-token' } });
     const config = JSON.parse(fs.readFileSync(f.configPath, 'utf8'));
     config.runner = { mode: 'rpc', machine_id: machine.machine_id };
     fs.writeFileSync(f.configPath, JSON.stringify(config));
@@ -834,7 +835,7 @@ test('multi-interface planning and reporting pause active model requests and res
     assert.equal(mappings.length, 2);
     const control = f.controlIdentity.current();
     const url = `${f.url}/v1/control-identities/${control.database_id}/${control.data_root_id}/precision-agent/work`;
-    const headers = { authorization: `Bearer ${f.token}`, 'content-type': 'application/json', 'x-corepilot-control-guard': '1', 'idempotency-key': 'multi-precision-fixture' };
+    const headers = { authorization: `Bearer ${f.token}`, 'content-type': 'application/json', 'x-phyopt-control-guard': '1', 'idempotency-key': 'multi-precision-fixture' };
     const body = { project_id: project.project_id, inventory_id: inventory.inventory_id, mapping_ids: mappings.map(item => item.mapping_id), asset_ids: [asset.asset_id], baseline_asset_ids: [asset.asset_id] };
     const create = () => fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
     const first = await create(); assert.equal(first.status, 202, await first.clone().text());
@@ -842,7 +843,7 @@ test('multi-interface planning and reporting pause active model requests and res
     const pause = () => fetch(`${url}/${saved.work.work_id}/stop`, { method: 'POST', headers, body: '{}' });
     // Whole-batch resumes are separate actions; do not reuse the create key.
     const resume = () => fetch(`${url}/${saved.work.work_id}/retry`, { method: 'POST',
-      headers: { authorization: `Bearer ${f.token}`, 'content-type': 'application/json', 'x-corepilot-control-guard': '1' }, body: '{}' });
+      headers: { authorization: `Bearer ${f.token}`, 'content-type': 'application/json', 'x-phyopt-control-guard': '1' }, body: '{}' });
     const pauseStage = async (stage: 'plan' | 'report') => {
       await entered[stage].promise;
       assert.equal((await pause()).status, 202);

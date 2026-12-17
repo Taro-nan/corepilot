@@ -31,7 +31,6 @@ export function PrecisionWorkView({ id, baselineOnly = false }: { id: string; ba
   const [actionError, setActionError] = useState('');
   const [pendingAction, setPendingAction] = useState<'approve' | 'retry' | 'stop' | 'replan' | 'continue-analysis' | 'regenerate-report' | null>(null);
   const [retryMappingId, setRetryMappingId] = useState<string | null>(null);
-  const [analysisEffort, setAnalysisEffort] = useState<'project' | 'low' | 'high'>('project');
   const [reportFeedback, setReportFeedback] = useState('');
   const [editingReport, setEditingReport] = useState(false);
   const [replanTarget, setReplanTarget] = useState<string | null>(null);
@@ -55,7 +54,7 @@ export function PrecisionWorkView({ id, baselineOnly = false }: { id: string; ba
       loading = true;
       try {
         const current = await api.getControlIdentity();
-        const saved = localStorage.getItem(`corepilot-precision-work:${id}`);
+        const saved = localStorage.getItem(`phyopt-precision-work:${id}`);
         const original: unknown = saved ? JSON.parse(saved) : current;
         if (!isControlIdentity(original) || original.database_id !== current.database_id || original.data_root_id !== current.data_root_id) throw new Error('此任务属于另一控制端，请恢复原服务后查看。');
         const result = await request<{ work: PrecisionWork }>(controlRoute(original, `/precision-agent/work/${id}`), 'GET', undefined, undefined, { [CONTROL_GUARD_HEADER]: '1' });
@@ -88,7 +87,7 @@ export function PrecisionWorkView({ id, baselineOnly = false }: { id: string; ba
   async function act(action: 'approve' | 'retry' | 'stop', mappingId?: string) {
     if (!identity) return;
     setPendingAction(action); setRetryMappingId(mappingId ?? null); setActionError('');
-    const slot = mappingId && action === 'retry' ? `corepilot-precision-retry:${id}:${mappingId}` : null;
+    const slot = mappingId && action === 'retry' ? `phyopt-precision-retry:${id}:${mappingId}` : null;
     const key = slot ? sessionStorage.getItem(slot) ?? crypto.randomUUID() : null;
     if (slot && key) sessionStorage.setItem(slot, key);
     try {
@@ -113,14 +112,13 @@ export function PrecisionWorkView({ id, baselineOnly = false }: { id: string; ba
   async function continueAnalysis() {
     if (!identity) return;
     setPendingAction('continue-analysis'); setActionError('');
-    const slot = `corepilot-recorded-analysis:${id}:${analysisEffort}`;
+    const slot = `phyopt-recorded-analysis:${id}`;
     const key = sessionStorage.getItem(slot) ?? crypto.randomUUID();
     sessionStorage.setItem(slot, key);
     try {
       const result = await request<{ work: PrecisionWork }>(controlRoute(identity, `/precision-agent/work/${id}/continue-analysis`), 'POST',
-        analysisEffort === 'project' ? {} : { reasoning_effort: analysisEffort }, undefined,
-        { [CONTROL_GUARD_HEADER]: '1', 'idempotency-key': key });
-      localStorage.setItem(`corepilot-precision-work:${result.work.work_id}`, JSON.stringify(identity));
+        {}, undefined, { [CONTROL_GUARD_HEADER]: '1', 'idempotency-key': key });
+      localStorage.setItem(`phyopt-precision-work:${result.work.work_id}`, JSON.stringify(identity));
       sessionStorage.removeItem(slot);
       window.location.hash = `#/testing/new?precision_work=${encodeURIComponent(result.work.work_id)}`;
     } catch (failure) { setActionError((failure as Error).message); }
@@ -129,7 +127,7 @@ export function PrecisionWorkView({ id, baselineOnly = false }: { id: string; ba
   async function regenerateReport() {
     if (!identity || !reportFeedback.trim()) return;
     setPendingAction('regenerate-report'); setActionError('');
-    const slot = `corepilot-report-revision:${id}`, feedback = reportFeedback.trim();
+    const slot = `phyopt-report-revision:${id}`, feedback = reportFeedback.trim();
     let saved: { key: string; feedback: string } | null = null;
     try { saved = JSON.parse(sessionStorage.getItem(slot) ?? 'null'); } catch { /* Create a fresh request identity. */ }
     const key = saved?.feedback === feedback && saved.key ? saved.key : crypto.randomUUID();
@@ -170,7 +168,7 @@ export function PrecisionWorkView({ id, baselineOnly = false }: { id: string; ba
     const link = document.createElement('a'); link.href = url; link.download = `precision-report-${work.work_id.slice(0, 8)}.md`; link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
-  return <section className="precision-shell">
+  return <section className="precision-shell precision-v2">
     <PrecisionStepper current={work.report ? 5 : 4} />
     <div className="page-heading"><div><h1>{reviewingPlan ? '整体精度对比方案' : draftingPlan ? loadGateWaiting ? '正在准备精度对比' : '正在生成精度对比方案' : work.report ? '精度对比结果' : '精度对比任务'}</h1></div>
       <span className="badge">{draftingPlan || reviewingPlan ? `${work.items.length} 个接口` : `${completed} / ${work.items.length} 已处理`}</span></div>
@@ -194,9 +192,6 @@ export function PrecisionWorkView({ id, baselineOnly = false }: { id: string; ba
       baselines={(work.baseline_asset_ids ?? []).map(assetName)} machine={machine?.name} busy={busy || !!work.stop_requested || loadGateWaiting} approving={pendingAction === 'approve'} approve={() => void act('approve')} />}
     {['FAILED', 'PARTIAL', 'STOPPED'].includes(work.phase) && !loadFailed && <div className="actions"><button type="button" disabled={busy} onClick={() => void act('retry')}>{pendingAction === 'retry' && !retryMappingId ? '正在恢复…' : '继续未完成的工作'}</button></div>}
     {work.phase === 'STOPPED' && !work.analysis_continuation && work.items.every(item => Object.keys(item.task_ids).length > 0) && <div className="actions">
-      <label>后续分析推理强度 <select value={analysisEffort} onChange={event => setAnalysisEffort(event.target.value as typeof analysisEffort)}>
-        <option value="project">沿用项目设置</option><option value="low">低（low）</option><option value="high">高（high）</option>
-      </select></label>
       <button type="button" disabled={busy} onClick={() => void continueAnalysis()}>{pendingAction === 'continue-analysis' ? '正在核对原测试…' : '使用已有结果继续分析'}</button>
     </div>}
     {loadFailed && <p>请核对库包及其依赖后，重新选择比较对象。现有测试记录会保留。</p>}

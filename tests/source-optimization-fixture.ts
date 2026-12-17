@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ApiClient } from '../src/client/api-client.js';
 import { TaskHost } from '../src/core/task-host.js';
+import { TEST_ACCESS_TOKEN, fixtureAccountService } from './auth-fixture.js';
 import { createHttpServer } from '../src/http/server.js';
 import { SqliteTaskStore } from '../src/storage/sqlite-task-store.js';
 import { OptimizationWorkflowService } from '../src/workflow/optimization-workflow-service.js';
@@ -15,7 +16,7 @@ import { hypothesisProposal } from './hypothesis-fixture.js';
 
 /** Local protocol fixture; no paid model, Runner connection or performance sample. */
 export async function sourceOptimizationFixture(options: { delayFirstMs?: number; holdFirst?: boolean; onlyArtifact?: boolean } = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-source-only-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-source-only-'));
   const repo = path.join(root, 'repo'); fs.mkdirSync(repo);
   const git = (...args: string[]) => {
     const result = spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8', windowsHide: true });
@@ -24,7 +25,7 @@ export async function sourceOptimizationFixture(options: { delayFirstMs?: number
   git('init', '--initial-branch=main'); git('config', 'user.name', 'Source fixture'); git('config', 'user.email', 'fixture@example.invalid');
   fs.writeFileSync(path.join(repo, 'kernel.c'), 'int kernel(void) { return 1 + 1; }\n');
   fs.mkdirSync(path.join(repo, 'tests')); fs.writeFileSync(path.join(repo, 'tests', 'oracle.c'), 'int reference(void) { return 2; }\n');
-  fs.writeFileSync(path.join(repo, '.gitignore'), 'corepilot.json\n');
+  fs.writeFileSync(path.join(repo, '.gitignore'), 'phyopt.json\n');
   git('add', '.'); git('commit', '-m', 'source baseline');
   const baseline = git('rev-parse', 'HEAD');
   const contexts: Array<Record<string, any>> = [];
@@ -34,7 +35,7 @@ export async function sourceOptimizationFixture(options: { delayFirstMs?: number
     const chunks: Buffer[] = []; request.on('data', chunk => chunks.push(Buffer.from(chunk)));
     request.on('end', async () => {
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-      const probe = body.tools?.some((tool: any) => tool.function?.name === 'corepilot_probe');
+      const probe = body.tools?.some((tool: any) => tool.function?.name === 'phyopt_probe');
       if (!probe) contexts.push(body);
       if (!probe && hold) { held = true; response.setHeader('content-type', 'text/event-stream'); response.write(': waiting\n\n'); return; }
       const step = probe ? -1 : calls++;
@@ -54,7 +55,7 @@ export async function sourceOptimizationFixture(options: { delayFirstMs?: number
         ['replace_text', { path: 'kernel.c', old_text: 'return 2', new_text: 'return (2)' }],
         ['submit_candidate', { summary: 'Second complete unverified proposal.' }],
       ];
-      const [name, args] = probe ? ['corepilot_probe', { ready: true }] as const : actions[step] ?? ['finish_optimization', { reason: 'No further source change justified.' }];
+      const [name, args] = probe ? ['phyopt_probe', { ready: true }] as const : actions[step] ?? ['finish_optimization', { reason: 'No further source change justified.' }];
       response.setHeader('content-type', 'text/event-stream');
       response.write(`data: ${JSON.stringify({ id: `source-${step}`, choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: `source-call-${step}`, type: 'function', function: { name, arguments: JSON.stringify(args) } }] }, finish_reason: null }] })}\n\n`);
       response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })}\n\n`);
@@ -63,7 +64,7 @@ export async function sourceOptimizationFixture(options: { delayFirstMs?: number
   });
   await new Promise<void>(resolve => model.listen(0, '127.0.0.1', resolve));
   const modelAddress = model.address(); assert.ok(modelAddress && typeof modelAddress === 'object');
-  const configPath = path.join(repo, 'corepilot.json');
+  const configPath = path.join(repo, 'phyopt.json');
   fs.writeFileSync(configPath, JSON.stringify({
     model: { model_id: 'fixture', endpoint: `http://127.0.0.1:${modelAddress.port}/v1`, api_key: 'source-fixture-secret', timeout_ms: 30_000 },
     target: { ssh_alias: 'unused-source-target', workspace_root: '/unused-source-target' },
@@ -77,9 +78,9 @@ export async function sourceOptimizationFixture(options: { delayFirstMs?: number
   service = makeService();
   let server: http.Server; let api: ApiClient;
   async function listen() {
-    server = createHttpServer(host, { host: '127.0.0.1', port: 0, workflowService: service });
+    server = createHttpServer(host, { host: '127.0.0.1', port: 0, workflowService: service, auth: await fixtureAccountService(store, root), accessToken: TEST_ACCESS_TOKEN });
     await new Promise<void>(resolve => server.once('listening', resolve));
-    const address = server.address(); assert.ok(address && typeof address === 'object'); api = new ApiClient(`http://127.0.0.1:${address.port}`);
+    const address = server.address(); assert.ok(address && typeof address === 'object'); api = new ApiClient(`http://127.0.0.1:${address.port}`, { token: TEST_ACCESS_TOKEN });
   }
   await listen();
   return { root, repo, configPath, baseline, git, contexts, store,

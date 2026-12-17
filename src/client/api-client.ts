@@ -38,7 +38,7 @@ export class ApiClient {
   getReproduction(workflowId: string): Promise<unknown> { return this.request('GET', `/v1/workflows/${encodeURIComponent(workflowId)}/reproduction`); }
   reproduceWorkflow(workflowId: string): Promise<unknown> { return this.request('POST', `/v1/workflows/${encodeURIComponent(workflowId)}/reproduction`, {}); }
   cancelReproduction(workflowId: string): Promise<unknown> { return this.request('POST', `/v1/workflows/${encodeURIComponent(workflowId)}/reproduction/cancel`, {}); }
-  constructor(private readonly baseUrl: string, private readonly options: { token?: string } = {}) {
+  constructor(private readonly baseUrl: string, private readonly options: { token?: string; fetch?: typeof fetch } = {}) {
     this.baseUrl = baseUrl.replace(/\/+$/, '');
     this.testing = new TestingClient((method, path, body, headers) => this.request(method, path, body, headers), (path, body) => this.upload(path, body));
   }
@@ -75,7 +75,7 @@ export class ApiClient {
 
   submitOptimizationWorkflow(payload: Record<string, unknown>, options: { apiKey?: string; requestId?: string; controlIdentity?: ControlIdentity } = {}): Promise<unknown> {
     return this.request('POST', options.controlIdentity ? controlRoute(options.controlIdentity, '/workflows') : '/v1/workflows', payload,
-      { ...(options.apiKey ? { 'x-corepilot-model-api-key': options.apiKey } : {}), ...(options.requestId ? { 'idempotency-key': options.requestId } : {}),
+      { ...(options.apiKey ? { 'x-phyopt-model-api-key': options.apiKey } : {}), ...(options.requestId ? { 'idempotency-key': options.requestId } : {}),
         ...(options.controlIdentity ? { [CONTROL_GUARD_HEADER]: '1' } : {}) });
   }
 
@@ -192,8 +192,8 @@ export class ApiClient {
   }
 
   private async upload(path: string, body: Uint8Array | Blob): Promise<unknown> {
-    const token = this.options.token ?? (typeof process !== 'undefined' ? process.env.COREPILOT_SERVER_TOKEN : undefined);
-    const res = await fetch(this.baseUrl + path, { method: 'PUT', headers: { 'content-type': 'application/octet-stream', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+    const token = this.options.token ?? (typeof process !== 'undefined' ? process.env.PHYOPT_SERVER_TOKEN : undefined);
+    const res = await (this.options.fetch ?? fetch)(this.baseUrl + path, { method: 'PUT', headers: { 'content-type': 'application/octet-stream', ...(token ? { authorization: `Bearer ${token}` } : {}) },
       body: body as unknown as RequestInit['body'], signal: AbortSignal.timeout(600_000) });
     const result = await res.json() as ApiErrorBody;
     if (!res.ok) throw apiError(res.status, result);
@@ -203,13 +203,13 @@ export class ApiClient {
   private async request(method: string, path: string, body?: Record<string, unknown>, extraHeaders?: Record<string, string>, signal?: AbortSignal, binary = false): Promise<unknown> {
     let res: Response;
     try {
-      const token = this.options.token ?? (typeof process !== 'undefined' ? process.env.COREPILOT_SERVER_TOKEN : undefined);
+      const token = this.options.token ?? (typeof process !== 'undefined' ? process.env.PHYOPT_SERVER_TOKEN : undefined);
       // Analysis, like generation, is governed by the configured model timeout.
       // A short control-plane timeout would report a connection failure while
       // the server is still running the model and may later save its result.
       const modelRequest = method === 'POST' && (path.endsWith('/generate') || path.endsWith('/analyze'));
       const signals = [...(modelRequest ? [] : [AbortSignal.timeout(path.endsWith('/validation-trials') ? 180_000 : 30_000)]), ...(signal ? [signal] : [])];
-      res = await fetch(this.baseUrl + path, {
+      res = await (this.options.fetch ?? fetch)(this.baseUrl + path, {
         method,
         headers: { ...(body ? { 'content-type': 'application/json' } : {}), ...(token ? { authorization: `Bearer ${token}` } : {}), ...extraHeaders },
         body: body ? JSON.stringify(body) : undefined,
@@ -231,7 +231,7 @@ export class ApiClient {
     if (!res.ok) {
       const failure = apiError(res.status, json);
       if (res.status === 404 && failure.code === 'NOT_FOUND' && path.startsWith('/v1/workflows')) {
-        throw new ApiClientError(404, 'BACKEND_UPDATE_REQUIRED', '当前后台不支持此工作流功能。请在活动任务结束后使用 corepilot backend stop/start --config <path> 重启已更新的后台。');
+        throw new ApiClientError(404, 'BACKEND_UPDATE_REQUIRED', '当前后台不支持此工作流功能。请在活动任务结束后使用 phyopt backend stop/start --config <path> 重启已更新的后台。');
       }
       throw failure;
     }

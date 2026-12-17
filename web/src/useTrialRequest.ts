@@ -15,7 +15,7 @@ function read(key: string): Stored {
 
 /** Only the opaque request ID is stored, never the build command or settings. */
 export function useTrialRequest(projectId: string, packageId: string, version: string, targetId: string, purpose: string) {
-  const key = ['corepilot-trial-request-v1', projectId, packageId, version, targetId, purpose].map(encodeURIComponent).join(':');
+  const key = ['phyopt-trial-request-v1', projectId, packageId, version, targetId, purpose].map(encodeURIComponent).join(':');
   const [stored, setStored] = useState<Stored>(() => read(key));
   const mounted = useRef(false), currentKey = useRef(key); currentKey.current = key;
   useEffect(() => {

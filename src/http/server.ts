@@ -4,18 +4,28 @@ import { timingSafeEqual } from 'node:crypto';
 import { ApiError } from '../core/api-error.js';
 import type { TaskHost } from '../core/task-host.js';
 import type { OptimizationWorkflowService } from '../workflow/optimization-workflow-service.js';
-import { parsePublicWorkflowRequest, PublicWorkflowRequestError, COREPILOT_MODEL_API_KEY_HEADER } from '../contracts/public-workflow.js';
+import { parsePublicWorkflowRequest, PublicWorkflowRequestError, PHYOPT_MODEL_API_KEY_HEADER } from '../contracts/public-workflow.js';
 import { MOCK_SCENARIOS, type MockScenario } from '../contracts/task.js';
 import { makeTarget } from '../contracts/target.js';
 import { buildHealth } from '../contracts/health.js';
 import { MANAGED_SHUTDOWN_PATH, MANAGED_SHUTDOWN_TOKEN_HEADER } from '../backend/managed-control.js';
 import { readJson, sendJson } from './json.js';
-import { ServerAccess } from './access.js';
+import type { AuthService } from '../auth/service.js';
+import { AuthError } from '../auth/errors.js';
+import { authRoutes } from './auth-routes.js';
 import { serveWeb } from './static.js';
 import { projectRoutes } from './project-routes.js';
-import { machineRoutes } from './machine-routes.js';
 import { testingRoutes } from './testing-routes.js';
 import { precisionAgentRoutes } from './precision-agent-routes.js';
+import { optRoutes } from './opt-routes.js';
+import { modelRoutes } from './model-routes.js';
+import { sourceLibraryRoutes } from './source-library-routes.js';
+import { overviewRoutes } from './overview-routes.js';
+import { machineAdminRoutes } from './machine-admin-routes.js';
+import type { MachineService } from '../machines/service.js';
+import type { OptRunService } from '../optrun/service.js';
+import type { ModelRegistryService } from '../model-registry/service.js';
+import type { SourceLibraryService } from '../source-library/service.js';
 import type { TestingService } from '../application/testing-service.js';
 import type { PrecisionLocalService } from '../application/precision-local-service.js';
 import type { PrecisionAgentService } from '../application/precision-agent-service.js';
@@ -34,13 +44,21 @@ export interface HttpServerOptions {
   port: number;
   workflowService: OptimizationWorkflowService;
   projectService?: ProjectService;
+  projectOverview?: import('../application/project-overview-service.js').ProjectOverviewService;
   testingService?: TestingService;
   precisionAgent?: PrecisionAgentService;
+  optRuns?: OptRunService;
+  models?: ModelRegistryService;
+  sourceLibrary?: SourceLibraryService;
+  machineService?: MachineService;
+  /** 执行机器启用、停用或登记变化后触发，用于清掉依赖机器列表的缓存。 */
+  onMachinesChanged?: () => void;
   /** Data directory the precision work records live in; the usage view reads it. */
   dataDir?: string;
   precisionLocal?: () => PrecisionLocalService;
   controlIdentity?: ControlIdentityGuard;
   webRoot?: string;
+  auth: AuthService;
   accessToken?: string;
   managedShutdown?: { token: string; requestShutdown: () => void };
 }
@@ -96,22 +114,30 @@ function requireControlIdentity(options: HttpServerOptions, databaseId: string, 
 
 /** 同时承载通用任务 API 和新的 public optimize workflow API。 */
 export function createHttpServer(host: TaskHost, options: HttpServerOptions): http.Server {
-  const access = new ServerAccess(options.accessToken);
+  options.optRuns?.startMonitoring();
   options.precisionAgent?.startBackground(() => { host.assertExecutionOwnership(); return currentControlIdentity(options); });
   const server = http.createServer((req, res) => {
     void (async () => {
       const pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
-      if (await access.handle(req, res, pathname)) return;
+      if (await authRoutes(req, res, pathname, options.auth, options.accessToken)) return;
+      if (options.machineService && await machineAdminRoutes(req, res, new URL(req.url ?? '/', 'http://localhost'), options.machineService, options.onMachinesChanged)) return;
+  if (options.projectOverview && await overviewRoutes(req, res, new URL(req.url ?? '/', 'http://localhost'), options.projectOverview)) return;
+  if (options.sourceLibrary && await sourceLibraryRoutes(req, res, new URL(req.url ?? '/', 'http://localhost'), options.sourceLibrary)) return;
+  if (options.models && await modelRoutes(req, res, new URL(req.url ?? '/', 'http://localhost'), options.models)) return;
+  if (options.optRuns && await optRoutes(req, res, new URL(req.url ?? '/', 'http://localhost'), options.optRuns)) return;
       if (options.webRoot && await serveWeb(req, res, options.webRoot, pathname)) return;
       await handle(host, req, res, options);
     })().catch((error: unknown) => {
-      const err = error instanceof ApiError ? error : new ApiError(500, 'INTERNAL', (error as Error).message);
+      const err = error instanceof ApiError ? error : error instanceof AuthError
+        ? new ApiError(error.statusCode, error.code, error.message)
+        : new ApiError(500, 'INTERNAL', (error as Error).message);
       if (!res.headersSent) sendJson(res, err.statusCode, { error: { code: err.code, message: redactReportText(err.message), ...(err.details ? { details: redactRecord(err.details) } : {}) } });
       else res.destroy();
     });
   });
   server.listen(options.port, options.host);
   server.once('close', () => options.precisionAgent?.stopBackground());
+  server.once('close', () => options.optRuns?.stopMonitoring());
   return server;
 }
 
@@ -241,7 +267,7 @@ async function handle(host: TaskHost, req: http.IncomingMessage, res: http.Serve
       const body = await readJson(req);
       if (expectedControl) requireControlIdentity(options, expectedControl.databaseId, expectedControl.dataRootId);
       host.assertExecutionOwnership();
-      const header = req.headers[COREPILOT_MODEL_API_KEY_HEADER];
+      const header = req.headers[PHYOPT_MODEL_API_KEY_HEADER];
       const requestId = req.headers['idempotency-key'] === undefined ? undefined : intakeRequestId(req.headers['idempotency-key']);
       const inputDigest = requestId ? optimizationInputDigest(body) : undefined;
       const replay = requestId && inputDigest ? options.workflowService.replayIntake(requestId, inputDigest) : null;
@@ -275,7 +301,6 @@ async function handle(host: TaskHost, req: http.IncomingMessage, res: http.Serve
   if (options.precisionAgent && await precisionAgentRoutes(req, res, url, options.precisionAgent, () => host.assertExecutionOwnership(), currentControlIdentity(options), options.dataDir)) return;
   if (options.projectService) {
     try {
-      if (await machineRoutes(req, res, url, options.projectService.machines)) return;
       if (await projectRoutes(req, res, url, options.projectService, options.workflowService, () => host.assertExecutionOwnership())) return;
     }
     catch (error) {
@@ -320,7 +345,7 @@ async function handle(host: TaskHost, req: http.IncomingMessage, res: http.Serve
     try {
       if (workflowSessionAction[2] === 'retry-validation') {
         if (Object.keys(body).some(key => key !== 'expected_candidate_id')) throw new Error('retry-validation accepts only expected_candidate_id');
-        const header = req.headers['x-corepilot-model-api-key'];
+        const header = req.headers['x-phyopt-model-api-key'];
         sendJson(res, 202, options.workflowService.retryValidationPublic(id, {
           ...(body.expected_candidate_id === undefined ? {} : { expectedCandidateId: requireString(body.expected_candidate_id, 'expected_candidate_id') }),
           ...(typeof header === 'string' ? { cliApiKey: header } : {}), packageLoader: options.projectService?.packageLoader,
@@ -332,7 +357,7 @@ async function handle(host: TaskHost, req: http.IncomingMessage, res: http.Serve
         if (body.budget !== undefined && (!body.budget || typeof body.budget !== 'object' || Array.isArray(body.budget))) throw new Error('budget must be an object');
         const budget = body.budget as import('../contracts/optimization-session.js').OptimizationSessionBudget | undefined;
         if (budget && Object.keys(budget).some(key => !['time_limit_ms', 'max_candidates'].includes(key))) throw new Error('unknown budget field');
-        const header = req.headers['x-corepilot-model-api-key'];
+        const header = req.headers['x-phyopt-model-api-key'];
         const result = options.workflowService.resumePublic(id, { ...(body.message === undefined ? {} : { message: requireString(body.message, 'message') }),
           ...(body.candidate_scope === undefined ? {} : { candidateScope: body.candidate_scope as import('../contracts/library-package.js').CandidateSourceScope }),
           ...(budget ? { budget } : {}), ...(typeof header === 'string' ? { cliApiKey: header } : {}), packageLoader: options.projectService?.packageLoader });
@@ -387,7 +412,7 @@ async function handle(host: TaskHost, req: http.IncomingMessage, res: http.Serve
       if (method === 'GET') {
         const result = options.workflowService.approvals.evidence(id);
         if (!workflowEvidence[2]) { sendJson(res, 200, result); return; }
-        res.writeHead(200, { 'Content-Type': 'application/gzip', 'Content-Disposition': 'attachment; filename="corepilot-evidence.json.gz"' });
+        res.writeHead(200, { 'Content-Type': 'application/gzip', 'Content-Disposition': 'attachment; filename="phyopt-evidence.json.gz"' });
         fs.createReadStream(result.snapshot.artifact.archive_path).on('error', error => res.destroy(error)).pipe(res); return;
       }
     } catch (error) { throw new ApiError(409, 'WORKFLOW_EVIDENCE_REJECTED', (error as Error).message); }

@@ -9,13 +9,13 @@ import type { CreatePrecisionWorkInput, PrecisionOracleBaseline, PrecisionWork }
 import { CONTROL_GUARD_HEADER } from '../src/contracts/control-identity.js';
 import { TestingStore } from '../src/storage/testing-store.js';
 import { startWebFixture } from './web-fixture.js';
+import { addFixtureMachine } from './helpers/machine-fixture.js';
 
 async function fixture() {
   const f = await startWebFixture();
   f.precisionAgent.stopBackground();
   try {
-    const machine = f.projects.machines.save({ name: 'offline', runner: { mode: 'rpc', endpoint: 'http://127.0.0.1:9', token: 'fixture' },
-      target: { ssh_alias: 'fixture', workspace_root: '/tmp/fixture' } });
+    const machine = addFixtureMachine(f.store, { name: 'offline', runner: { endpoint: 'http://127.0.0.1:9', token: 'fixture' } });
     const config = JSON.parse(fs.readFileSync(f.configPath, 'utf8'));
     config.runner = { mode: 'rpc', machine_id: machine.machine_id };
     fs.writeFileSync(f.configPath, JSON.stringify(config));
@@ -55,7 +55,7 @@ function baseline(mapping_id: string): PrecisionOracleBaseline {
 function worker(service: PrecisionAgentService) {
   return service as unknown as {
     preparationControl: () => PrecisionWork['control_identity'];
-    oraclePlanner(input: { work: PrecisionWork; mappings: PrecisionWork['oracle_mappings'] }): Promise<{ baselines: PrecisionOracleBaseline[] }>;
+    oraclePlanner(input: { work: PrecisionWork; mappings: PrecisionWork['oracle_mappings']; only: string[] }): Promise<{ baselines: PrecisionOracleBaseline[] }>;
     advanceWork(id: string): Promise<void>;
     libraryPreflight(): never;
     advanceWorkItems(): never;
@@ -86,10 +86,11 @@ for (const count of [1, 2]) test('guarded oracle entry pins ' + count + ' mappin
     for (const w of [one, two]) {
       w.preparationControl = () => f.control;
       w.libraryPreflight = w.advanceWorkItems = () => { runnerCalls++; throw new Error('unexpected execution'); };
-      w.oraclePlanner = async ({ work, mappings }) => {
+      // 模型按接口逐个出方案：每次请求只覆盖被要求核对的那一个接口。
+      w.oraclePlanner = async ({ work, mappings, only }) => {
         calls++; assert.equal(work.work_id, created.work_id); assert.deepEqual(mappings, selected);
         entered.resolve(); await gate.promise;
-        return { baselines: selected.map(mapping => baseline(mapping.mapping_id)) };
+        return { baselines: selected.filter(mapping => only.includes(mapping.mapping_id)).map(mapping => baseline(mapping.mapping_id)) };
       };
     }
     const active = one.advanceWork(created.work_id);
@@ -114,7 +115,7 @@ for (const count of [1, 2]) test('guarded oracle entry pins ' + count + ' mappin
       assert.equal(response.status, 400, action);
     }
     assert.equal(runnerCalls, 0);
-    assert.equal(calls, 1);
+    assert.equal(calls, count);
     assert.equal(f.modelRequests.inference, 0);
     assert.deepEqual(f.testing.list(), []);
     f.testing.assets.rename(f.asset.asset_id, 'renamed');
@@ -156,7 +157,7 @@ test('legacy review still protects resources and a changed pinned package preven
   } finally { await f.close(); }
 });
 
-test('background dispatches one text request to the configured fixture model for a binary-to-binary plan', async () => {
+test('background dispatches one text request per interface to the configured fixture model for a binary-to-binary plan', async () => {
   const f = await fixture();
   const requests: Array<{ model: string; tools?: unknown; ids: string[] }> = [];
   const model = http.createServer(async (req, res) => {
@@ -206,7 +207,10 @@ test('background dispatches one text request to the configured fixture model for
       await delay(80);
     } while (true);
     assert.equal(work.phase, 'AWAITING_APPROVAL', work.message);
-    assert.deepEqual(requests, [{ model: config.model.model_id, tools: undefined, ids: input.mapping_ids }]);
+    // 每个接口单独一次文本请求；不批量发送，避免超长判据被输出上限截断。
+    assert.equal(requests.length, input.mapping_ids.length);
+    assert.ok(requests.every(request => request.model === config.model.model_id && request.tools === undefined && request.ids.length === 1));
+    assert.deepEqual(requests.map(request => request.ids[0]).sort(), input.mapping_ids.toSorted());
     assert.equal(work.oracle_baselines?.length, 2);
     assert.ok(work.oracle_baselines!.every(row => row.evidence.length > 0 && row.unresolved.length > 0));
     assert.ok(work.oracle_baselines!.every(row => row.summary?.operation === '操作语义待核实' &&
@@ -217,7 +221,7 @@ test('background dispatches one text request to the configured fixture model for
     f.precisionAgent.stopBackground();
     f.precisionAgent.startBackground(() => f.control); // Startup scan must leave the review draft alone.
     assert.deepEqual(await f.read(await f.api('/' + created.work_id), 200), work);
-    assert.equal(requests.length, 1);
+    assert.equal(requests.length, input.mapping_ids.length);
   } finally {
     f.precisionAgent.stopBackground();
     await new Promise<void>(resolve => model.close(() => resolve()));

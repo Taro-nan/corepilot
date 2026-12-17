@@ -1,3 +1,4 @@
+import { loginAsRoot } from './auth-fixture.js';
 import http from 'node:http';
 import { once } from 'node:events';
 import path from 'node:path';
@@ -13,9 +14,10 @@ async function setup(page: Page) {
   const a = await startWebFixture({ testingService: testing.service }), b = await startWebFixture({ testingService: second });
   const guardA = ControlIdentityGuard.initialize(a.store, testing.root, { initializeNewDataDir: true });
   const guardB = ControlIdentityGuard.initialize(b.store, testing.root, { initializeNewDataDir: true });
+  // Keep the signed-in account while switching task databases to exercise the Control identity checks.
   const makeServer = (f: typeof a, service: TestingService, guard: ControlIdentityGuard) => createHttpServer(f.host, {
     host: '127.0.0.1', port: 0, workflowService: f.service, projectService: f.projects, testingService: service,
-    controlIdentity: guard, accessToken: a.token, webRoot: path.join(repositoryRoot, 'web', 'dist'),
+    controlIdentity: guard, auth: a.auth, accessToken: a.token, webRoot: path.join(repositoryRoot, 'web', 'dist'),
   });
   const serverA = makeServer(a, testing.service, guardA), serverB = makeServer(b, second, guardB);
   await Promise.all([once(serverA, 'listening'), once(serverB, 'listening')]);
@@ -41,8 +43,7 @@ async function setup(page: Page) {
       function_id: 'test-function', evaluator: { evaluator_id: 'test-evaluator', evaluator_version: '1.0.0', qualification: 'DRAFT' } }] }] } }));
   await page.route('**/v1/machines', route => route.fulfill({ json: { machines: [{ ...testing.machine.identity, enabled: true, status: 'ONLINE', setup_complete: true }] } }));
   async function login() {
-    await page.goto(url); await page.getByLabel('管理员访问凭据').fill(a.token);
-    await page.getByRole('button', { name: '进入工作台' }).click();
+    await page.goto(url); await loginAsRoot(page);
   }
   async function fill() {
     await page.goto(url + '/#/testing/new');
@@ -63,7 +64,7 @@ async function setup(page: Page) {
 
 async function stored(page: Page, key: string): Promise<unknown> {
   return page.evaluate(key => new Promise((resolve, reject) => {
-    const request = indexedDB.open('corepilot-testing-request-v1', 1);
+    const request = indexedDB.open('phyopt-testing-request-v1', 1);
     request.onerror = () => reject(request.error);
     request.onsuccess = () => { const db = request.result, read = db.transaction('pending').objectStore('pending').get(key);
       read.onsuccess = () => { db.close(); resolve(read.result); }; read.onerror = () => reject(read.error); };
@@ -113,14 +114,14 @@ test('a recovered task remains bound across proxy switches, reloads and unreadab
     expect(paths.every(value => value.startsWith('/v1/control-identities/'))).toBe(true);
     // Even if this browser loses its task binding, the shared record still rejects the other DB.
     await page.evaluate(taskId => new Promise<void>((resolve, reject) => {
-      const open = indexedDB.open('corepilot-testing-request-v1', 1);
+      const open = indexedDB.open('phyopt-testing-request-v1', 1);
       open.onsuccess = () => { const db = open.result, tx = db.transaction('pending', 'readwrite'); tx.objectStore('pending').delete('task:' + taskId);
         tx.oncomplete = () => { db.close(); resolve(); }; tx.onabort = () => reject(tx.error); }; open.onerror = () => reject(open.error);
     }), taskId);
     await page.reload(); await expect(page.getByText('测试请求属于另一控制端', { exact: false })).toBeVisible();
     await expect(page.getByLabel('测试结果')).toHaveCount(0);
     await page.evaluate(({ taskId, binding }) => new Promise<void>((resolve, reject) => {
-      const open = indexedDB.open('corepilot-testing-request-v1', 1);
+      const open = indexedDB.open('phyopt-testing-request-v1', 1);
       open.onsuccess = () => { const db = open.result, tx = db.transaction('pending', 'readwrite'); tx.objectStore('pending').put(binding, 'task:' + taskId);
         tx.oncomplete = () => { db.close(); resolve(); }; tx.onabort = () => reject(tx.error); }; open.onerror = () => reject(open.error);
     }), { taskId, binding });
@@ -132,7 +133,7 @@ test('a recovered task remains bound across proxy switches, reloads and unreadab
     expect(paths.length).toBe(before);
     await page.reload(); await expect(page.getByLabel('测试结果')).toBeVisible();
     await page.evaluate(taskId => new Promise<void>((resolve, reject) => {
-      const open = indexedDB.open('corepilot-testing-request-v1', 1);
+      const open = indexedDB.open('phyopt-testing-request-v1', 1);
       open.onsuccess = () => { const db = open.result, tx = db.transaction('pending', 'readwrite'); tx.objectStore('pending').put({ version: 1, identity: 'damaged' }, 'task:' + taskId);
         tx.oncomplete = () => { db.close(); resolve(); }; tx.onabort = () => reject(tx.error); }; open.onerror = () => reject(open.error);
     }), taskId);
@@ -148,7 +149,7 @@ test('a legacy pending key remains unresolved instead of inheriting the current 
   try {
     await f.login();
     await page.evaluate(key => new Promise<void>((resolve, reject) => {
-      const open = indexedDB.open('corepilot-testing-request-v1', 1);
+      const open = indexedDB.open('phyopt-testing-request-v1', 1);
       open.onupgradeneeded = () => open.result.createObjectStore('pending');
       open.onsuccess = () => { const db = open.result, tx = db.transaction('pending', 'readwrite'); tx.objectStore('pending').put(key, 'active');
         tx.oncomplete = () => { db.close(); resolve(); }; tx.onabort = () => reject(tx.error); };

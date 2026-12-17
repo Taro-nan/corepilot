@@ -21,7 +21,7 @@ function deferred<T>() {
   return { promise, resolve };
 }
 function fixture(testing: Record<string, unknown> = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-precision-recovery-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-precision-recovery-'));
   const generations = { list: () => [], get: () => ({ status: 'CANCELLED' }), cancel: () => {} };
   const projects = { get: () => ({ project_id: 'project' }), validationAssets: { generations },
     machines: { resolve: () => ({ runner: { endpoint: 'http://127.0.0.1', token: 'fixture', request_timeout_ms: 1000 }, target: { workspace_root: '/runner' } }) } };

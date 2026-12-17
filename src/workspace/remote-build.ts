@@ -13,7 +13,7 @@ export function remoteWorkspaceBuild(input: {
   const relocated = isolated !== definition ? isolatedCmakeArtifact(definition, relativeArtifact) : null;
   return {
     command: { ...isolated, cwd: target.join(input.sourceRoot, definition.cwd), environment: { ...isolated.environment,
-      COREPILOT_SOURCE_ROOT: input.sourceRoot, COREPILOT_BUILD_ROOT: input.buildRoot } },
+      PHYOPT_SOURCE_ROOT: input.sourceRoot, PHYOPT_BUILD_ROOT: input.buildRoot } },
     artifactPath: relocated !== null ? target.join(input.buildRoot, relocated) : input.artifactPath,
   };
 }

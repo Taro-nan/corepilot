@@ -6,7 +6,7 @@ import type { FrozenEvidenceArtifactIdentity } from '../contracts/optimization-a
 import { verifyFrozenEvidenceArtifact } from './frozen-evidence.js';
 
 const sha256 = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex');
-const format = 'COREPILOT_EVIDENCE_JSON_GZIP_V1' as const;
+const format = 'PHYOPT_EVIDENCE_JSON_GZIP_V1' as const;
 
 /** Freeze the supplied facts; the caller owns eligibility and identity checks. */
 export function freezeEvidenceFiles(root: string, files: ReadonlyMap<string, Buffer>): FrozenEvidenceArtifactIdentity {

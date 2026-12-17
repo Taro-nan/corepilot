@@ -16,7 +16,7 @@ test('guarded intake survives a response loss and refuses a proxy switched to an
   const alternateRoot = path.join(a.root, 'alternate-data');
   const sameDatabaseOtherRoot = ControlIdentityGuard.initialize(a.store, alternateRoot, { initializeNewDataDir: true });
   const extra = createHttpServer(new TaskHost(a.store), { host: '127.0.0.1', port: 0, workflowService: a.service,
-    controlIdentity: sameDatabaseOtherRoot, accessToken: a.token });
+    controlIdentity: sameDatabaseOtherRoot, auth: a.auth, accessToken: a.token });
   await once(extra, 'listening');
   const extraAddress = extra.address(); assert.ok(extraAddress && typeof extraAddress === 'object');
   const alternateUrl = `http://127.0.0.1:${extraAddress.port}`;
@@ -82,7 +82,7 @@ test('guarded intake survives a response loss and refuses a proxy switched to an
     assert.deepEqual(await api.closeOptimizationIntake('response-lost', original), { status: 'CREATED', workflow_id: originalId });
     assert.deepEqual(await api.getOptimizationIntake('response-lost'), { status: 'CREATED', workflow_id: originalId }, 'legacy API remains available');
     assert.equal(a.modelRequests.inference, 0); assert.equal(b.modelRequests.inference, 0);
-    assert.equal(CONTROL_GUARD_HEADER, 'x-corepilot-control-guard');
+    assert.equal(CONTROL_GUARD_HEADER, 'x-phyopt-control-guard');
   } finally {
     await new Promise<void>(resolve => proxy.close(() => resolve()));
     await new Promise<void>(resolve => extra.close(() => resolve()));

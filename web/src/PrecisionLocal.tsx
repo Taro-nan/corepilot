@@ -1,9 +1,9 @@
-﻿import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { api, request } from './api';
-import { Feedback } from './components';
-import { TestingAssetUpload } from './testing/TestingAssetUpload';
+import { Feedback, Icon, Modal } from './components';
+import { Art, toneAt } from './precision/art';
 import { PrecisionStepper } from './precision/PrecisionStepper';
-import { PrecisionAssetsManager } from './precision/PrecisionAssetsManager';
+import { PrecisionWorkList } from './testing/PrecisionWorkList';
 import { AddProject } from './SourceProject';
 import type { TestingAsset } from '../../src/contracts/testing';
 import type { ProjectRecord } from '../../src/contracts/project';
@@ -17,11 +17,12 @@ type Api = { id: string; name: string; logicalApi?: string; mapping_id: string; 
 type CandidateKind = 'source' | 'asset';
 type InventoryWithExportScans = PrecisionInventory & { asset_export_scans?: Array<{ asset_id: string; entry_path: string | null; status: 'AVAILABLE' | 'UNAVAILABLE' | 'TRUNCATED'; reason?: string }> };
 
-const unclassified = '__corepilot_unclassified__';
+const unclassified = '__phyopt_unclassified__';
 const categoryKey = (value?: string) => value?.trim() ? `category:${value.trim().toLowerCase()}` : unclassified;
 
 export function PrecisionLocal({ projects, projectId, projectsChanged, projectSelected }: { projects: ProjectRecord[]; projectId?: string; projectsChanged: () => Promise<ProjectRecord[]>; projectSelected: (id: string) => void }) {
   const [project, setProject] = useState(projectId ?? projects[0]?.project_id ?? '');
+  const [view, setView] = useState<'new' | 'runs'>('new');
   const [category, setCategory] = useState(() => categoryKey(projects.find(item => item.project_id === (projectId ?? projects[0]?.project_id))?.category));
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [assets, setAssets] = useState<TestingAsset[]>([]);
@@ -37,17 +38,20 @@ export function PrecisionLocal({ projects, projectId, projectsChanged, projectSe
   const [apiPage, setApiPage] = useState(1);
   const [inventory, setInventory] = useState<InventoryWithExportScans | null>(null);
   const [error, setError] = useState('');
-  const [uploadRole, setUploadRole] = useState<'candidate' | 'baseline' | null>(null);
-  const [sourceOpen, setSourceOpen] = useState(false);
-  const [manageOpen, setManageOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const submitting = React.useRef(false);
   const [showPackageDetails, setShowPackageDetails] = useState(false);
+  const [mappingConfirmed, setMappingConfirmed] = useState(false);
   const [machines, setMachines] = useState<ExecutionMachineSummary[]>([]);
   const [projectConfig, setProjectConfig] = useState<{ model?: { model_id?: string }; runner?: { machine_id?: string } } | null>(null);
 
+  async function loadAssets() {
+    try { setAssets((await request<{ assets: TestingAsset[] }>('/v1/assets')).assets); }
+    catch (failure) { setError((failure as Error).message); }
+  }
+
   useEffect(() => {
-    request<{ assets: TestingAsset[] }>('/v1/testing-assets').then(r => setAssets(r.assets)).catch(e => setError(e.message));
+    void loadAssets();
     let cancelled = false;
     setProjectConfig(null);
     if (project) request<{ config: typeof projectConfig }>(`/v1/projects/${encodeURIComponent(project)}/config`).then(r => { if (!cancelled) setProjectConfig(r.config); }).catch(() => undefined);
@@ -79,7 +83,7 @@ export function PrecisionLocal({ projects, projectId, projectsChanged, projectSe
     .filter((value): value is string => !!value?.trim()).map(value => [categoryKey(value), value.trim()])).entries()];
   const categoryName = categories.find(([key]) => key === category)?.[1] ?? '';
   const sourceProjects = projects.filter(item => !item.archived && categoryKey(item.category) === category);
-  const readyAssets = assets.filter(a => a.state === 'READY' && !a.archived && categoryKey(a.category) === category);
+  const readyAssets = assets.filter(a => { const raw = a as TestingAsset & { sha256?: string | null }; return raw.sha256 !== null && raw.sha256 !== undefined && !a.archived; });
   const baselineAssetIds = selectedAssets.filter(id => candidateKind !== 'asset' || id !== candidateAssetId);
   const participantCount = 1 + baselineAssetIds.length;
   const participants: Array<string | undefined> = [candidateKind === 'asset' ? candidateAssetId : undefined, ...baselineAssetIds];
@@ -204,7 +208,7 @@ export function PrecisionLocal({ projects, projectId, projectsChanged, projectSe
     setCandidateKind('source'); setCandidateAssetId(''); setProject(id); projectSelected(id);
   }
   async function refreshObjects() {
-    const result = await request<{ assets: TestingAsset[] }>('/v1/testing-assets');
+    const result = await request<{ assets: TestingAsset[] }>('/v1/assets');
     setAssets(result.assets);
     setSelectedAssets(current => current.filter(id => result.assets.some(asset => asset.asset_id === id && categoryKey(asset.category) === category)));
     if (candidateAssetId && !result.assets.some(asset => asset.asset_id === candidateAssetId && categoryKey(asset.category) === category)) { setCandidateAssetId(''); setCandidateKind('source'); }
@@ -240,7 +244,7 @@ export function PrecisionLocal({ projects, projectId, projectsChanged, projectSe
       const body: CreatePrecisionWorkInput = { workflow: 'ORACLE_BASELINE', project_id: project, inventory_id: inventory.inventory_id, mapping_ids: resolved.map(item => item.mapping_id),
         asset_ids: inventoryAssetIds, baseline_asset_ids: baselineAssetIds, ...(candidateKind === 'asset' ? { candidate_asset_id: candidateAssetId } : {}) };
       const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(body)));
-      const key = `corepilot-oracle-baseline-request:${Array.from(new Uint8Array(hash), value => value.toString(16).padStart(2, '0')).join('')}`;
+      const key = `phyopt-oracle-baseline-request:${Array.from(new Uint8Array(hash), value => value.toString(16).padStart(2, '0')).join('')}`;
       const existing = localStorage.getItem(key);
       const pending = existing ? JSON.parse(existing) as { requestId: string; identity: typeof identity } : { requestId: crypto.randomUUID(), identity };
       if (!pending.requestId || !isControlIdentity(pending.identity) || pending.identity.database_id !== identity.database_id || pending.identity.data_root_id !== identity.data_root_id) throw new Error('原精度方案请求的控制端身份无法核对，请恢复原服务后重试。');
@@ -248,167 +252,196 @@ export function PrecisionLocal({ projects, projectId, projectsChanged, projectSe
       const result = await request<{ work: PrecisionWork }>(controlRoute(identity, '/precision-agent/work'), 'POST', body, undefined,
         { [CONTROL_GUARD_HEADER]: '1', 'idempotency-key': pending.requestId });
       if (result.work.workflow !== 'ORACLE_BASELINE') throw new Error('控制端未返回精度对比方案记录，请核对服务版本。');
-      localStorage.setItem(`corepilot-precision-work:${result.work.work_id}`, JSON.stringify(identity));
+      localStorage.setItem(`phyopt-precision-work:${result.work.work_id}`, JSON.stringify(identity));
       location.hash = `/precision/${encodeURIComponent(result.work.work_id)}`;
       localStorage.removeItem(key);
     } catch (failure) { setError((failure as Error).message); }
     finally { submitting.current = false; setLoading(false); }
   }
-  return <section className="precision-page">
-    <div className="page-heading"><div><h1>{step === 1 ? "选择精度对比对象" : step === 2 ? "选择要比较的接口" : "确认函数映射"}</h1></div><span className="badge green">项目：{selectedProject?.name ?? project}</span></div>
-    <PrecisionStepper current={step} />
-    {step === 1 && <>
-      <section className="precision-card">
-        <label>类别 <select aria-label="类别" value={category} onChange={event => selectCategory(event.target.value)}>
-          {categories.map(([key, name]) => <option key={key} value={key}>{name}</option>)}
-          <option value={unclassified}>未分类</option>
-        </select></label>
-        <button type="button" className="btn ghost" onClick={() => setManageOpen(true)}>管理源码和库包</button>
-      </section>
-      <div className="precision-object-grid">
-        <section className="precision-card">
-          <h2>待测对象</h2>
-          {sourceProjects.map(source => <label key={source.project_id} className={`precision-check ${candidateKind === 'source' && project === source.project_id ? 'selected' : ''}`}>
-            <input type="radio" name="precision-candidate" checked={candidateKind === 'source' && project === source.project_id} onChange={() => selectSource(source.project_id)} />
-            <div><b>{source.name}</b><small>源码 · {source.source_branch ?? '当前检出版本'}</small></div>
-          </label>)}
-          {readyAssets.map(asset => <label className={`precision-check ${candidateKind === 'asset' && candidateAssetId === asset.asset_id ? 'selected' : ''}`} key={`candidate-${asset.asset_id}`}>
-            <input type="radio" name="precision-candidate" checked={candidateKind === 'asset' && candidateAssetId === asset.asset_id} onChange={() => { setCandidateKind('asset'); setSelectedAssets(current => [...new Set([...current.filter(id => id !== candidateAssetId), asset.asset_id])]); setCandidateAssetId(asset.asset_id); }} />
-            <div><b>{assetName(asset.asset_id)}</b><small>库包{asset.version ? ` · ${asset.version}` : ''}</small></div>
-          </label>)}
-          <button type="button" className="btn ghost" onClick={() => setSourceOpen(true)}>添加源码</button>
-          <button type="button" className="btn ghost" onClick={() => setUploadRole('candidate')}>上传待测库包</button>
-        </section>
-        <section className="precision-card">
-          <h2>比较库包</h2>
-          <p className="hint">至少选择一个比较库包</p>
-          <div className="precision-package-grid">
-            {readyAssets.filter(asset => !(candidateKind === 'asset' && asset.asset_id === candidateAssetId)).map(asset => <label className={`precision-check ${baselineAssetIds.includes(asset.asset_id) ? 'selected' : ''}`} key={asset.asset_id}>
-              <input type="checkbox" checked={baselineAssetIds.includes(asset.asset_id)} onChange={e => setSelectedAssets(current => e.target.checked ? [...new Set([...current, asset.asset_id])] : current.filter(id => id !== asset.asset_id))} />
-              <div><b>{assetName(asset.asset_id)}</b><small>{asset.version || '未指定版本'} · 可用</small></div>
-            </label>)}
-          </div>
-          <button type="button" className="btn ghost" onClick={() => setUploadRole('baseline')}>上传新的库包</button>
-        </section>
-        <section className="precision-card">
-          <h2>当前执行环境</h2>
-          {candidateKind === 'asset' && selectedProject && <p className="hint">模型与执行环境来自项目：{selectedProject.name}</p>}
-          <div className="precision-check selected">
-            <input type="checkbox" checked readOnly aria-label="项目执行环境" />
-            <div><b>{selectedMachine?.name ?? (projectConfig?.runner?.machine_id ? '机器记录不可用' : '未绑定执行机器')}</b>
-              <small>{[selectedMachine?.hardware?.architecture, projectConfig?.model?.model_id || '未配置模型', projectConfig?.runner?.machine_id ? machineStatus : null].filter(Boolean).join(' · ')}</small>
+  const candidateAsset = candidateKind === 'asset' ? assets.find(item => item.asset_id === candidateAssetId) ?? null : null;
+  const candidateTitle = candidateKind === 'asset'
+    ? (candidateAsset ? assetName(candidateAsset.asset_id) : '尚未选择库包')
+    : (selectedProject?.name ?? '尚未选择源码');
+  const candidateSubtitle = candidateKind === 'asset'
+    ? ([candidateAsset?.version, candidateAsset?.category].filter(Boolean).join(' · ') || '请选择待测库包')
+    : ([selectedProject?.source_branch ?? '当前检出版本', selectedProject?.repository_root].filter(Boolean).join(' · '));
+
+  useEffect(() => { setMappingConfirmed(false); }, [selectedApis.join(','), candidateChoices, selectedAssets.join(','), candidateKind, candidateAssetId, project]);
+
+  return <div className="precision-v2">
+    <div className="page-head">
+      <div className="row"><h1>精度对比</h1></div>
+      <span className="project">
+        <Icon name="folder" size={18} />{selectedProject?.name ?? '未选择项目'}
+        {selectedProject?.source_branch && <span><Icon name="branch" size={15} />{selectedProject.source_branch}</span>}
+      </span>
+    </div>
+    <div className="tabs" role="tablist" aria-label="精度对比">
+      <button type="button" role="tab" aria-selected={view === 'new'} className={view === 'new' ? 'selected' : ''} onClick={() => setView('new')}>新建对比</button>
+      <button type="button" role="tab" aria-selected={view === 'runs'} className={view === 'runs' ? 'selected' : ''} onClick={() => setView('runs')}>运行记录</button>
+    </div>
+    {view === 'runs'
+      ? <PrecisionWorkList projectId={project} open={id => { location.hash = '#/precision/' + encodeURIComponent(id); }} />
+      : <section className="panel">
+        <PrecisionStepper current={step} />
+        <div className="pad precision-body">
+          {step === 1 && <div className="precision-stack">
+            <div>
+              <div className="field-title">待测对象</div>
+              <div className="subject">
+                <div className="cube" aria-hidden="true"><Art kind={candidateKind === 'asset' ? 'box' : 'folder'} /></div>
+                <div className="grow"><h3>{candidateTitle}</h3><small>{candidateSubtitle}</small></div>
+                <label className="select subject-select">
+                  <select aria-label="待测对象" className="precision-candidate-select"
+                    value={candidateKind === 'asset' ? 'asset:' + candidateAssetId : 'source:' + project}
+                    onChange={event => {
+                      const [kind, id] = event.target.value.split(':');
+                      if (kind === 'source') { selectSource(id); return; }
+                      setCandidateKind('asset'); setCandidateAssetId(id);
+                      setSelectedAssets(current => current.filter(assetId => assetId !== id));
+                    }}>
+                    <optgroup label="源码">
+                      {sourceProjects.map(source => <option key={source.project_id} value={'source:' + source.project_id}>{source.name} · {source.source_branch ?? '当前检出版本'}</option>)}
+                    </optgroup>
+                    <optgroup label="二进制库包">
+                      {readyAssets.map(asset => <option key={asset.asset_id} value={'asset:' + asset.asset_id}>{assetName(asset.asset_id)}{asset.version ? ' · ' + asset.version : ''}</option>)}
+                    </optgroup>
+                  </select>
+                  <Icon name="down" size={16} />
+                </label>
+              </div>
             </div>
-          </div>
-          {projectConfig?.runner?.machine_id && <details><summary>查看机器标识</summary><p>{projectConfig.runner.machine_id}</p></details>}
-        </section>
-      </div>
-      {showPackageDetails && displayedAssets.length > 0 && <section className="precision-card">
-        <h2>已选库包详情</h2>
-        {displayedAssets.map(asset => <div key={asset.asset_id}>
-          <h3>{assetName(asset.asset_id)}</h3>
-          <p>版本：{asset.version || '未指定'} · 标识：{asset.asset_id}</p>
-          <p>上传时间：{asset.created_at ? new Date(asset.created_at).toLocaleString() : '未记录'}</p>
-          <p>文件摘要：{asset.sha256 || '未记录'}</p>
-          <ul>{asset.files.map(file => <li key={file.path}>{file.path}</li>)}</ul>
-        </div>)}
+            <div>
+              <div className="field-title">比较库包 <small>已选 {baselineAssetIds.length} 个，可多选</small></div>
+              <div className="packages">
+                {readyAssets.filter(asset => !(candidateKind === 'asset' && asset.asset_id === candidateAssetId)).map(asset => {
+                  const checked = baselineAssetIds.includes(asset.asset_id);
+                  return <label key={asset.asset_id} className={'package' + (checked ? ' checked' : '')}>
+                    <input type="checkbox" className="sr-only" checked={checked}
+                      onChange={event => setSelectedAssets(current => event.target.checked
+                        ? [...new Set([...current, asset.asset_id])]
+                        : current.filter(id => id !== asset.asset_id))} />
+                    <span className="checkbox" aria-hidden="true">{checked && <Icon name="check" size={14} />}</span>
+                    <span className="package-art" aria-hidden="true"><Art kind="box" tone={toneAt(assets.findIndex(entry => entry.asset_id === asset.asset_id))} /></span>
+                    <span className="package-text"><b>{assetName(asset.asset_id)}</b><small>{asset.version || '未指定版本'} · {asset.category ?? '未分类'}</small></span>
+                  </label>;
+                })}
+                {readyAssets.length === 0 && <p className="hint">还没有可用于比较的二进制库包。</p>}
+              </div>
+            </div>
+            <div className="environment">
+              <Icon name="server" size={18} /><b>执行环境</b>
+              <span>{selectedMachine?.name ?? (projectConfig?.runner?.machine_id ? '机器记录不可用' : '未绑定执行机器')}</span>
+              <span>{[selectedMachine?.hardware?.architecture, projectConfig?.model?.model_id || '未配置模型', projectConfig?.runner?.machine_id ? machineStatus : null].filter(Boolean).join(' · ') || '—'}</span>
+            </div>
+            {projectConfig?.runner?.machine_id && <details className="precision-env-id"><summary>查看机器标识</summary><p>{projectConfig.runner.machine_id}</p></details>}
+            {error && <Feedback text={error} bad />}
+          </div>}
+
+          {step === 2 && <>
+            <div className="tools">
+              <label className="search">
+                <Icon name="search" size={18} />
+                <input className="precision-api-search" aria-label="搜索函数名" placeholder="搜索函数名" value={search} onChange={event => setSearch(event.target.value)} />
+              </label>
+              <span className="select precision-filter">
+                <select aria-label="按对应函数数量筛选" value={matchFilter} onChange={event => setMatchFilter(event.target.value)}>
+                  <option value="all">全部对应情况</option>
+                  {Array.from({ length: participantCount + 1 }, (_, count) => <option value={String(count)} key={count}>{count} 个对应函数</option>)}
+                  <option value="complete">全部对象均有对应函数</option>
+                </select>
+                <Icon name="down" size={16} />
+              </span>
+              <span className="muted">已选 {selected.length} 个</span>
+              <button type="button" className="link" onClick={toggleVisibleApis} disabled={!visibleApis.length}>
+                {allVisibleSelected ? '取消可见选择' : '全选可见接口'}
+              </button>
+            </div>
+            {loading && <p className="hint" role="status">正在扫描库包接口...</p>}
+            <div className="api-list" role="group" aria-label="接口列表">
+              {visibleApis.map(api => <label key={api.id} className={selectedApis.includes(api.id) ? 'selected' : ''}>
+                <input type="checkbox" checked={selectedApis.includes(api.id)}
+                  onChange={event => setSelectedApis(current => event.target.checked ? [...new Set([...current, api.id])] : current.filter(id => id !== api.id))} />
+                <span className="api-main"><code>{displayName(api)}</code><small className={mappingStatusClass(api)}>{mappingSummary(api)}</small></span>
+              </label>)}
+            </div>
+            {!loading && !visibleApis.length && <div className="empty"><Icon name="search" size={26} /><b>没有符合条件的接口</b><span>换个搜索词或筛选条件试试。</span></div>}
+            {filtered.length > apiPageSize && <nav className="precision-pagination" aria-label="逻辑接口分页">
+              <button type="button" className="link" disabled={apiPage <= 1} onClick={() => setApiPage(current => current - 1)}>上一页</button>
+              <span>第 {apiPage} / {apiPageCount} 页</span>
+              <button type="button" className="link" disabled={apiPage >= apiPageCount} onClick={() => setApiPage(current => current + 1)}>下一页</button>
+            </nav>}
+            {error && <Feedback text={error} bad />}
+          </>}
+
+          {step === 3 && <>
+            <p className="hint">核对每个接口在待测对象和比较库包中的对应函数；匹配依据可展开查看。</p>
+            <div className="mapping precision-mapping-card">
+              <div className="mapping-head">
+                <h2>对应函数</h2>
+                <span className={'tag ' + (ambiguousMappings.length ? 'warn' : missingMappings.length ? 'warn' : 'ok')}>
+                  {ambiguousMappings.length ? '请选择候选函数' : missingMappings.length ? '部分函数未找到' : '对应函数已找到'}
+                </span>
+              </div>
+              <div className="table-scroll">
+                <table>
+                  <thead><tr><th>接口</th><th>待测对象 · {candidateName}</th>{baselineAssetIds.map(id => <th key={id}>{assetName(id)}</th>)}<th>状态</th><th>操作</th></tr></thead>
+                  <tbody>{selected.map(api => {
+                    const open = expandedMappingId === api.id;
+                    const evidenceId = 'precision-mapping-evidence-' + api.id;
+                    const action = open ? '收起匹配依据' : '查看匹配依据';
+                    return <React.Fragment key={api.id}>
+                      <tr>
+                        <td><strong>{displayName(api)}</strong></td>
+                        <td>{mappingCell(api, candidateKind === 'asset' ? candidateAssetId : undefined)}</td>
+                        {baselineAssetIds.map(id => <td key={id}>{mappingCell(api, id)}</td>)}
+                        <td>{ambiguousMappings.includes(api) ? <span className="tag warn">请选择候选函数</span> : missingMappings.includes(api) ? <span className="tag warn">未找到</span> : <span className="tag ok">已匹配</span>}</td>
+                        <td><button type="button" className="link mapping-evidence-toggle" aria-label={action + ' · ' + displayName(api)} aria-expanded={open} aria-controls={evidenceId} onClick={() => setExpandedMappingId(open ? null : api.id)}>{action}</button></td>
+                      </tr>
+                      <tr hidden={!open} className="precision-mapping-evidence-row"><td colSpan={baselineAssetIds.length + 4}>
+                        <div id={evidenceId} role="region" aria-label={displayName(api) + ' 的匹配依据'} className="precision-mapping-evidence">
+                          {open && mappingEvidence(api)}
+                        </div>
+                      </td></tr>
+                    </React.Fragment>;
+                  })}</tbody>
+                </table>
+              </div>
+            </div>
+            <label className="consent">
+              <input type="checkbox" checked={mappingConfirmed} onChange={event => setMappingConfirmed(event.target.checked)} />
+              我已核对函数映射和参数约束
+            </label>
+            {error && <Feedback text={error} bad />}
+          </>}
+        </div>
+        <footer>
+          {step === 1
+            ? <button type="button" className="link" disabled={!displayedAssets.length} onClick={() => setShowPackageDetails(true)}><Icon name="box" size={17} />查看库包详情</button>
+            : <button type="button" className="link" onClick={() => { setError(''); setStep(step === 3 ? 2 : 1); }}><Icon name="back" size={16} />{step === 3 ? '修改接口' : '上一步'}</button>}
+          {step === 1
+            ? <button type="button" className="primary" disabled={packageIssues.length > 0 || loading} onClick={nextFromPackages}>下一步：选择接口<Icon name="arrow" size={18} /></button>
+            : step === 2
+              ? <button type="button" className="primary" disabled={!selected.length} onClick={nextFromApis}>下一步：检查对应函数<Icon name="arrow" size={18} /></button>
+              : <button type="button" className="primary" disabled={issues.length > 0 || loading || !mappingConfirmed} onClick={() => void start()}>{loading ? '正在确认映射…' : '制定精度对比方案'}<Icon name="arrow" size={18} /></button>}
+        </footer>
       </section>}
-      {error && <Feedback text={error} bad />}
-      <div className="actions">
-        <button type="button" className="btn ghost" disabled={!displayedAssets.length} onClick={() => setShowPackageDetails(current => !current)}>{showPackageDetails ? '收起库包详情' : '查看库包详情'}</button>
-        <button className="btn primary" disabled={packageIssues.length > 0 || loading} onClick={nextFromPackages}>下一步：选择接口 <span>→</span></button>
+
+    {showPackageDetails && <Modal title="已选库包详情" wide onClose={() => setShowPackageDetails(false)}>
+      <div className="precision-package-details">
+        {displayedAssets.map(asset => <div key={asset.asset_id} className="precision-package-detail">
+          <div className="subject">
+            <div className="cube" aria-hidden="true"><Art kind="box" tone={toneAt(assets.findIndex(entry => entry.asset_id === asset.asset_id))} /></div>
+            <div><h3>{assetName(asset.asset_id)}</h3><small>{asset.version || '未指定版本'} · {asset.category ?? '未分类'}</small></div>
+          </div>
+          <dl className="params">
+            <div>标识<span>{asset.asset_id}</span></div>
+            <div>上传时间<span>{asset.created_at ? new Date(asset.created_at).toLocaleString('zh-CN', { hour12: false }) : '未记录'}</span></div>
+            <div>文件摘要<span>{asset.sha256 || '未记录'}</span></div>
+            <div>文件<span>{asset.files.map(file => file.path).join(' · ') || '—'}</span></div>
+          </dl>
+        </div>)}
       </div>
-    </>}
-{step === 2 && <>
-      <div className="precision-comparison-summary">
-        <div className="precision-summary-item"><span className="precision-summary-dot" /><strong>待测对象</strong> {candidateName}</div>
-        {baselineAssetIds.map(id => <div className="precision-summary-item" key={id}><span className="precision-summary-dot" /><strong>比较库包</strong> {assetName(id)}</div>)}
-      </div>
-      <section className="precision-card">
-        <div className="precision-list-heading">
-          <h2>接口列表</h2>
-          <span className="badge">已选择 {selected.length} / {apis.length}</span>
-        </div>
-        <div className="precision-api-toolbar">
-          <input className="precision-api-search" aria-label="搜索函数名" placeholder="搜索函数名" value={search} onChange={e => setSearch(e.target.value)} />
-          <select aria-label="按对应函数数量筛选" value={matchFilter} onChange={e => setMatchFilter(e.target.value)}>
-            <option value="all">全部对应情况</option>
-            {Array.from({ length: participantCount + 1 }, (_, count) => <option value={String(count)} key={count}>{count} 个对应函数</option>)}
-            <option value="complete">全部对象均有对应函数</option>
-          </select>
-        </div>
-        {loading && <p role="status" className="hint">正在扫描库包接口...</p>}
-        <div className="precision-selection-toolbar">
-          <button type="button" className="btn ghost" onClick={toggleVisibleApis} disabled={!visibleApis.length}>
-            {allVisibleSelected ? '取消当前页选择' : '全选当前页'}
-          </button>
-        </div>
-        <div className="precision-interface-grid">
-          {visibleApis.map(api => <label key={api.id} className={`precision-check ${selectedApis.includes(api.id) ? 'selected' : ''}`}>
-            <input type="checkbox" checked={selectedApis.includes(api.id)} onChange={e => setSelectedApis(current => e.target.checked ? [...new Set([...current, api.id])] : current.filter(id => id !== api.id))} />
-            <div><b>{displayName(api)}</b><small className={mappingStatusClass(api)}>{mappingSummary(api)}</small></div>
-          </label>)}
-          {!visibleApis.length && <p className="hint">没有符合当前筛选条件的接口。</p>}
-        </div>
-        {filtered.length > apiPageSize && <nav className="precision-pagination" aria-label="逻辑接口分页">
-          <button type="button" className="btn ghost" disabled={apiPage <= 1} onClick={() => setApiPage(current => current - 1)}>上一页</button>
-          <span>第 {apiPage} / {apiPageCount} 页</span>
-          <button type="button" className="btn ghost" disabled={apiPage >= apiPageCount} onClick={() => setApiPage(current => current + 1)}>下一页</button>
-        </nav>}
-      </section>
-      <div className="actions"><button type="button" className="btn ghost" onClick={() => setStep(1)}>← 上一步</button><div className="precision-action-group"><button type="button" className="btn ghost" onClick={() => setSelectedApis([])}>清空选择</button><button type="button" className="btn primary" disabled={!selected.length} onClick={nextFromApis}>检查对应函数 →</button></div></div>
-    </>}    {step === 3 && <>
-      <section className="precision-card precision-mapping-matrix">
-        <div className="card-heading">
-          <h2>对应函数</h2>
-          <span className={`setup-state ${mappingProblems.length ? 'pending' : 'ready'}`}>{ambiguousMappings.length ? '请选择候选函数' : missingMappings.length ? '部分函数未找到' : '对应函数已找到'}</span>
-        </div>
-        <div className="table-scroll">
-          <table>
-            <thead><tr><th>接口</th><th>待测对象 · {candidateName}</th>{baselineAssetIds.map(id => <th key={id}>{assetName(id)}</th>)}<th>状态</th><th>操作</th></tr></thead>
-            <tbody>{selected.map(api => {
-              const open = expandedMappingId === api.id;
-              const evidenceId = `precision-mapping-evidence-${api.id}`;
-              const action = open ? '收起匹配依据' : '查看匹配依据';
-              return <React.Fragment key={api.id}>
-                <tr>
-                  <td><strong>{displayName(api)}</strong></td>
-                  <td>{mappingCell(api, candidateKind === 'asset' ? candidateAssetId : undefined)}</td>
-                  {baselineAssetIds.map(id => <td key={id}>{mappingCell(api, id)}</td>)}
-                  <td>{ambiguousMappings.includes(api) ? <span className="badge orange">请选择候选函数</span> : missingMappings.includes(api) ? <span className="badge orange">未找到</span> : <span className="badge green">已找到</span>}</td>
-                  <td><button type="button" className="text-btn mapping-evidence-toggle" aria-label={`${action} · ${displayName(api)}`} aria-expanded={open} aria-controls={evidenceId} onClick={() => setExpandedMappingId(open ? null : api.id)}>{action}</button></td>
-                </tr>
-                <tr hidden={!open} className="precision-mapping-evidence-row"><td colSpan={baselineAssetIds.length + 4}>
-                  <div id={evidenceId} role="region" aria-label={`${displayName(api)} 的匹配依据`} className="precision-mapping-evidence">
-                    {open && mappingEvidence(api)}
-                  </div>
-                </td></tr>
-              </React.Fragment>;
-            })}</tbody>
-          </table>
-        </div>
-      </section>
-      {error && <Feedback text={error} bad />}
-      <div className="precision-submit">
-        <button type="button" onClick={() => setStep(2)}>← 修改接口</button>
-        <button type="button" className="primary" disabled={issues.length > 0 || loading} onClick={() => void start()}>{loading ? '正在确认映射…' : '制定精度对比方案'} <span>→</span></button>
-      </div>
-    </>}
-    {uploadRole && <TestingAssetUpload categories={categories.map(([, name]) => name)} initialCategory={categoryName} close={() => setUploadRole(null)} added={asset => {
-      const nextCategory = categoryKey(asset.category);
-      const sameCategory = nextCategory === category;
-      setAssets(current => [asset, ...current.filter(item => item.asset_id !== asset.asset_id)]);
-      if (!sameCategory) selectCategory(nextCategory);
-      if (uploadRole === 'candidate') {
-        setSelectedAssets(current => [...new Set([...(sameCategory ? current.filter(id => id !== candidateAssetId) : []), asset.asset_id])]);
-        setCandidateKind('asset'); setCandidateAssetId(asset.asset_id);
-      } else {
-        setSelectedAssets(current => [...new Set([...(sameCategory ? current : []), asset.asset_id])]);
-      }
-      setUploadRole(null);
-    }} />}
-    {sourceOpen && <AddProject projects={projects} categories={categories.map(([, name]) => name)} initialCategory={categoryName} close={() => setSourceOpen(false)} added={source => { setProject(source.project_id); projectSelected(source.project_id); setCategory(categoryKey(source.category)); setCandidateKind('source'); setCandidateAssetId(''); setSelectedAssets([]); setSourceOpen(false); void projectsChanged(); }} />}
-    {manageOpen && <PrecisionAssetsManager close={() => setManageOpen(false)} changed={refreshObjects} renamed={asset => {
-      setAssets(current => current.map(item => item.asset_id === asset.asset_id ? { ...item, name: asset.name } : item));
-    }} />}
-  </section>;
+    </Modal>}
+  </div>;
 }

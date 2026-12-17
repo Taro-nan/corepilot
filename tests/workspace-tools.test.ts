@@ -7,7 +7,7 @@ import { WorkspaceToolset } from '../src/agent/workspace-tools.js';
 import { candidatePathAllowed } from '../src/library-package/candidate-scope.js';
 
 test('source tools cannot modify Git and runtime metadata, including nested and case-variant paths', async t => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-tool-protected-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-tool-protected-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.writeFileSync(path.join(root, '.git'), 'gitdir: protected\n');
   fs.mkdirSync(path.join(root, 'nested', '.git'), { recursive: true });
@@ -15,7 +15,7 @@ test('source tools cannot modify Git and runtime metadata, including nested and 
   const scoped = new WorkspaceToolset(root, { candidateSourceScope: { include: ['nested/'], exclude: [] } });
   const unscoped = new WorkspaceToolset(root);
   const signal = new AbortController().signal;
-  for (const target of ['.git', '.GIT', 'nested/.git/config', 'nested/.GIT/config', 'nested/.corepilot/state', 'nested/Node_Modules/item']) {
+  for (const target of ['.git', '.GIT', 'nested/.git/config', 'nested/.GIT/config', 'nested/.phyopt/state', 'nested/Node_Modules/item']) {
     const output = await unscoped.execute('write_file', { path: target, content: 'tampered' }, signal);
     assert.equal(output.isError, true, target);
     assert.match(output.text, /protected workspace path/);
@@ -29,7 +29,7 @@ test('source tools cannot modify Git and runtime metadata, including nested and 
 });
 
 test('source tools reject final and intermediate symbolic links', async t => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-tool-links-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-tool-links-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const workspace = path.join(root, 'workspace'), external = path.join(root, 'external');
   fs.mkdirSync(workspace); fs.mkdirSync(external);
@@ -67,7 +67,7 @@ test('source tools reject final and intermediate symbolic links', async t => {
 });
 
 test('reference search accepts the advertised query and source reads support bounded continuation', async t => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-tool-contract-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-tool-contract-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.writeFileSync(path.join(root, 'kernel.c'), Array.from({ length: 500 }, (_, index) => `kernel_call_${index}`).join('\n'));
   const tools = new WorkspaceToolset(root); const signal = new AbortController().signal;
@@ -80,7 +80,7 @@ test('reference search accepts the advertised query and source reads support bou
 });
 
 test('search_code uses ripgrep semantics for fixed and regex searches while excluding protected trees', async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-rg-search-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-rg-search-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(root, 'src'), { recursive: true });
   fs.mkdirSync(path.join(root, 'node_modules'), { recursive: true });
@@ -99,7 +99,7 @@ test('search_code uses ripgrep semantics for fixed and regex searches while excl
 });
 
 test('search_code stops ripgrep at the 500-result contract limit', async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-rg-limit-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-rg-limit-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.writeFileSync(path.join(root, 'many.c'), Array.from({ length: 600 }, (_, index) => `needle_${index}`).join('\n'));
 
@@ -112,7 +112,7 @@ test('search_code stops ripgrep at the 500-result contract limit', async (t) => 
 });
 
 test('development execution tools are exposed only when their callbacks are configured', (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-workspace-tools-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-workspace-tools-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
   const readOnlyNames = new WorkspaceToolset(root).asAgentTools().map((tool) => tool.name);
@@ -131,7 +131,7 @@ test('development execution tools are exposed only when their callbacks are conf
 });
 
 test('target investigation tools are opt-in and source mutation requires structured findings', async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-investigation-tools-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-investigation-tools-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.writeFileSync(path.join(root, 'kernel.c'), 'old\n');
   const callback = async () => ({ isError: false, text: '{"classification":"DEVELOPMENT_ONLY"}' });

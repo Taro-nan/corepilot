@@ -1,3 +1,4 @@
+import { loginAsRoot } from './auth-fixture.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -14,8 +15,7 @@ test.afterEach(async () => { await fixture.close(); });
 const screenshots = path.join(repositoryRoot, 'build/ux-review');
 async function login(page: Page) {
   await page.goto(fixture.url);
-  await page.getByLabel('管理员访问凭据').fill(fixture.token);
-  await page.getByRole('button', { name: '进入工作台' }).click();
+  await loginAsRoot(page);
   await expect(page.getByRole('main')).toBeVisible();
 }
 async function noOverflow(page: Page) {
@@ -29,7 +29,7 @@ test('first-use guidance and advanced settings keep context, expose changes whil
   await login(page);
   const guide = page.getByRole('region', { name: '项目准备与下一步' });
   await expect(guide).toContainText('下一步：创建优化任务');
-  await expect(guide).toContainText('测试可以稍后单独进行');
+  await expect(guide).toContainText('上传 prompt.txt，选择服务器、模型和 NUMA 节点。');
   await expect(guide.locator('li')).toHaveCount(3);
   await expect(page.getByRole('button', { name: '创建优化任务', exact: true })).toHaveCount(1);
   await expect(page.getByText(project.config_path, { exact: true })).not.toBeVisible();
@@ -47,13 +47,10 @@ test('first-use guidance and advanced settings keep context, expose changes whil
   await expect(page.getByLabel('模型代理（可选）')).not.toBeVisible();
   await page.getByRole('navigation').getByRole('button', { name: '优化任务', exact: true }).click();
   await page.getByRole('navigation').getByRole('button', { name: '模型与机器', exact: true }).click();
-  await expect(page.locator('.model-advanced > summary')).toContainText('high');
   await page.getByRole('button', { name: '保存配置', exact: true }).click();
   await expect(page.locator('.config-layout .feedback')).toContainText('配置已保存');
   expect(f.projects.config(project.project_id).model.proxy).toBe('http://127.0.0.1:7890');
-  expect(f.projects.config(project.project_id).model.reasoning_effort).toBe('high');
   await page.reload();
-  await expect(page.locator('.model-advanced > summary')).toContainText('high');
   await expect(page.getByLabel('模型代理（可选）')).not.toBeVisible();
   for (const width of [1440, 1280, 390]) {
     await page.setViewportSize({ width, height: 900 }); await noOverflow(page);

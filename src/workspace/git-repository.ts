@@ -10,7 +10,7 @@ export function sourceDirectory(directory: string): string {
   if (!path.isAbsolute(directory)) throw new Error('源码目录必须是服务器上的绝对路径');
   let root: string;
   try { root = fs.realpathSync(directory); }
-  catch { throw new Error('找不到源码目录，请确认路径存在于运行 CorePilot 的服务器上'); }
+  catch { throw new Error('找不到源码目录，请确认路径存在于运行 Phyopt 的服务器上'); }
   if (!fs.statSync(root).isDirectory()) throw new Error('源码路径指向文件，请选择源码目录');
   return root;
 }

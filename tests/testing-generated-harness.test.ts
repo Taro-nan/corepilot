@@ -14,13 +14,13 @@ function generated(f: ReturnType<typeof createTestingFixture>, options: { legacy
   const manifestPath = path.join(f.evaluatorRoot, 'manifest.json'), manifest = read(manifestPath);
   fs.mkdirSync(path.join(f.evaluatorRoot, 'support'), { recursive: true });
   for (const kind of ['correctness', 'performance'] as const) {
-    fs.writeFileSync(path.join(f.evaluatorRoot, `support/test-${kind}.py`), 'from corepilot_test import TestContext\n');
+    fs.writeFileSync(path.join(f.evaluatorRoot, `support/test-${kind}.py`), 'from phyopt_test import TestContext\n');
     const script = path.join(f.evaluatorRoot, manifest[kind].command.script);
     fs.appendFileSync(script, `\n# generated fixture: support/test-${kind}.py\n`);
   }
-  fs.writeFileSync(path.join(f.evaluatorRoot, 'support/corepilot_test.py'), options.legacy
+  fs.writeFileSync(path.join(f.evaluatorRoot, 'support/phyopt_test.py'), options.legacy
     ? "class TestContext:\n  def identity(self): return {'input_path': self.artifact_path, 'resolved_symbol_path': self.artifact_path}\n"
-    : options.oldRole ? VALIDATION_PYTHON_HARNESS.replace('COREPILOT_CORRECTNESS_ROLE', 'OLD_CORRECTNESS_ROLE') : VALIDATION_PYTHON_HARNESS);
+    : options.oldRole ? VALIDATION_PYTHON_HARNESS.replace('PHYOPT_CORRECTNESS_ROLE', 'OLD_CORRECTNESS_ROLE') : VALIDATION_PYTHON_HARNESS);
   const testPlanPath = path.join(f.evaluatorRoot, 'test-plan.json'), testPlan = read(testPlanPath);
   testPlan.candidate_api = options.candidateApi ?? 'cblas_saxpy'; testPlan.baseline_api = options.baselineApi ?? 'cblas_saxpy'; write(testPlanPath, testPlan);
   manifest.digest = evaluatorContentSha256(f.evaluatorRoot); write(manifestPath, manifest);

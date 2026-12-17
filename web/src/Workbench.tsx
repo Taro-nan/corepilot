@@ -176,7 +176,7 @@ function VerifiedWorkbench({ workflow, response, page, attached, notify, refresh
     try {
       const bytes = await api.downloadWorkflowEvidence(workflow.workflow_id);
       const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: 'application/gzip' }));
-      const link = document.createElement('a'); link.href = url; link.download = 'corepilot-evidence.json.gz'; link.click();
+      const link = document.createElement('a'); link.href = url; link.download = 'phyopt-evidence.json.gz'; link.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (error) { setApprovalError((error as Error).message); }
     finally { setBusy(false); }

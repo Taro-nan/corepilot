@@ -9,7 +9,7 @@ import { ApiError } from '../src/core/api-error.js';
 import { TestingStore } from '../src/storage/testing-store.js';
 
 test('asset verification hashes every byte across chunk boundaries and detects same-size changes', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-asset-verify-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-asset-verify-'));
   try {
     const service = new TestingAssetService(new TestingStore(root));
     const asset = service.create({ name: 'offline chunk fixture' });

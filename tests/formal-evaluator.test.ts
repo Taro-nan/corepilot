@@ -10,7 +10,7 @@ import { OPTIMIZATION_DOMAIN_SCHEMA_VERSION, type Experiment } from '../src/cont
 import type { ExperimentExecutionPlan, ExperimentStatusResponse } from '../src/contracts/runner-rpc.js';
 import { sourceTreeSha256 } from '../src/core/source-identity.js';
 import { createFormalEvaluatorSteps } from '../src/evaluator/formal-plan.js';
-import { evaluatorContentSha256, inspectFormalEvaluatorBundle, loadFormalEvaluatorBundle } from '../src/evaluator/formal-evaluator.js';
+import { evaluatorContentSha256, loadFormalEvaluatorBundle } from '../src/evaluator/formal-evaluator.js';
 import { startRunnerHttpServer } from '../src/runner/http-server.js';
 import { SqliteRunnerStore } from '../src/runner/sqlite-runner-store.js';
 import { isRunnerSubmissionRejected } from '../src/core/experiment-execution-backend.js';
@@ -56,7 +56,7 @@ test('Runner enforces the frozen balanced order and records the executed samples
 });
 
 test('disabled Runner rejects new formal work before persistence and does not launch old queued work after restart', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-formal-disabled-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-formal-disabled-'));
   const dbPath = path.join(root, 'runner.sqlite');
   const marker = path.join(root, 'must-not-execute');
   const prepared = makePlan(root, 'disabled', {}, false);
@@ -140,7 +140,7 @@ test('disabled Runner rejects new formal work before persistence and does not la
 });
 
 test('new revalidation binds the saved formal plan and rejects omitted or altered frozen steps over RPC', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-revalidation-plan-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-revalidation-plan-'));
   const dbPath = path.join(root, 'runner.sqlite');
   const original = makePlan(root, 'revalidation-origin', {}, true).plan;
   original.steps.unshift({ step: 'BUILD', execution_domain: 'CANDIDATE', command: { executable: process.execPath,
@@ -256,61 +256,8 @@ test('child CPU affinity may narrow inside but cannot escape the declared taskse
   assert.equal(cpuSetIsSubset('15-16', '0-15'), false);
 });
 
-test('checked-in SGEMV-N bundle is explicitly owner-approved and qualified', () => {
-  const root = path.resolve('evaluators/sgemv-n/1.0.0');
-  const loaded = loadFormalEvaluatorBundle(root);
-  const inspection = inspectFormalEvaluatorBundle(root);
-  assert.equal(loaded.manifest.evaluator_id, 'sgemv-n');
-  assert.equal(loaded.correctness.cases.length, 29);
-  assert.equal(loaded.workloads.workloads.length, 18);
-  assert.equal(loaded.qualification.status, 'QUALIFIED');
-  assert.equal(loaded.qualification.qualification_run.result, 'TARGET_EXECUTION_PASSED');
-  assert.equal(loaded.qualification.reviewer, 'Chen Mengnan <1195903721@qq.com>');
-  assert.equal(loaded.qualification.approved_at, '2026-09-29T08:06:21.240Z');
-  assert.equal(inspection.effective_state, 'QUALIFIED');
-  assert.equal(inspection.checks.every((item) => item.status === 'PASS'), true);
-  assert.equal(loadFormalEvaluatorBundle(root, { requireQualified: true }).qualification.status, 'QUALIFIED');
-  const rawQualification = JSON.parse(fs.readFileSync(path.join(root, 'qualification.json'), 'utf8')) as {
-    evidence: { evidence_digest?: string };
-  };
-  assert.equal(rawQualification.evidence.evidence_digest, '7564170a63bb77350b810943c01b14bb2ba358a498aaa3144d21800b411c479c');
-});
-
-test('checked-in SAXPY onboarding bundle uses generic parameters and remains unqualified', () => {
-  const root = path.resolve('evaluators/saxpy/0.1.0');
-  const loaded = loadFormalEvaluatorBundle(root);
-  assert.equal(loaded.manifest.domain.api, 'cblas_saxpy');
-  assert.equal(loaded.content_digest, 'd989eb4fae96a316ecfc9cf460146a07b37b7d73be242f1119f3c9ff8370a73f');
-  assert.equal(loaded.qualification.status, 'QUALIFICATION_PENDING');
-  assert.equal(loaded.correctness.cases.length, 7);
-  assert.equal(loaded.workloads.workloads.length, 4);
-  assert.deepEqual(loaded.correctness.cases[2].parameters, { n: 17, incx: 1, incy: 1, alpha: 0.75, seed: 103 });
-  assert.equal(Object.hasOwn(loaded.workloads.workloads[0].parameters, 'm'), false);
-  assert.throws(() => loadFormalEvaluatorBundle(root, { requireQualified: true }), /requires QUALIFIED evaluator/);
-
-  const steps = createFormalEvaluatorSteps({
-    bundle: loaded,
-    stagedEvaluatorRoot: '/runner/development/saxpy-evaluator',
-    runtimeRoot: '/runner/development/saxpy-runtime',
-    candidateArtifact: { artifactId: 'candidate:saxpy', path: '/runner/candidate/libsaxpy.so', sha256: 'a'.repeat(64) },
-    baselineArtifact: { artifactId: 'baseline:saxpy', path: '/runner/baseline/libopenblas.so', sha256: 'b'.repeat(64) },
-    correctnessTimeoutMs: 10_000,
-    performanceTimeoutMs: 10_000,
-    includePerformance: true,
-  });
-  const correctness = steps.find((item) => item.step === 'CORRECTNESS');
-  assert.deepEqual(correctness?.command.args.slice(1), [
-    'n0', '/runner/candidate/libsaxpy.so', '0', '1', '1', '1', '1', '101', '/runner/development/saxpy-runtime',
-  ]);
-  const sample = steps.find((item) => item.formal_context?.phase === 'PERFORMANCE_SAMPLE');
-  assert.deepEqual(sample?.command.args.slice(1), [
-    'sample', 'BASELINE', 'saxpy_1024_t1', '/runner/baseline/libopenblas.so',
-    '1024', '1', '1', '0.75', '1', '20000', '1001', '0', '/runner/development/saxpy-runtime',
-  ]);
-});
-
 test('qualification attestation is outside evaluator content identity and binds the exact subject digest', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-attestation-content-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-attestation-content-'));
   try {
     const fixture = createFormalEvaluatorFixture(root);
     const before = evaluatorContentSha256(root);
@@ -333,7 +280,7 @@ test('qualification attestation is outside evaluator content identity and binds 
 });
 
 test('target execution facts cannot promote an attestation without explicit owner approval', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-attestation-approval-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-attestation-approval-'));
   try {
     const fixture = createFormalEvaluatorFixture(root, {
       state: 'QUALIFICATION_PENDING',
@@ -351,7 +298,7 @@ test('target execution facts cannot promote an attestation without explicit owne
 });
 
 test('changing evaluator content invalidates the prior qualification without changing the attestation', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-attestation-invalidated-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-attestation-invalidated-'));
   try {
     const fixture = createFormalEvaluatorFixture(root);
     const qualificationBefore = fs.readFileSync(path.join(root, 'qualification.json'), 'utf8');
@@ -592,7 +539,7 @@ test('missing measurement fields, evaluator errors, and timeouts stay distinct o
 });
 
 test('missing required Runner observations report the missing resource fields', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-missing-resource-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-missing-resource-'));
   const prepared = makePlan(root, 'missing-runtime-threads', {}, false);
   const server = await startRunnerHttpServer({
     host: '127.0.0.1', port: 0, token: TOKEN, dbPath: path.join(root, 'runner.sqlite'), workspaceRoot: root,
@@ -620,7 +567,7 @@ test('missing required Runner observations report the missing resource fields', 
 });
 
 test('formal execution rejects an unobserved child CPU affinity', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-missing-child-affinity-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-missing-child-affinity-'));
   const prepared = makePlan(root, 'missing-child-affinity', {}, false);
   const server = await startRunnerHttpServer({
     host: '127.0.0.1', port: 0, token: TOKEN, dbPath: path.join(root, 'runner.sqlite'), workspaceRoot: root,
@@ -646,7 +593,7 @@ test('formal execution rejects an unobserved child CPU affinity', async () => {
 });
 
 test('missing thread environment in the Runner resource context is not a generic invalid result', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-missing-thread-environment-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-missing-thread-environment-'));
   const prepared = makePlan(root, 'missing-thread-environment', {}, false);
   const server = await startRunnerHttpServer({
     host: '127.0.0.1', port: 0, token: TOKEN, dbPath: path.join(root, 'runner.sqlite'), workspaceRoot: root,
@@ -672,7 +619,7 @@ test('missing thread environment in the Runner resource context is not a generic
 });
 
 test('required resource enforcement records declared/applied/observed facts and rejects mismatch before evidence', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-formal-resources-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-formal-resources-'));
   const valid = makePlan(root, 'target-validated-resources', { state: 'TARGET_VALIDATED' }, true);
   const validRunner = fakeResourceRunner(false);
   let server = await startRunnerHttpServer({
@@ -781,7 +728,7 @@ function pendingExperiment(id: string, evaluatorDigest: string): Experiment {
 }
 
 async function createHarness() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-formal-evaluator-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-formal-evaluator-'));
   const server = await startRunnerHttpServer({
     host: '127.0.0.1', port: 0, token: TOKEN, dbPath: path.join(root, 'runner.sqlite'), workspaceRoot: root,
     resourceEnforcement: 'REQUIRED', formalResourceCommandRunner: fakeResourceRunner(false),

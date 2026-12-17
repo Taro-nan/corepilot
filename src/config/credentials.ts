@@ -1,10 +1,11 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { writeFileAtomic } from '../storage/atomic-file.js';
 
 /** User-scoped API key storage. It deliberately lives outside a project. */
 export function defaultCredentialsPath(homeDirectory = os.homedir()): string {
-  return path.join(homeDirectory, '.corepilot', 'credentials.json');
+  return path.join(homeDirectory, '.phyopt', 'credentials.json');
 }
 
 export function normalizeCredentialEndpoint(endpoint: string): string {
@@ -41,14 +42,10 @@ function readStore(filePath: string): Record<string, string> {
 function writeStore(filePath: string, store: Record<string, string>): void {
   const directory = path.dirname(filePath);
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const temporaryPath = `${filePath}.${process.pid}.tmp`;
   try {
-    fs.writeFileSync(temporaryPath, `${JSON.stringify(store, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-    if (process.platform !== 'win32') fs.chmodSync(temporaryPath, 0o600);
-    fs.renameSync(temporaryPath, filePath);
+    writeFileAtomic(filePath, `${JSON.stringify(store, null, 2)}\n`);
     if (process.platform !== 'win32') fs.chmodSync(filePath, 0o600);
   } catch (error) {
-    try { fs.rmSync(temporaryPath, { force: true }); } catch { /* preserve the original error */ }
     throw new CredentialsStoreError(`无法保存用户凭据文件 ${filePath}：${(error as Error).message}`);
   }
 }

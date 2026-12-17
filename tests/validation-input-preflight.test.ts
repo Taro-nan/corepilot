@@ -10,27 +10,27 @@ const python = process.platform === 'win32' ? 'python' : 'python3';
 
 test('input preflight visits the approved inventory and reports a later construction error without loading a library', t => {
   if (spawnSync(python, ['--version'], { windowsHide: true }).status !== 0) return t.skip('Python unavailable');
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-input-preflight-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-input-preflight-'));
   try {
     fs.mkdirSync(path.join(root, 'support')); fs.mkdirSync(path.join(root, 'correctness'));
-    const harness = path.join(root, 'support', 'corepilot_test.py');
+    const harness = path.join(root, 'support', 'phyopt_test.py');
     fs.writeFileSync(harness, VALIDATION_PYTHON_HARNESS);
     const script = path.join(root, 'support', 'test-correctness.py');
-    fs.writeFileSync(script, `import json\nfrom corepilot_test import TestContext\nfrom test_inputs import build_inputs\nctx = TestContext.for_correctness(__file__)\nprint(json.dumps(ctx.build_inputs(build_inputs)))\n`);
+    fs.writeFileSync(script, `import json\nfrom phyopt_test import TestContext\nfrom test_inputs import build_inputs\nctx = TestContext.for_correctness(__file__)\nprint(json.dumps(ctx.build_inputs(build_inputs)))\n`);
     const cases = [1, 7, 64, 0, -5].map((n, index) => ({ case_id: `case-${index}`, threads: index + 1, parameters: { n }, execution: { input_id: `input-${index}` } }));
     fs.writeFileSync(path.join(root, 'manifest.json'), JSON.stringify({ correctness: { case_ids: cases.map(c => c.case_id), tolerance: {} } }));
     fs.writeFileSync(path.join(root, 'correctness', 'cases.json'), JSON.stringify({ cases }));
     fs.writeFileSync(path.join(root, 'correctness', 'input-generation.json'), JSON.stringify({ inputs: Object.fromEntries(cases.map(c => [c.execution.input_id, `recipe-${c.parameters.n}`])) }));
     fs.writeFileSync(path.join(root, 'test-plan.json'), JSON.stringify({ candidate_api: 'kernel', baseline_api: 'kernel' }));
     const artifact = path.join(root, 'not-a-library'); fs.writeFileSync(artifact, 'not a dynamic library');
-    const env = { ...process.env, COREPILOT_TEST_ASSETS_ROOT: root, COREPILOT_TEST_SEED: '42', COREPILOT_INNER_ITERATIONS: '1', COREPILOT_TIMING_SCOPE: 'kernel' };
+    const env = { ...process.env, PHYOPT_TEST_ASSETS_ROOT: root, PHYOPT_TEST_SEED: '42', PHYOPT_INNER_ITERATIONS: '1', PHYOPT_TIMING_SCOPE: 'kernel' };
     const run = () => spawnSync(python, [harness, '--preflight-inputs', artifact, '1', root], { env, encoding: 'utf8', windowsHide: true });
-    const result = (stdout: string) => JSON.parse(stdout.trim().split(/\r?\n/).find(line => line.startsWith('COREPILOT_INPUT_PREFLIGHT '))!.slice('COREPILOT_INPUT_PREFLIGHT '.length));
+    const result = (stdout: string) => JSON.parse(stdout.trim().split(/\r?\n/).find(line => line.startsWith('PHYOPT_INPUT_PREFLIGHT '))!.slice('PHYOPT_INPUT_PREFLIGHT '.length));
     assert.equal(result(run().stdout).status, 'UNSUPPORTED');
     const hook = path.join(root, 'support', 'test_inputs.py');
     fs.writeFileSync(hook, 'legacy_value = 42\n');
     assert.equal(result(run().stdout).status, 'UNSUPPORTED');
-    fs.writeFileSync(path.join(root, 'support', 'corepilot-input-preflight-v1'), 'COREPILOT_INPUT_PREFLIGHT_V1\n');
+    fs.writeFileSync(path.join(root, 'support', 'phyopt-input-preflight-v1'), 'PHYOPT_INPUT_PREFLIGHT_V1\n');
     fs.unlinkSync(hook);
     const missingHook = run(); assert.notEqual(missingHook.status, 0); assert.match(missingHook.stderr, /test_inputs.py is missing/);
     // A real failure pattern: the first, one-element case works but later input indexing exceeds its allocation.
@@ -54,12 +54,12 @@ test('input preflight visits the approved inventory and reports a later construc
     assert.match(result(missingReturn.stdout).cases[0].error, /build_inputs returned None/);
     fs.writeFileSync(hook, 'def build_inputs(ctx):\n    return {"nullable_pointer": None}\n');
     assert.equal(result(run().stdout).status, 'READY');
-    fs.writeFileSync(script, 'from corepilot_test import TestContext\nctx = TestContext.for_correctness(__file__)\n');
+    fs.writeFileSync(script, 'from phyopt_test import TestContext\nctx = TestContext.for_correctness(__file__)\n');
     const unused = run(); assert.notEqual(unused.status, 0); assert.match(unused.stderr, /must import build_inputs/);
-    fs.writeFileSync(script, `from corepilot_test import TestContext\nfrom test_inputs import build_inputs\nctx = TestContext.for_correctness(__file__)\nif False: ctx.build_inputs(build_inputs)\nctx.emit_correctness(True)\n`);
+    fs.writeFileSync(script, `from phyopt_test import TestContext\nfrom test_inputs import build_inputs\nctx = TestContext.for_correctness(__file__)\nif False: ctx.build_inputs(build_inputs)\nctx.emit_correctness(True)\n`);
     const bypass = spawnSync(python, [script, 'case-1', artifact, '2', root], { env, encoding: 'utf8', windowsHide: true });
     assert.notEqual(bypass.status, 0); assert.match(bypass.stderr, /ctx.build_inputs\(build_inputs\) was not called/);
-    fs.writeFileSync(script, `from corepilot_test import TestContext\nfrom test_inputs import build_inputs\nctx = TestContext.for_correctness(__file__)\nctx.build_inputs(build_inputs)\n`);
+    fs.writeFileSync(script, `from phyopt_test import TestContext\nfrom test_inputs import build_inputs\nctx = TestContext.for_correctness(__file__)\nctx.build_inputs(build_inputs)\n`);
     fs.writeFileSync(hook, `def build_inputs(ctx):\n    ctx.load_library()\n`);
     const blocked = run(); assert.equal(blocked.status, 1);
     assert.match(result(blocked.stdout).cases[0].error, /cannot load the tested library/);

@@ -101,7 +101,7 @@ test('the guarded HTTP route forwards the idempotent recorded-result request', a
     let captured: unknown[] = [];
     (f.precisionAgent as any).continueWithRecordedResults = async (...args: unknown[]) => { captured = args; return result; };
     const url = `${f.url}/v1/control-identities/${control.database_id}/${control.data_root_id}/precision-agent/work/${source}/continue-analysis`;
-    const headers = { authorization: `Bearer ${f.token}`, 'content-type': 'application/json', 'x-corepilot-control-guard': '1', 'idempotency-key': 'one-request' };
+    const headers = { authorization: `Bearer ${f.token}`, 'content-type': 'application/json', 'x-phyopt-control-guard': '1', 'idempotency-key': 'one-request' };
     const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify({ reasoning_effort: 'low' }) });
     assert.equal(response.status, 202, await response.clone().text());
     assert.deepEqual(await response.json(), { work: result });

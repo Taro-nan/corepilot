@@ -4,17 +4,16 @@ import { contentText } from '@earendil-works/pi-ai';
 import type { Api, AssistantMessage, Context, Model } from '@earendil-works/pi-ai';
 import type { StreamFn } from '@earendil-works/pi-agent-core';
 import type { ModelCallResult, ModelProvider } from './provider.js';
-import { isOfficialDeepSeekEndpoint, supportsDeepSeekThinking, type RuntimeReasoningEffort } from './model-reasoning.js';
+import { isOfficialDeepSeekEndpoint, supportsDeepSeekThinking } from './model-reasoning.js';
 import { newRequestId, withRetriesAndTimeout, DEFAULT_MODEL_CALL_OPTIONS } from './provider.js';
 
 /** Internal Pi provider id for every user-supplied OpenAI-compatible endpoint. */
-export const COREPILOT_PI_PROVIDER_ID = 'corepilot-openai-compatible';
+export const PHYOPT_PI_PROVIDER_ID = 'phyopt-openai-compatible';
 
 export interface PiRuntimeModelConfig {
   modelId: string;
   endpoint: string;
   apiKey: string;
-  reasoningEffort?: RuntimeReasoningEffort;
   maxOutputTokens?: number;
 }
 
@@ -47,14 +46,14 @@ export function createPiModel(config: PiRuntimeModelConfig): Model<'openai-compl
   const endpoint = normalizeEndpoint(config.endpoint);
   const officialOpenAi = isOfficialOpenAiEndpoint(endpoint);
   const officialDeepSeek = isOfficialDeepSeekEndpoint(endpoint);
-  const reasoningCompatible = officialOpenAi || config.reasoningEffort !== undefined;
+  const reasoningCompatible = officialOpenAi || officialDeepSeek;
   return {
     id: config.modelId,
     name: config.modelId,
     api: 'openai-completions',
-    provider: COREPILOT_PI_PROVIDER_ID,
+    provider: PHYOPT_PI_PROVIDER_ID,
     baseUrl: endpoint,
-    reasoning: officialDeepSeek || config.reasoningEffort !== undefined,
+    reasoning: officialDeepSeek,
     ...(supportsDeepSeekThinking(endpoint, config.modelId) ? { thinkingLevelMap: { max: 'max' } } : {}),
     input: ['text'],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -85,8 +84,8 @@ export function createPiModels(config: PiRuntimeModelConfig): Models {
   const apiKey = config.apiKey.trim();
   const api = openAICompletionsApi();
   const provider = createProvider({
-    id: COREPILOT_PI_PROVIDER_ID,
-    name: 'CorePilot OpenAI-compatible endpoint',
+    id: PHYOPT_PI_PROVIDER_ID,
+    name: 'Phyopt OpenAI-compatible endpoint',
     baseUrl: model.baseUrl,
     auth: {
       apiKey: {
@@ -130,24 +129,22 @@ export function createPiToolSubmissionStream(models: Models, fetcher: typeof fet
 
 /** Pi-backed model provider retained for generic provider callers and tests. */
 export class PiModelProvider implements ModelProvider {
-  readonly provider = COREPILOT_PI_PROVIDER_ID;
+  readonly provider = PHYOPT_PI_PROVIDER_ID;
   readonly model: string;
   private readonly models: Models;
   private readonly modelId: string;
   private readonly apiKey: string;
   private readonly maxRetries: number;
   private readonly timeoutMs: number;
-  private readonly reasoningEffort: PiRuntimeModelConfig['reasoningEffort'];
   private readonly fetch?: typeof fetch;
 
   constructor(config: PiModelProviderConfig) {
     this.modelId = config.modelId;
     this.apiKey = config.apiKey.trim();
-    this.model = this.modelId ? `${COREPILOT_PI_PROVIDER_ID}/${this.modelId}` : COREPILOT_PI_PROVIDER_ID;
+    this.model = this.modelId ? `${PHYOPT_PI_PROVIDER_ID}/${this.modelId}` : PHYOPT_PI_PROVIDER_ID;
     this.models = config.models ?? createPiModels(config);
     this.maxRetries = config.maxRetries ?? DEFAULT_MODEL_CALL_OPTIONS.maxRetries;
     this.timeoutMs = config.timeoutMs ?? DEFAULT_MODEL_CALL_OPTIONS.timeoutMs;
-    this.reasoningEffort = config.reasoningEffort;
     this.fetch = config.fetch;
   }
 
@@ -160,7 +157,7 @@ export class PiModelProvider implements ModelProvider {
     if (!this.configured) {
       return { ok: false, output: null, provider: this.provider, model: this.model, request_id: requestId, attempts: 0, timed_out: false, error: 'model_id is not configured' };
     }
-    const model = this.models.getModel(COREPILOT_PI_PROVIDER_ID, this.modelId);
+    const model = this.models.getModel(PHYOPT_PI_PROVIDER_ID, this.modelId);
     if (!model) {
       return { ok: false, output: null, provider: this.provider, model: this.model, request_id: requestId, attempts: 0, timed_out: false, error: `model not found: ${this.modelId}` };
     }
@@ -174,7 +171,6 @@ export class PiModelProvider implements ModelProvider {
           signal: attemptSignal,
           maxTokens: model.maxTokens,
           ...(this.fetch ? { fetch: this.fetch } : {}),
-          ...(this.reasoningEffort ? { reasoning: this.reasoningEffort } : {}),
         });
         if (attemptSignal.aborted) throw Object.assign(new Error(String(attemptSignal.reason ?? 'aborted')), { name: 'AbortError' });
         if (message.errorMessage) throw new Error(message.errorMessage);

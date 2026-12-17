@@ -21,7 +21,7 @@ test('an unqualified old draft can update its adapter without creating a new pla
     assert.match(preview.formal_execution_blocker ?? '', /当前草稿重新生成/);
     assert.doesNotMatch(preview.formal_execution_blocker ?? '', /新建测试方案/);
     const updated = f.projects.validationAssets.save(r.project, r.pkg, r.version, r.target, { ...draft, source: 'edited', expected_digest: draft.evaluator_digest,
-      supporting_files: draft.supporting_files.map(file => file.path === 'support/corepilot_test.py' ? { ...file, content: VALIDATION_PYTHON_HARNESS } : file) });
+      supporting_files: draft.supporting_files.map(file => file.path === 'support/phyopt_test.py' ? { ...file, content: VALIDATION_PYTHON_HARNESS } : file) });
     assert.equal(updated.qualification, 'DRAFT');
     assert.equal((await f.projects.validationReview.preview(r.project, r.pkg, r.version, r.target)).formal_execution_blocker, undefined);
   } finally { await r.close(); await f.close(); }

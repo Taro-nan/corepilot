@@ -13,7 +13,7 @@ test('each test side uses only its own pinned ordered preloads after the resourc
   assert.equal(wrapped.executable, 'env');
   assert.deepEqual(wrapped.args, ['LD_PRELOAD=/baseline/a.so:/baseline/b.so', 'python3', 'case.py']);
   assert.equal(wrapped.environment.LD_PRELOAD, '');
-  assert.deepEqual(JSON.parse(wrapped.environment.COREPILOT_EXPECTED_PRELOADS), baseline.preload_paths);
+  assert.deepEqual(JSON.parse(wrapped.environment.PHYOPT_EXPECTED_PRELOADS), baseline.preload_paths);
   assert.throws(() => commandForTestingSubject(command, { ...baseline, dependencies: baseline.dependencies.slice(0, 1) }), /不在已固定/);
 });
 

@@ -1,3 +1,4 @@
+import { loginAsRoot } from './auth-fixture.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test, expect, type Page, type Request } from '@playwright/test';
@@ -9,7 +10,7 @@ import { loadSourceOptimizationPreflight, sourceOptimizationContractDigest } fro
 import { createTestingFixture, testingPlanRef } from '../../tests/testing-fixture.js';
 
 let fixture: Awaited<ReturnType<typeof startWebFixture>>;
-test.beforeEach(async () => { fixture = await startWebFixture({ execute: true, webRoot: process.env.COREPILOT_TEST_WEB_ROOT }); });
+test.beforeEach(async () => { fixture = await startWebFixture({ execute: true, webRoot: process.env.PHYOPT_TEST_WEB_ROOT }); });
 test.afterEach(async () => { await fixture.close(); });
 const digest = 'a'.repeat(64);
 const ref = { package_id: 'fixture-tests', package_version: '1', target_id: 'kernel' };
@@ -45,7 +46,7 @@ function details(task: TestingTaskRecord): TestingTaskDetails {
       comparisons: [{ workload_id: 'p1', parameters: { n: 256 }, threads: 4, critical: true, baseline_samples: [1], candidate_samples: [1.25], baseline_median: 1, candidate_median: 1.25, speedup: 0.8, interval: { lower: 0.7, upper: 0.9 }, conclusion: 'REGRESSED' }], conclusion_scope: '离线浏览器夹具，只证明界面行为。' } };
 }
 async function login(page: Page) {
-  await page.goto(fixture.url); await page.getByLabel('管理员访问凭据').fill(fixture.token); await page.getByRole('button', { name: '进入工作台' }).click(); await expect(page.getByRole('main')).toBeVisible();
+  await page.goto(fixture.url); await loginAsRoot(page); await expect(page.getByRole('main')).toBeVisible();
 }
 async function mockTesting(page: Page) {
   const libraries = [asset('library-a', '对照库'), asset('library-b', '待测库')];
@@ -111,7 +112,7 @@ test('a dropped HTTP response is reconciled with the actual testing service afte
       keys.push(route.request().headers()['idempotency-key']);
       expect((await route.fetch()).status()).toBe(202); await route.abort('failed');
     });
-    await page.goto(server.url); await page.getByLabel('管理员访问凭据').fill(server.token); await page.getByRole('button', { name: '进入工作台' }).click();
+    await page.goto(server.url); await loginAsRoot(page);
     await page.goto(server.url + '/#/testing/new');
     const composer = await fillRealLibraryComparison(page, testing, candidate.asset_id, baseline.asset_id);
     await composer.getByRole('button', { name: '开始测试' }).click();
@@ -140,7 +141,7 @@ test('temporary browser storage failure after creation keeps the original reques
       await page.evaluate(() => { Object.defineProperty(indexedDB, 'open', { value: () => { throw new Error('temporarily blocked'); }, configurable: true }); });
       await route.fulfill({ response });
     });
-    await page.goto(server.url); await page.getByLabel('管理员访问凭据').fill(server.token); await page.getByRole('button', { name: '进入工作台' }).click();
+    await page.goto(server.url); await loginAsRoot(page);
     await page.goto(server.url + '/#/testing/new');
     const composer = await fillRealLibraryComparison(page, testing, candidate.asset_id, baseline.asset_id);
     await composer.getByRole('button', { name: '开始测试' }).click();
@@ -168,7 +169,7 @@ test('a second tab can fence an in-flight creation without cancelling or duplica
       keys.push(route.request().headers()['idempotency-key']); markSent(); await gate;
       const response = await route.fetch(); expect(response.status()).toBe(409); await route.fulfill({ response });
     });
-    await page.goto(server.url); await page.getByLabel('管理员访问凭据').fill(server.token); await page.getByRole('button', { name: '进入工作台' }).click();
+    await page.goto(server.url); await loginAsRoot(page);
     await page.goto(server.url + '/#/testing/new');
     const firstForm = await fillRealLibraryComparison(page, testing, candidate.asset_id, baseline.asset_id);
     await firstForm.getByRole('button', { name: '开始测试' }).click(); await sent;
@@ -209,7 +210,7 @@ test('a lost creation response survives reload and opens the original request', 
   await expect(composer).toContainText('上次测试创建请求尚未确认');
   await expect(composer.getByRole('button', { name: '开始测试' })).toBeDisabled();
   const stored = await page.evaluate(() => new Promise<unknown>((resolve, reject) => {
-    const open = indexedDB.open('corepilot-testing-request-v1', 1);
+    const open = indexedDB.open('phyopt-testing-request-v1', 1);
     open.onerror = () => reject(open.error);
     open.onsuccess = () => { const database = open.result, request = database.transaction('pending').objectStore('pending').get('active');
       request.onsuccess = () => { database.close(); resolve(request.result); }; request.onerror = () => reject(request.error); };
@@ -425,7 +426,7 @@ test('a paused precision work continues existing results with the selected reaso
     items: [{ mapping_id: 'kernel', function_name: 'kernel', phase: 'ANALYZING', message: '', analysis: {}, repair_ids: {},
       task_ids: { 'library-a': 'testing:original' }, results: {} }] };
   const continued: PrecisionWork = { ...original, work_id: continuedId, phase: 'RUNNING', stop_requested: false,
-    analysis_continuation: { source_work_id: workId, reasoning_effort: 'low' } };
+    analysis_continuation: { source_work_id: workId } };
   let submitted: unknown, key = '';
   await page.route(`**/precision-agent/work/${workId}`, route => route.fulfill({ json: { work: original } }));
   await page.route(`**/precision-agent/work/${continuedId}`, route => route.fulfill({ json: { work: continued } }));
@@ -438,7 +439,7 @@ test('a paused precision work continues existing results with the selected reaso
   await page.goto(fixture.url + '/#/testing/new?precision_work=' + workId);
   await page.getByLabel('后续分析推理强度').selectOption('low');
   await page.getByRole('button', { name: '使用已有结果继续分析' }).click();
-  await expect.poll(() => submitted).toEqual({ reasoning_effort: 'low' });
+  await expect.poll(() => submitted).toEqual({});
   expect(key).toBeTruthy();
   await expect(page).toHaveURL(new RegExp(continuedId));
   await expect(page.getByText('复用已有测试和已完成的分析', { exact: false })).toBeVisible();
@@ -640,8 +641,8 @@ test('library upload reaches the real asset service and saves the chosen entry a
 });
 
 test('an explicitly supplied library directory uploads through the real asset service', async ({ page }) => {
-  const directory = process.env.COREPILOT_TEST_UPLOAD_DIR;
-  test.skip(!directory, 'Set COREPILOT_TEST_UPLOAD_DIR for a real local package');
+  const directory = process.env.PHYOPT_TEST_UPLOAD_DIR;
+  test.skip(!directory, 'Set PHYOPT_TEST_UPLOAD_DIR for a real local package');
   await mockTesting(page); await page.unroute('**/v1/testing-assets**');
   await login(page); await page.goto(fixture.url + '/#/testing/new');
   await page.getByRole('group', { name: '待测对象 B' }).getByRole('button', { name: '上传新的库包' }).click();

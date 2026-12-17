@@ -84,7 +84,7 @@ export async function projectRoutes(req: http.IncomingMessage, res: http.ServerR
   if (trialDownload && method === 'GET') {
     const id = decodeURIComponent(trialDownload[1]), trialId = decodeURIComponent(trialDownload[2]);
     if (trialDownload[3] === 'files') sendJson(res, 200, service.validationTrials.files(service.get(id), trialId));
-    else downloadTestPackage(res, await service.validationTrials.download(service.get(id), trialId), 'corepilot-trial-tests.tar.gz'); return true;
+    else downloadTestPackage(res, await service.validationTrials.download(service.get(id), trialId), 'phyopt-trial-tests.tar.gz'); return true;
   }
   const freezeBaseline = pathname.match(/^\/v1\/projects\/([^/]+)\/validation-trials\/([^/]+)\/freeze-baseline$/);
   if (freezeBaseline && method === 'POST') {
@@ -185,7 +185,7 @@ export async function projectRoutes(req: http.IncomingMessage, res: http.ServerR
       loadOptimizationConfig(project.config_path).config, packageId, version, targetId)); return true; }
     if (method === 'GET' && assets[5] === 'download') { downloadTestPackage(res,
       await service.validationAssets.download(project, packageId, version, targetId, url.searchParams.get('digest') ?? undefined),
-      'corepilot-test-package.tar.gz'); return true; }
+      'phyopt-test-package.tar.gz'); return true; }
     if (method === 'GET' && assets[5] === 'files') { sendJson(res, 200, service.validationAssets.files(project, packageId, version, targetId,
       url.searchParams.get('digest') ?? undefined)); return true; }
     if (method === 'POST' && assets[5] === 'generate') {
@@ -228,13 +228,14 @@ export async function projectRoutes(req: http.IncomingMessage, res: http.ServerR
     req.on('close', unsubscribe);
     return true;
   }
-  const project = pathname.match(/^\/v1\/projects\/([^/]+)(?:\/(config|defaults|machine|check|models|model-test|runner-test|target-test|discover|setup|source-inspection|build-options|validation-plans|category|restore|permanent))?$/);
+  const project = pathname.match(/^\/v1\/projects\/([^/]+)(?:\/(config|defaults|source|machine|check|models|model-test|runner-test|target-test|discover|setup|source-inspection|build-options|validation-plans|category|restore|permanent))?$/);
   if (project) {
     const id = decodeURIComponent(project[1]);
     if (method === 'GET' && !project[2]) { sendJson(res, 200, { project: service.get(id) }); return true; }
     if (method === 'DELETE' && !project[2]) { assertOwnership(); sendJson(res, 200, { project: service.setArchived(id, true) }); return true; }
     if (method === 'DELETE' && project[2] === 'permanent') { assertOwnership(); service.delete(id); sendJson(res, 200, { permanent: true, deleted_id: id }); return true; }
     if (method === 'POST' && project[2] === 'restore') { assertOwnership(); sendJson(res, 200, { project: service.setArchived(id, false) }); return true; }
+    if (project[2] === 'source' && method === 'PUT') { const body = await readJson(req); assertOwnership(); sendJson(res, 200, { project: service.setSource(id, typeof body.source_id === 'string' ? body.source_id : '') }); return true; }
     if (method === 'PUT' && project[2] === 'category') { const body = await readJson(req); assertOwnership(); sendJson(res, 200, { project: service.assignCategory(id, body.category) }); return true; }
     if (method === 'GET' && project[2] === 'setup') { sendJson(res, 200, await service.setupStatus(id)); return true; }
     if (method === 'GET' && project[2] === 'validation-plans') {
@@ -283,7 +284,7 @@ export async function projectRoutes(req: http.IncomingMessage, res: http.ServerR
         if (body.verification_mode !== undefined && !['verified', 'source_only'].includes(String(body.verification_mode))) throw new ApiError(400, 'INVALID_ARGUMENT', '请选择仅生成代码或自动验证。');
         sendJson(res, 200, await service.check(id, body.function_name as string | undefined, body.source_branch as string | undefined, body.machine_id as string | undefined, body.verification_mode as 'verified' | 'source_only' | undefined, body.candidate_scope as import('../contracts/library-package.js').CandidateSourceScope | undefined)); return true;
       }
-      if (project[2] === 'models') { const body = await readJson(req); sendJson(res, 200, await service.discoverModels(id, body.model)); return true; }
+    if (project[2] === 'models') { const body = await readJson(req); sendJson(res, 200, await service.discoverModels(id, body.model)); return true; }
       if (project[2] === 'model-test') { assertOwnership(); sendJson(res, 200, await service.modelTest(id)); return true; }
       if (project[2] === 'target-test') { sendJson(res, 200, await service.targetTest(id)); return true; }
       if (project[2] === 'runner-test') { const body = await readJson(req); sendJson(res, 200, await service.runnerTest(id, body.runner)); return true; }

@@ -9,7 +9,7 @@ import { initialOptimizationWorkflowRecord } from '../src/workflow/optimization-
 import { hypothesisProposal } from './hypothesis-fixture.js';
 
 function candidateFixture() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-candidate-atomic-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-candidate-atomic-'));
   const filename = path.join(root, 'state.sqlite');
   const store = new SqliteTaskStore(filename); store.init();
   const runtime = new OptimizationRuntime(store);

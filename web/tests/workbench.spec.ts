@@ -1,3 +1,4 @@
+import { loginAsRoot } from './auth-fixture.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -21,8 +22,7 @@ test.afterEach(async () => { await fixture.close(); });
 
 async function login(page: Page) {
   await page.goto(fixture.url);
-  await page.getByLabel('管理员访问凭据').fill(fixture.token);
-  await page.getByRole('button', { name: '进入工作台' }).click();
+  await loginAsRoot(page);
   await expect(page.locator('.sidebar')).toBeVisible();
 }
 
@@ -72,7 +72,7 @@ async function approveCurrentFixture(page: Page) {
   await page.screenshot({ path: path.join(repositoryRoot, 'build', 'frontend-audit', 'human-approval-fixture.png'), fullPage: true });
   const download = page.waitForEvent('download');
   await dialog.getByRole('button', { name: '下载冻结证据', exact: true }).click();
-  expect((await download).suggestedFilename()).toBe('corepilot-evidence.json.gz');
+  expect((await download).suggestedFilename()).toBe('phyopt-evidence.json.gz');
   await dialog.getByLabel('批准人').fill('Fixture Reviewer');
   await dialog.getByLabel('授权说明').fill('Fixture owner reviewed and explicitly authorized this candidate');
   await dialog.getByRole('checkbox', { name: /我已审阅源码/ }).check();
@@ -347,7 +347,7 @@ test('branch baseline builds through Runner RPC, shows server directories and lo
       target: { ssh_alias: 'fixture', workspace_root: workspace } });
     f.projects.bindMachine(project.project_id, machine.machine_id);
     const rawCmake = 'cmake -S . -B build -DCMAKE_CXX_FLAGS=-O2\ncmake --build build --target fixture -j2';
-    const isolatedCmake = 'cmake -S "$COREPILOT_SOURCE_ROOT" -B "$COREPILOT_BUILD_ROOT" -DCMAKE_CXX_FLAGS=-O2\ncmake --build "$COREPILOT_BUILD_ROOT" --target fixture -j2';
+    const isolatedCmake = 'cmake -S "$PHYOPT_SOURCE_ROOT" -B "$PHYOPT_BUILD_ROOT" -DCMAKE_CXX_FLAGS=-O2\ncmake --build "$PHYOPT_BUILD_ROOT" --target fixture -j2';
     const discovered = await f.projects.discover(project.project_id, 'kernel', { command: rawCmake, cwd: '.' });
     f.projects.saveConfig(project.project_id, { ...f.projects.config(project.project_id), validation: { testpack: '',
       library_package: { package_id: discovered.evidence.generated.package_id, package_version: discovered.evidence.generated.version,
@@ -359,7 +359,7 @@ test('branch baseline builds through Runner RPC, shows server directories and lo
     const editor = page.getByLabel('基线构建命令', { exact: true });
     await expect(editor).toHaveValue(isolatedCmake);
     const release = path.join(f.root, 'release-browser-build');
-    const script = `const fs=require("fs"),path=require("path");console.log("compile-start");const timer=setInterval(()=>{if(!fs.existsSync(${JSON.stringify(release)}))return;clearInterval(timer);fs.writeFileSync(path.join(process.env.COREPILOT_BUILD_ROOT,"libfixture.so"),"browser-build-bytes");console.log("compile-done");},50)`;
+    const script = `const fs=require("fs"),path=require("path");console.log("compile-start");const timer=setInterval(()=>{if(!fs.existsSync(${JSON.stringify(release)}))return;clearInterval(timer);fs.writeFileSync(path.join(process.env.PHYOPT_BUILD_ROOT,"libfixture.so"),"browser-build-bytes");console.log("compile-done");},50)`;
     const command = `"${process.execPath.replaceAll('\\', '/')}" -e '${script}'`;
     await editor.fill(command);
     const createUrl = `**/v1/projects/${project.project_id}/validation-trials`;
@@ -372,7 +372,7 @@ test('branch baseline builds through Runner RPC, shows server directories and lo
     });
     await page.getByRole('button', { name: '在执行机器上构建这个分支', exact: true }).click();
     await expect(page.getByText('上次分支构建请求尚未确认', { exact: true })).toBeVisible();
-    const savedRequests = await page.evaluate(() => Object.entries(localStorage).filter(([key]) => key.startsWith('corepilot-trial-request-v1')));
+    const savedRequests = await page.evaluate(() => Object.entries(localStorage).filter(([key]) => key.startsWith('phyopt-trial-request-v1')));
     expect(savedRequests).toHaveLength(1); expect(savedRequests[0][1]).toMatch(/^[a-f0-9-]{36}$/i);
     expect(JSON.stringify(savedRequests)).not.toContain(command);
     await page.reload();
@@ -519,17 +519,16 @@ test('browser configures, optimizes, reports and delivers through the same CLI b
   const errors: string[] = [];
   page.on('pageerror', e => errors.push(e.message));
   await page.goto(f.url);
-  await page.getByLabel('管理员访问凭据').fill(f.token);
-  await page.getByRole('button', { name: '进入工作台' }).click();
+  await loginAsRoot(page);
   await expect(page.getByRole('heading', { name: '从一个项目开始' })).toBeVisible();
   await page.getByRole('button', { name: '添加第一个项目' }).click();
-  await page.getByLabel('项目名称').fill('CorePilot Integration');
+  await page.getByLabel('项目名称').fill('Phyopt Integration');
   await page.getByLabel('类别').fill('Test');
   await page.getByLabel('服务器上的源码目录').fill(f.repo);
   await page.getByText('导入已有 phyopt 配置（可选）', { exact: true }).click();
   await page.getByLabel('phyopt 配置文件路径').fill(f.configPath);
   await page.getByRole('dialog').getByRole('button', { name: '添加项目', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'CorePilot Integration' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Phyopt Integration' })).toBeVisible();
   const list = await runFixtureCli(f.url, f.token, ['project', 'list']);
   expect(list.code, list.stderr).toBe(0);
   const projectId = JSON.parse(list.stdout).projects[0].project_id;
@@ -634,8 +633,7 @@ test('browser configures, optimizes, reports and delivers through the same CLI b
 test('fresh project setup and responsive layouts have usable controls and no page overflow', async ({ page }) => {
   const f = fixture;
   await page.goto(f.url);
-  await page.getByLabel('管理员访问凭据').fill(f.token);
-  await page.getByRole('button', { name: '进入工作台' }).click();
+  await loginAsRoot(page);
   await page.getByRole('button', { name: '添加第一个项目' }).click();
   await page.getByLabel('项目名称').fill('Fresh project');
   await page.getByLabel('类别').fill('Test');
@@ -654,10 +652,11 @@ test('fresh project setup and responsive layouts have usable controls and no pag
     await page.getByRole('button', { name: '模型与机器', exact: true }).click();
   }
   await page.setViewportSize({ width: 1440, height: 1000 });
+  await page.getByRole('button', { name: '账号菜单', exact: true }).click();
   await page.getByRole('button', { name: '退出登录', exact: true }).click();
-  await expect(page.getByRole('button', { name: '进入工作台' })).toBeVisible();
+  await expect(page.getByRole('button', { name: '进入工作台', exact: true })).toBeVisible();
   await page.reload();
-  await expect(page.getByLabel('管理员访问凭据')).toHaveValue('');
+  await expect(page.getByLabel('密码', { exact: true })).toHaveValue('');
 });
 
 test('new project preflight explains missing validation and keeps incomplete setup saveable', async ({ page }) => {
@@ -773,12 +772,12 @@ test('a new library discovers its own assets and confirms commands and targets w
   await expect(page.getByLabel('测试方案文件（testpack）')).toHaveCount(0);
   await page.getByRole('button', { name: '识别源码与测试资产', exact: true }).click();
   await expect(page.locator('.setup-build').first()).toContainText('还没有实际构建执行记录');
-  await expect(page.locator('.setup-build').last()).toContainText('cmake -S . -B .corepilot-build');
+  await expect(page.locator('.setup-build').last()).toContainText('cmake -S . -B .phyopt-build');
   await expect(page.locator('.setup-build').last()).toContainText('Build fixture CPU');
   await expect(page.locator('.setup-asset-grid')).toContainText('正确性测试线索 · 1');
   await expect(page.locator('.setup-asset-grid')).toContainText('性能测试线索 · 1');
   await page.getByRole('button', { name: '使用推荐命令', exact: true }).click();
-  await expect(page.locator('.setup-current-build')).toContainText('cmake -S . -B .corepilot-build');
+  await expect(page.locator('.setup-current-build')).toContainText('cmake -S . -B .phyopt-build');
   await expect(page.getByLabel('构建命令', { exact: true })).toHaveCount(0);
   await page.getByRole('button', { name: '自定义构建', exact: true }).click();
   const command = 'cmake -S . -B build -DCMAKE_BUILD_TYPE=Release\ncmake --build build --parallel 2';
@@ -901,7 +900,7 @@ test('test preparation preserves user conditions through AI generation and provi
   const packageDownload = page.waitForEvent('download');
   await page.getByRole('button', { name: '下载完整测试包', exact: true }).click();
   const downloaded = await packageDownload;
-  expect(downloaded.suggestedFilename()).toBe('corepilot-test-package.tar.gz');
+  expect(downloaded.suggestedFilename()).toBe('phyopt-test-package.tar.gz');
   expect(fs.statSync((await downloaded.path())!).size).toBeGreaterThan(500);
   await page.getByRole('tab', { name: '1 测试条件' }).click();
   await page.locator('.sampling-advanced > summary').click();
@@ -1835,7 +1834,7 @@ test('performance generation replaces the ungenerated state with an actual progr
   await fixture.close(); fixture = await startWebFixture({ execute: true, validationProposal: { status: 'ready',
     workloads: [{ workload_id: 'small-64', parameters: { length: 64 }, input_generation: 'i=0..63: x[i]=i/64; identical values for both roles.' }],
     benchmark_description: 'Offline fixture for kernel timing and seconds-per-call normalization.',
-    supporting_files: [{ path: 'support/test-performance.py', content: 'from corepilot_test import TestContext\nctx=TestContext.for_performance(__file__)\nlib=ctx.load_library()\n# Protocol fixture only, no performance evidence.\n' }] } });
+    supporting_files: [{ path: 'support/test-performance.py', content: 'from phyopt_test import TestContext\nctx=TestContext.for_performance(__file__)\nlib=ctx.load_library()\n# Protocol fixture only, no performance evidence.\n' }] } });
   const f = fixture;
   const project = f.projects.add({ name: 'Performance code', repository_root: f.repo, config_path: f.configPath });
   const d = await f.projects.discover(project.project_id, 'kernel');

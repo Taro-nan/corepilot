@@ -13,7 +13,7 @@ export function ValidationReviewPanel({ url, draft, dirty, refreshKey, onApprove
   const [review, setReview] = useState<ValidationReview | null>(null);
   const [open, setOpen] = useState(false), [busy, setBusy] = useState(false), [retry, setRetry] = useState(0);
   const [error, setError] = useState('');
-  const [reviewer, setReviewer] = useState(() => localStorage.getItem('corepilot-validation-reviewer') ?? '');
+  const [reviewer, setReviewer] = useState(() => localStorage.getItem('phyopt-validation-reviewer') ?? '');
   useEffect(() => {
     let active = true; setError(''); setReview(null);
     request<ValidationReview>(`${url}/review`).then(value => { if (active) setReview(value); })
@@ -26,7 +26,7 @@ export function ValidationReviewPanel({ url, draft, dirty, refreshKey, onApprove
     try {
       const updated = await request<ValidationReview>(`${url}/review`, 'POST', { expected_digest: review.evaluator_digest,
         expected_package_digest: review.package_digest, trial_id: review.trial.trial_id, reviewer: reviewer.trim(), confirm: true });
-      localStorage.setItem('corepilot-validation-reviewer', reviewer.trim()); setReview(updated); setOpen(false);
+      localStorage.setItem('phyopt-validation-reviewer', reviewer.trim()); setReview(updated); setOpen(false);
       await onApproved();
     } catch (error) { setError((error as Error).message); } finally { setBusy(false); }
   }

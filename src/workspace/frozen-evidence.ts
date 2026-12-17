@@ -4,7 +4,7 @@ import path from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import type { FrozenEvidenceArtifactIdentity } from '../contracts/optimization-approval.js';
 
-const ARCHIVE_FORMAT = 'COREPILOT_EVIDENCE_JSON_GZIP_V1';
+const ARCHIVE_FORMAT = 'PHYOPT_EVIDENCE_JSON_GZIP_V1';
 const OFFLINE_LIMITS = { archiveBytes: 256 * 1024 * 1024, inflatedBytes: 512 * 1024 * 1024, files: 25_000 };
 type InventoryFile = { relative_path: string; size_bytes: number; sha256: string };
 type EvidenceManifest = { digest_algorithm: string; digest: string; files: InventoryFile[] };

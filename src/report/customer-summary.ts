@@ -63,7 +63,7 @@ export function customerSummary(report: OptimizationReport): CustomerOptimizatio
     : verification.ready && workflow.status === 'DELIVERABLE' ? deliveryMatches ? 'DELIVERED' : 'DELIVERY_UNVERIFIED'
       : verification.ready && workflow.status === 'WAITING_APPROVAL' ? approvedCurrent ? 'READY_FOR_DELIVERY' : legacyApprovalEvidence || correctnessOnlyApproval || missingExecutionPlan ? 'BLOCKED' : 'READY_FOR_REVIEW'
         : ['VALIDATION_BLOCKED', 'BUDGET_EXHAUSTED', 'INTERRUPTED'].includes(workflow.status) ? 'BLOCKED' : 'NO_VERIFIED_RESULT';
-  const command = (action: string) => `corepilot workflow ${action} ${workflow.workflow_id}`;
+  const command = (action: string) => `phyopt workflow ${action} ${workflow.workflow_id}`;
   let next: CustomerOptimizationSummary['next_step'] = { kind: 'INSPECT', message: '查看失败阶段、原始输入和命令记录，再决定修复或新建任务。', command: command('report') };
   if (state === 'RUNNING') next = { kind: 'WAIT', message: '任务在后台执行，可关闭观察页面后继续查看。', command: command('status') };
   else if (state === 'CANDIDATE_READY') next = { kind: 'TEST', message: '查看候选补丁，创建独立测试任务验证正确性与性能；当前补丁尚未验证。', command: null };

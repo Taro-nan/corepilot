@@ -1,10 +1,10 @@
 import { isControlIdentity, type ControlIdentity } from '../../../src/contracts/control-identity';
 import { newRequestId } from '../request-id';
 
-const DATABASE = 'corepilot-testing-request-v1';
+const DATABASE = 'phyopt-testing-request-v1';
 const STORE = 'pending';
 const KEY = 'active';
-const CHANNEL = 'corepilot-testing-request';
+const CHANNEL = 'phyopt-testing-request';
 const validId = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(value);
 const sameControl = (left: ControlIdentity | null, right: ControlIdentity) => !!left && left.database_id === right.database_id && left.data_root_id === right.data_root_id;
 

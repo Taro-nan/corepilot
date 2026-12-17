@@ -3,7 +3,7 @@ export interface ControlIdentity {
   data_root_id: string;
 }
 
-export const CONTROL_GUARD_HEADER = 'x-corepilot-control-guard';
+export const CONTROL_GUARD_HEADER = 'x-phyopt-control-guard';
 
 const identityPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 

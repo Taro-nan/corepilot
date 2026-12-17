@@ -18,8 +18,8 @@ test('guarded testing requests retain their Control identity across lost respons
   const guardA = ControlIdentityGuard.initialize(a.store, testing.root, { initializeNewDataDir: true });
   const guardB = ControlIdentityGuard.initialize(b.store, testing.root, { initializeNewDataDir: true });
   const secondService = new TestingService(testing.options);
-  const serverA = createHttpServer(a.host, { host: '127.0.0.1', port: 0, workflowService: a.service, testingService: testing.service, controlIdentity: guardA, accessToken: a.token });
-  const serverB = createHttpServer(b.host, { host: '127.0.0.1', port: 0, workflowService: b.service, testingService: secondService, controlIdentity: guardB, accessToken: a.token });
+  const serverA = createHttpServer(a.host, { host: '127.0.0.1', port: 0, workflowService: a.service, testingService: testing.service, controlIdentity: guardA, auth: a.auth, accessToken: a.token });
+  const serverB = createHttpServer(b.host, { host: '127.0.0.1', port: 0, workflowService: b.service, testingService: secondService, controlIdentity: guardB, auth: b.auth, accessToken: a.token });
   await Promise.all([once(serverA, 'listening'), once(serverB, 'listening')]);
   const addrA = serverA.address(), addrB = serverB.address(); assert.ok(addrA && typeof addrA === 'object' && addrB && typeof addrB === 'object');
   const urls = [`http://127.0.0.1:${addrA.port}`, `http://127.0.0.1:${addrB.port}`];

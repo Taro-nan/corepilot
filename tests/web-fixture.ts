@@ -10,9 +10,13 @@ import { SqliteTaskStore } from '../src/storage/sqlite-task-store.js';
 import { ControlIdentityGuard } from '../src/storage/control-identity.js';
 import { TaskHost } from '../src/core/task-host.js';
 import { OptimizationWorkflowService } from '../src/workflow/optimization-workflow-service.js';
+import { fixtureAccountService } from './auth-fixture.js';
 import { createHttpServer } from '../src/http/server.js';
+import { OptRunService } from '../src/optrun/service.js';
+import type { OptExecutor } from '../src/optrun/executor.js';
 import { ProjectService } from '../src/application/project-service.js';
 import { TestingService } from '../src/application/testing-service.js';
+import { ModelRegistryService } from '../src/model-registry/service.js';
 import { PrecisionAgentService } from '../src/application/precision-agent-service.js';
 import type { PrecisionLocalService } from '../src/application/precision-local-service.js';
 import { hypothesisProposal } from './hypothesis-fixture.js';
@@ -29,19 +33,19 @@ export interface ValidationFixtureRequest {
   tool_choice?: unknown;
 }
 
-export async function startWebFixture(options: { validationReply?: (request: ValidationFixtureRequest) => Promise<{ name: string; args: unknown } | undefined>;
+export async function startWebFixture(options: { optExecutor?: OptExecutor; validationReply?: (request: ValidationFixtureRequest) => Promise<{ name: string; args: unknown } | undefined>;
   planReply?: (request: ValidationFixtureRequest) => Promise<{ name: string; args: unknown } | undefined>;
   precisionModelReply?: (stage: 'analysis' | 'report', request: ValidationFixtureRequest) => Promise<{ name: string; args: unknown } | undefined>;
   repairHistoryRead?: { task_id: string; path: string; symbol: string };
   analysisRequest?: (closed: Promise<void>) => Promise<void>; precisionRequest?: (stage: 'plan' | 'report', closed: Promise<void>) => Promise<void>; execute?: boolean; validationTextFirst?: boolean; validationGate?: Promise<void>; validationRequestGate?: (request: number) => Promise<void>; validationProposal?: Record<string, unknown>; correctnessPlanProposal?: Record<string, unknown> | Record<string, unknown>[]; buildPlanProposal?: Record<string, unknown>; precisionWorkPlan?: boolean; precisionWorkReport?: boolean; selectedHeaderFirst?: () => { asset_id: string; path: string }; validationMissingImportFirst?: boolean; validationSyntaxFix?: boolean; validationLineFix?: boolean; validationSourceDiscovery?: boolean; rpcTransport?: RemoteValidationTransport; candidateRewrite?: boolean; candidateRepair?: boolean; candidateOnlyArtifact?: boolean; testingService?: TestingService; precisionLocal?: () => PrecisionLocalService; webRoot?: string; leaseTtlMs?: number; heartbeatIntervalMs?: number } = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-web-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-web-'));
   const repo = path.join(root, 'repo'); fs.mkdirSync(repo);
   const dataDir = path.join(root, 'data');
   function git(...args: string[]) {
     const result = spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8', windowsHide: true });
     assert.equal(result.status, 0, result.stderr); return result.stdout.trim();
   }
-  git('init', '--initial-branch=main'); git('config', 'user.email', 'fixture@example.invalid'); git('config', 'user.name', 'CorePilot Fixture');
+  git('init', '--initial-branch=main'); git('config', 'user.email', 'fixture@example.invalid'); git('config', 'user.name', 'Phyopt Fixture');
   fs.writeFileSync(path.join(repo, 'kernel.c'), 'int kernel(void) { return 1 + 1; }\n');
   fs.mkdirSync(path.join(repo, 'include')); fs.writeFileSync(path.join(repo, 'include', 'kernel.h'), 'int kernel(void);\n');
   git('add', '.'); git('commit', '-m', 'fixture baseline');
@@ -60,7 +64,7 @@ export async function startWebFixture(options: { validationReply?: (request: Val
     request.on('end', async () => {
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       if (body.tools?.some((tool: { function?: { name?: string } }) => tool.function?.name === 'run_dev_benchmark')) modelRequests.agentBodies.push(body);
-      const probe = body.tools?.some((t: { function?: { name: string } }) => t.function?.name === 'corepilot_probe');
+      const probe = body.tools?.some((t: { function?: { name: string } }) => t.function?.name === 'phyopt_probe');
       const validation = body.tools?.some((t: { function?: { name: string } }) => t.function?.name === 'submit_validation_draft');
       const planning = body.tools?.some((t: { function?: { name: string } }) => t.function?.name === 'submit_correctness_plan');
       const buildPlanning = !!options.buildPlanProposal && body.tools?.some((t: { function?: { name: string } }) => t.function?.name === 'submit_build_plan');
@@ -89,7 +93,7 @@ export async function startWebFixture(options: { validationReply?: (request: Val
       if (probe) turn = 0;
       const canSubmit = body.tools?.some((t: { function?: { name: string } }) => t.function?.name === 'submit_candidate');
       const repairing = options.candidateRepair && body.tools?.some((t: { function?: { name: string } }) => t.function?.name === 'record_candidate_decision');
-      const name = probe ? 'corepilot_probe' : workPlanning ? 'submit_precision_work_plan' : workReporting ? 'submit_precision_work_report' : buildPlanning ? 'submit_build_plan' : planning ? 'submit_correctness_plan' : validation ? 'submit_validation_draft' : ++turn === 1 ? 'record_hypothesis'
+      const name = probe ? 'phyopt_probe' : workPlanning ? 'submit_precision_work_plan' : workReporting ? 'submit_precision_work_report' : buildPlanning ? 'submit_build_plan' : planning ? 'submit_correctness_plan' : validation ? 'submit_validation_draft' : ++turn === 1 ? 'record_hypothesis'
         : options.candidateRewrite && turn === 2 ? 'delete_file' : options.candidateRewrite && turn === 3 ? 'create_file'
           : canSubmit && turn >= 3 ? 'submit_candidate' : 'replace_text';
       let repairName = repairing ? turn === 1 ? 'record_candidate_decision' : turn === 2 ? 'replace_text' : 'submit_candidate' : name;
@@ -112,7 +116,7 @@ export async function startWebFixture(options: { validationReply?: (request: Val
         tolerance_rule: 'exact', tolerance_absolute: 0, tolerance_relative: 0, candidate_artifact: 'build/libkernel.so',
         test_plan: { resources: { cpu_set: '999' }, seed: 999 },
         supporting_files: [{ path: 'support/reference.c', content: 'int independent_reference(void) { return 2; }\n' },
-          { path: 'support/test-correctness.py', content: 'from corepilot_test import TestContext\nctx = TestContext.for_correctness(__file__)\nlib = ctx.load_library()\nctx.emit_correctness(lib.kernel() == 2)\n' },
+          { path: 'support/test-correctness.py', content: 'from phyopt_test import TestContext\nctx = TestContext.for_correctness(__file__)\nlib = ctx.load_library()\nctx.emit_correctness(lib.kernel() == 2)\n' },
           { path: 'support/test-performance.py', content: '# Offline generation fixture; not a measurement result.\n' }] }
         : probe ? { ready: true } : name === 'record_hypothesis'
         ? { ...hypothesisProposal('Fold constant source expression'), parent_hypothesis_id: null }
@@ -161,14 +165,14 @@ export async function startWebFixture(options: { validationReply?: (request: Val
         if (step === 1) {
           const files = (args as { supporting_files?: Array<{ path: string; content: string }> }).supporting_files;
           const source = files?.find(file => file.path === 'support/test-correctness.py');
-          if (source) source.content = `from corepilot_test import TestContext\nctx = TestContext.for_correctness(__file__)\nlib = ctx.load_library()\n${old}\n`;
+          if (source) source.content = `from phyopt_test import TestContext\nctx = TestContext.for_correctness(__file__)\nlib = ctx.load_library()\n${old}\n`;
         } else if (step === 2) { repairName = 'read_generated_test_file'; args = { path: 'support/test-correctness.py', start_line: 1 }; }
         else if (step === 3) { repairName = 'edit_generated_test_file'; args = { path: 'support/test-correctness.py', old_text: old, new_text: `${old})` }; }
         else { repairName = 'submit_validation_draft'; args = { status: 'ready' }; }
       }
       if (validation && options.validationLineFix) {
         const step = modelRequests.validationBodies.length;
-        const original = 'from corepilot_test import TestContext\nctx = TestContext.for_correctness(__file__)\nlib = ctx.load_library()\nctx.emit_correctness(lib.kernel() == 2\n';
+        const original = 'from phyopt_test import TestContext\nctx = TestContext.for_correctness(__file__)\nlib = ctx.load_library()\nctx.emit_correctness(lib.kernel() == 2\n';
         if (step === 1) {
           const files = (args as { supporting_files?: Array<{ path: string; content: string }> }).supporting_files;
           const source = files?.find(file => file.path === 'support/test-correctness.py');
@@ -215,7 +219,7 @@ export async function startWebFixture(options: { validationReply?: (request: Val
     revalidation: { formal: { required: true, timeout_ms: 10_000, command: correctness }, independent: { required: true, timeout_ms: 10_000, command: correctness } },
   };
   const testpackPath = path.join(root, 'testpack.json'); fs.writeFileSync(testpackPath, JSON.stringify(testpack));
-  const configPath = path.join(root, 'corepilot.yaml');
+  const configPath = path.join(root, 'phyopt.yaml');
   fs.writeFileSync(configPath, JSON.stringify({ model: { endpoint: `http://127.0.0.1:${address.port}/v1`, model_id: 'fixture-model', api_key: 'fixture-model-secret', timeout_ms: 10_000 },
     target: { ssh_alias: 'fixture', workspace_root: '/tmp/fixture' }, build: command("console.log('build fixture')"), validation: { testpack: testpackPath }, output_dir: path.join(root, 'reports') }));
   const store = new SqliteTaskStore(path.join(root, 'db.sqlite')); store.init();
@@ -228,7 +232,16 @@ export async function startWebFixture(options: { validationReply?: (request: Val
   const testing = options.testingService ?? new TestingService({ dataDir, projects, catalog: projects.packageLoader, machines: projects.machines });
   const precisionAgent = new PrecisionAgentService(dataDir, projects, testing);
   const token = 'fixture-server-access';
-  const server = createHttpServer(host, { host: '127.0.0.1', port: 0, workflowService: service, projectService: projects, testingService: testing, precisionAgent, dataDir, controlIdentity, accessToken: token,
+  const auth = await fixtureAccountService(store, dataDir);
+  const models = new ModelRegistryService(store.modelCredentials);
+  const credential = { id: 'fixture-credential', name: 'openai/deepseek-flash', baseUrl: 'https://api.deepseek.com/v1',
+    model_id: 'deepseek-flash', apiKey: 'fixture-secret' };
+  const optRuns = new OptRunService(store.optRuns, () => store.listExecutionMachines(), id => !!store.getProject(id),
+    options.optExecutor, () => host.assertExecutionOwnership(), () => [credential], () => credential,
+    id => store.projectSources.byId(id)?.repository_root ?? null,
+    machineId => store.projectSources.list().filter(source => !machineId || source.machine_id === machineId)
+      .map(({ source_id, name, repository_root }) => ({ source_id, name, repository_root })));
+  const server = createHttpServer(host, { host: '127.0.0.1', port: 0, workflowService: service, projectService: projects, testingService: testing, precisionAgent, models, dataDir, controlIdentity, auth, accessToken: token, optRuns,
     ...(options.precisionLocal ? { precisionLocal: options.precisionLocal } : {}), webRoot: options.webRoot ?? path.join(repositoryRoot, 'web', 'dist') });
   await new Promise<void>(resolve => server.once('listening', resolve));
   const control = server.address(); assert.ok(control && typeof control === 'object');
@@ -246,13 +259,13 @@ export async function startWebFixture(options: { validationReply?: (request: Val
     for (const worktree of worktrees) if (path.resolve(worktree) !== path.resolve(repo)) git('worktree', 'remove', '--force', worktree);
     fs.rmSync(root, { recursive: true, force: true });
   }
-  return { root, repo, configPath, dataDir, store, host, service, projects, testing, precisionAgent, controlIdentity, token, url, git, close, modelRequests, readyValidation };
+  return { root, repo, configPath, dataDir, store, host, service, projects, testing, precisionAgent, controlIdentity, auth, token, url, git, close, modelRequests, readyValidation };
 }
 
 export function runFixtureCli(url: string, token: string, args: string[]) {
   return new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
     const child = spawn(process.execPath, ['--import', 'tsx', path.join(repositoryRoot, 'src', 'entry.ts'), ...args], {
-      cwd: repositoryRoot, windowsHide: true, env: { ...process.env, COREPILOT_SERVER_URL: url, COREPILOT_SERVER_TOKEN: token }, stdio: ['ignore', 'pipe', 'pipe'],
+      cwd: repositoryRoot, windowsHide: true, env: { ...process.env, PHYOPT_SERVER_URL: url, PHYOPT_SERVER_TOKEN: token }, stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = ''; let stderr = '';
     child.stdout.on('data', chunk => { stdout += String(chunk); }); child.stderr.on('data', chunk => { stderr += String(chunk); });

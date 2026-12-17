@@ -51,12 +51,12 @@ export function commandForTestingSubject<T extends { executable: string; args: s
   }
   if (!preloads.length) return command;
   return { ...command, ...commandWithTestingPreloads(command.executable, command.args, preloads),
-    environment: { ...command.environment, LD_PRELOAD: '', COREPILOT_EXPECTED_PRELOADS: JSON.stringify(preloads) } };
+    environment: { ...command.environment, LD_PRELOAD: '', PHYOPT_EXPECTED_PRELOADS: JSON.stringify(preloads) } };
 }
 
 /** Verify that the loader actually mapped each explicitly required dependency. */
-export const VERIFY_TESTING_PRELOADS_PYTHON = `def _corepilot_verify_preloads():
-    expected = json.loads(os.environ.get('COREPILOT_EXPECTED_PRELOADS', '[]'))
+export const VERIFY_TESTING_PRELOADS_PYTHON = `def _phyopt_verify_preloads():
+    expected = json.loads(os.environ.get('PHYOPT_EXPECTED_PRELOADS', '[]'))
     if not expected:
         return
     with open('/proc/self/maps', encoding='utf-8') as maps:

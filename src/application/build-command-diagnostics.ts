@@ -37,7 +37,7 @@ export function repairCrlfBuildHelpers(command: string, diagnostic: string): str
   for (const file of helpers) {
     const parts = file.slice(2).split('/');
     const guards = parts.map((_, i) => '! -L ./' + parts.slice(0, i + 1).join('/'));
-    const repair = `if [[ -f ${file} && ${guards.join(' && ')} ]] && IFS= read -r corepilot_header < ${file} && [[ $corepilot_header == '#!'*$'\\r' ]]; then\n  sed -i 's/\\r$//' -- ${file}\nfi`;
+    const repair = `if [[ -f ${file} && ${guards.join(' && ')} ]] && IFS= read -r phyopt_header < ${file} && [[ $phyopt_header == '#!'*$'\\r' ]]; then\n  sed -i 's/\\r$//' -- ${file}\nfi`;
     if (!command.includes(repair)) edits.push(repair);
   }
   if (edits.length) return [...edits, command].join('\n');

@@ -12,7 +12,7 @@ import type { CommandRunResult, ValidationCycleResult } from '../src/workspace/v
 import { proposeFixtureHypothesis } from './hypothesis-fixture.js';
 
 function fixture(type: ExperimentType) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-result-atomic-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-result-atomic-'));
   const store = new SqliteTaskStore(path.join(root, 'state.sqlite')); store.init();
   const runtime = new OptimizationRuntime(store);
   const task = runtime.createTask({ workflowId: 'workflow:result', target: { kind: 'kernel', name: 'fixture', scope: {} },

@@ -1,4 +1,4 @@
-import { modelReasoningEffort } from '../model/model-reasoning.js';
+import { modelThinkingLevel } from '../model/model-reasoning.js';
 import { budgetedFetch } from '../model/model-budget.js';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -26,7 +26,7 @@ import { hasTestingIllegalInstruction } from '../contracts/testing.js';
 import { summarizeTestingTask } from './testing-results.js';
 import { prepareTestingExecution, reusableBuild, testingConnectionKey } from './testing-execution.js';
 import type { TestingBinaryStager, TestingRunner } from './testing-subjects.js';
-import { COREPILOT_PI_PROVIDER_ID, createPiModels, createPiToolSubmissionStream } from '../model/pi-provider.js';
+import { PHYOPT_PI_PROVIDER_ID, createPiModels, createPiToolSubmissionStream } from '../model/pi-provider.js';
 import { modelErrorMessage } from '../model/model-error-message.js';
 import { createModelTransport, withModelAbortSignal, withModelInactivityTimeout } from '../model/model-transport.js';
 import { runPiAgentRuntime, type AgentTool } from '../agent/pi-agent-runtime.js';
@@ -395,7 +395,7 @@ export class TestingService {
           });
         } catch {
           // A storage failure must not be converted into a test result or an unhandled rejection.
-          console.error(`[corepilot-testing] 无法保存测试 ${taskId} 的准备状态，请检查数据目录并核对原任务。`);
+          console.error(`[phyopt-testing] 无法保存测试 ${taskId} 的准备状态，请检查数据目录并核对原任务。`);
         }
       }).finally(() => this.preparing.delete(taskId));
     return task;
@@ -447,8 +447,8 @@ export class TestingService {
     signal?.throwIfAborted();
     const apiKey = resolveOptimizationApiKey(config).apiKey;
     const model = { endpoint: config.model.endpoint, modelId: config.model.model_id, apiKey,
-      reasoningEffort: modelReasoningEffort(config.model), maxOutputTokens: config.model.max_output_tokens };
-    const models = createPiModels(model), selected = models.getModel(COREPILOT_PI_PROVIDER_ID, model.modelId);
+      maxOutputTokens: config.model.max_output_tokens };
+    const models = createPiModels(model), selected = models.getModel(PHYOPT_PI_PROVIDER_ID, model.modelId);
     if (!selected) throw new Error('请先配置可用的项目模型');
     const transport = createModelTransport(resolveOptimizationProxy(config)?.proxy);
     try {
@@ -511,7 +511,7 @@ export class TestingService {
         onEvent: event => {
           if (event.type === 'tool_execution_start' && event.toolName === readRecord.name) progress?.('模型正在读取原始精度记录');
         },
-        thinkingLevel: modelReasoningEffort(config.model) ?? 'off', signal: modelSignal,
+        thinkingLevel: modelThinkingLevel(config.model) ?? 'off', signal: modelSignal,
         maxTurns: Infinity, maxToolCalls: Infinity, stopAfterSuccessfulTools: [tool.name], requireSuccessfulStopTool: true,
         textOnlyFollowUp: { maxAttempts: Infinity, message: 'Submit the bounded analysis using submit_testing_analysis; keep hypotheses distinct from facts.' } });
       signal?.throwIfAborted();

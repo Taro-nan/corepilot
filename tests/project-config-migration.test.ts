@@ -7,10 +7,10 @@ import { SqliteTaskStore } from '../src/storage/sqlite-task-store.js';
 import { ProjectService } from '../src/application/project-service.js';
 
 test('managed configuration migration preserves bytes and moves project and workflow references together', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-config-migration-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-config-migration-'));
   const store = new SqliteTaskStore(path.join(root, 'control.sqlite')); store.init();
   const directory = path.join(root, 'projects', 'project-1'); fs.mkdirSync(directory, { recursive: true });
-  const previous = path.join(directory, 'previous.yaml'), next = path.join(directory, 'corepilot.yaml');
+  const previous = path.join(directory, 'previous.yaml'), next = path.join(directory, 'phyopt.yaml');
   const bytes = Buffer.from('model:\n  model_id: private-model\n  api_key: unchanged-secret\n');
   fs.writeFileSync(previous, bytes);
   const project = { project_id: 'project-1', name: 'Migration fixture', repository_root: root, config_path: previous, created_at: 'original', updated_at: 'original' };
@@ -29,10 +29,10 @@ test('managed configuration migration preserves bytes and moves project and work
 
 test('configuration migration refuses conflicting files and rolls back filesystem when persistence fails', () => {
   for (const conflict of [true, false]) {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-config-conflict-'));
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-config-conflict-'));
     const store = new SqliteTaskStore(path.join(root, 'control.sqlite')); store.init();
     const directory = path.join(root, 'projects', 'project-1'); fs.mkdirSync(directory, { recursive: true });
-    const previous = path.join(directory, 'previous.yaml'), next = path.join(directory, 'corepilot.yaml');
+    const previous = path.join(directory, 'previous.yaml'), next = path.join(directory, 'phyopt.yaml');
     fs.writeFileSync(previous, 'original config');
     if (conflict) fs.writeFileSync(next, 'different config');
     store.saveProject({ project_id: 'project-1', name: 'Migration fixture', repository_root: root, config_path: previous, created_at: 'original', updated_at: 'original' });
@@ -48,7 +48,7 @@ test('configuration migration refuses conflicting files and rolls back filesyste
 });
 
 test('imported configuration stays at its explicitly selected external path', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-config-import-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-config-import-'));
   const store = new SqliteTaskStore(path.join(root, 'control.sqlite')); store.init();
   const config = path.join(root, 'external.yaml'); fs.writeFileSync(config, 'user-owned config');
   store.saveProject({ project_id: 'project-1', name: 'External fixture', repository_root: root, config_path: config, created_at: 'original', updated_at: 'original' });

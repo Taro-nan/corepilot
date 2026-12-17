@@ -146,7 +146,7 @@ export async function runLinuxResourceConstrainedCommand(
   const cpuSet = declaredCpuSet as string;
   const node = String(declaration.numa_node);
   const threads = String(declaration.threads);
-  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'corepilot-resource-'));
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'phyopt-resource-'));
   const reportPath = path.join(tempRoot, 'resource-context.env');
   const environment = {
     ...command.environment,
@@ -156,9 +156,9 @@ export async function runLinuxResourceConstrainedCommand(
     OMP_DYNAMIC: 'FALSE',
     OMP_PLACES: command.environment.OMP_PLACES ?? 'cores',
     OMP_PROC_BIND: declaration.omp_proc_bind ?? command.environment.OMP_PROC_BIND ?? 'spread',
-    COREPILOT_DECLARED_CPU_SET: cpuSet,
-    COREPILOT_DECLARED_NUMA_NODE: node,
-    COREPILOT_RESOURCE_ENFORCEMENT: 'ENFORCED',
+    PHYOPT_DECLARED_CPU_SET: cpuSet,
+    PHYOPT_DECLARED_NUMA_NODE: node,
+    PHYOPT_RESOURCE_ENFORCEMENT: 'ENFORCED',
   };
   const wrapped: ValidationCommand = {
     executable: 'numactl',
@@ -166,7 +166,7 @@ export async function runLinuxResourceConstrainedCommand(
       `--cpunodebind=${node}`,
       `--membind=${node}`,
       'taskset', '--cpu-list', cpuSet,
-      'bash', '-c', RESOURCE_LAUNCHER, 'corepilot-resource-launcher',
+      'bash', '-c', RESOURCE_LAUNCHER, 'phyopt-resource-launcher',
       reportPath, cpuSet, node, threads, declaration.omp_proc_bind ?? command.environment.OMP_PROC_BIND ?? 'spread',
       command.executable, ...command.args,
     ],

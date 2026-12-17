@@ -17,7 +17,7 @@ import { commandWithTestingPreloads, resolveTestingPreloads, VERIFY_TESTING_PREL
 export const LOAD_PROBE = `import ctypes, json, os, sys
 ${VERIFY_TESTING_PRELOADS_PYTHON}
 try:
-    _corepilot_verify_preloads()
+    _phyopt_verify_preloads()
 except (OSError, ValueError, RuntimeError) as error:
     print('PRELOAD_ERROR: ' + str(error), file=sys.stderr, flush=True)
     sys.exit(3)
@@ -141,7 +141,7 @@ export async function checkPrecisionLibraries(input: {
     steps.push({ step: 'EVALUATOR_SETUP', ...(controlledSetup ? { input_preflight_resources: { threads: 1, cpu_set: String(cpu), numa_node: numaNode } } : {}),
       command: { executable: controlledSetup ? command.executable : 'taskset', args: controlledSetup ? command.args : ['-c', String(cpu), command.executable, ...command.args], cwd: remote,
         environment: { LD_LIBRARY_PATH: paths.join(':'), OMP_NUM_THREADS: '1', OPENBLAS_NUM_THREADS: '1',
-          ...(preloads.length ? { LD_PRELOAD: '', COREPILOT_EXPECTED_PRELOADS: JSON.stringify(preloads) } : {}) }, timeout_ms: 30000 } });
+          ...(preloads.length ? { LD_PRELOAD: '', PHYOPT_EXPECTED_PRELOADS: JSON.stringify(preloads) } : {}) }, timeout_ms: 30000 } });
   }
   if (!steps.length) return { ok: true, experiment_id: input.experimentId, checked_assets: [] };
   const now = new Date().toISOString();

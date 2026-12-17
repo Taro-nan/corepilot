@@ -1,8 +1,9 @@
+import { loginAsRoot } from './auth-fixture.js';
 import { test, expect } from '@playwright/test';
 import { startWebFixture } from '../../tests/web-fixture.js';
 
 test('preflight milestones and timing stay visible, and a hidden tab refreshes on return', async ({ page }) => {
-  const fixture = await startWebFixture({ webRoot: process.env.COREPILOT_TEST_WEB_ROOT });
+  const fixture = await startWebFixture({ webRoot: process.env.PHYOPT_TEST_WEB_ROOT });
   try {
     const id = 'd'.repeat(64), started = new Date(Date.now() - 12_000).toISOString();
     const work: any = { schema_version: 1, work_id: id, request_id: 'fixture', input_digest: 'fixture',
@@ -17,8 +18,7 @@ test('preflight milestones and timing stay visible, and a hidden tab refreshes o
     await page.route(`**/precision-agent/work/${id}`, route => { requests++; return route.fulfill({ json: { work } }); });
     await page.route(`**/precision-agent/work/${id}/usage`, route => route.fulfill({ json: { usage: { rows: [], missing_records: 0, limitations: [] } } }));
     await page.goto(fixture.url);
-    await page.getByLabel('管理员访问凭据').fill(fixture.token);
-    await page.getByRole('button', { name: '进入工作台' }).click();
+    await loginAsRoot(page);
     await page.goto(`${fixture.url}/#/testing/new?precision_work=${id}`);
     await expect(page.getByRole('heading', { name: '正在准备精度对比' })).toBeVisible();
     const probe = page.getByRole('region', { name: '库包加载预检' });

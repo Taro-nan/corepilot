@@ -45,7 +45,7 @@ export function loadPublicOptimizationPreflight(
   const config = loadOptimizationConfig(request.config_path);
   const machineId = request.machine_id ?? (isRegisteredRunner(config.config.runner) ? config.config.runner.machine_id : undefined);
   const executionMachine = machineId ? options.resolveMachine?.(machineId) : undefined;
-  if (machineId && !executionMachine) throw new Error('请通过共享 Control 服务解析已注册的执行机器，例如 corepilot project check <项目 ID>。');
+  if (machineId && !executionMachine) throw new Error('请通过共享 Control 服务解析已注册的执行机器，例如 phyopt project check <项目 ID>。');
   if (executionMachine) config.config = { ...config.config, runner: executionMachine.runner, target: executionMachine.target };
   const source = request.source_branch === undefined ? undefined : resolveSourceBranch(request.repository_root ?? config.configDir, request.source_branch);
   const libraryPackage = config.config.validation.library_package

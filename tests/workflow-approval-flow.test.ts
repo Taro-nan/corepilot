@@ -6,12 +6,12 @@ import { gunzipSync } from 'node:zlib';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { ApiClient } from '../src/client/api-client.js';
-import { startWebFixture, runFixtureCli } from './web-fixture.js';
+import { startWebFixture } from './web-fixture.js';
 import { seedBlockedValidation } from './validation-recovery-fixture.js';
 import { seedApprovalFacts, seedLegacyApprovedEvidence } from './workflow-approval-fixture.js';
 import { freezeEvidenceFiles } from '../src/workspace/freeze-evidence.js';
 
-test('HTTP and CLI freeze real persisted fixture facts, require explicit approval, then deliver the approved tree', async () => {
+test('HTTP freeze, approval and delivery use real persisted fixture facts and require explicit human approval', async () => {
   const f = await startWebFixture();
   try {
     const seeded = await seedBlockedValidation(f, true);
@@ -21,14 +21,12 @@ test('HTTP and CLI freeze real persisted fixture facts, require explicit approva
     await assert.rejects(api.requestWorkflowApprove(seeded.workflowId, { commit_message: 'fixture delivery' }), /人工明确批准/);
     assert.equal(f.git('rev-parse', 'HEAD'), baseline);
     assert.equal((await api.getOptimizationReport(seeded.workflowId)).report.summary?.state, 'READY_FOR_REVIEW');
-    const prepared = await runFixtureCli(f.url, f.token, ['workflow', 'evidence', seeded.workflowId, '--prepare', '--json']);
-    assert.equal(prepared.code, 0, prepared.stderr);
-    const snapshot = JSON.parse(prepared.stdout).snapshot;
+    const snapshot = (await api.prepareWorkflowEvidence(seeded.workflowId)).snapshot;
     const repeated = await api.prepareWorkflowEvidence(seeded.workflowId);
     assert.equal(repeated.snapshot.artifact.digest, snapshot.artifact.digest);
     assert.equal(f.store.getCandidateApproval(seeded.candidate.candidate_id), null);
     const archive = JSON.parse(gunzipSync(await api.downloadWorkflowEvidence(seeded.workflowId)).toString('utf8'));
-    assert.equal(archive.format, 'COREPILOT_EVIDENCE_JSON_GZIP_V1');
+    assert.equal(archive.format, 'PHYOPT_EVIDENCE_JSON_GZIP_V1');
     assert.ok(archive.files.some((item: { relative_path: string }) => item.relative_path === 'formal/measurements.json'));
     assert.ok(archive.files.some((item: { relative_path: string }) => item.relative_path === 'evaluator/qualification.json'));
     const patch = archive.files.find((item: { relative_path: string }) => item.relative_path === 'source/candidate.patch');
@@ -39,10 +37,8 @@ test('HTTP and CLI freeze real persisted fixture facts, require explicit approva
     f.store.saveExperiment({ ...original, declared_context: { ...original.declared_context, modified_fixture: true } });
     await assert.rejects(api.approveWorkflowEvidence(seeded.workflowId, { expected_evidence_digest: snapshot.artifact.digest, reviewer: 'Fixture', authorization_reference: 'explicit' }), /实验事实或冻结测试方案已变化/);
     f.store.saveExperiment(original);
-    const approved = await runFixtureCli(f.url, f.token, ['workflow', 'human-approve', seeded.workflowId, '--reviewer', 'Fixture Reviewer',
-      '--authorization-reference', 'Owner explicitly authorizes this fixture', '--evidence-digest', snapshot.artifact.digest, '--json']);
-    assert.equal(approved.code, 0, approved.stderr);
-    const approval = JSON.parse(approved.stdout).approval;
+    const approval = (await api.approveWorkflowEvidence(seeded.workflowId, { expected_evidence_digest: snapshot.artifact.digest,
+      reviewer: 'Fixture Reviewer', authorization_reference: 'Owner explicitly authorizes this fixture' })).approval;
     assert.equal(approval.evidence_artifact_identity.digest, snapshot.artifact.digest);
     assert.equal(approval.candidate_commit, seeded.checkpoint.commit);
     assert.equal(approval.reviewer, 'Fixture Reviewer');
@@ -54,8 +50,7 @@ test('HTTP and CLI freeze real persisted fixture facts, require explicit approva
     assert.equal(same.approval.approval_id, approval.approval_id);
     await assert.rejects(api.approveWorkflowEvidence(seeded.workflowId, { expected_evidence_digest: snapshot.artifact.digest,
       reviewer: 'Fixture Reviewer', authorization_reference: 'different authorization' }), /cannot change/);
-    const delivered = await runFixtureCli(f.url, f.token, ['workflow', 'deliver', seeded.workflowId, '--commit-message', 'fixture delivery', '--json']);
-    assert.equal(delivered.code, 0, delivered.stderr);
+    await api.requestWorkflowApprove(seeded.workflowId, { commit_message: 'fixture delivery' });
     assert.equal(f.git('rev-parse', 'HEAD^{tree}'), seeded.checkpoint.tree);
     const completed = f.service.get(seeded.workflowId)!;
     assert.equal(completed.delivery?.approval_id, approval.approval_id);
@@ -95,9 +90,6 @@ test('legacy point-estimate results and previously frozen unapproved snapshots c
     assert.equal(before.state, 'BLOCKED');
     assert.match(before.next_step.message, /旧版点估计.*重新执行/);
     await assert.rejects(api.prepareWorkflowEvidence(seeded.workflowId), /旧版点估计.*新版测试方案/);
-    const cli = await runFixtureCli(f.url, f.token, ['workflow', 'evidence', seeded.workflowId, '--prepare', '--json']);
-    assert.notEqual(cli.code, 0);
-    assert.match(cli.stderr, /旧版点估计/);
 
     // Model a snapshot produced by an older release; no bytes are read because
     // a new approval must first establish the current statistical prerequisite.
@@ -129,8 +121,7 @@ test('an existing legacy approval remains retryable and deliverable under its re
     assert.equal(retried.approval.approval_id, approval.approval_id);
     await assert.rejects(api.approveWorkflowEvidence(seeded.workflowId, { expected_evidence_digest: artifact.digest,
       reviewer: 'Fixture Reviewer', authorization_reference: 'different approval' }), /cannot change/);
-    const delivered = await runFixtureCli(f.url, f.token, ['workflow', 'deliver', seeded.workflowId, '--commit-message', 'legacy fixture', '--json']);
-    assert.equal(delivered.code, 0, delivered.stderr);
+    await api.requestWorkflowApprove(seeded.workflowId, { commit_message: 'legacy fixture' });
     assert.equal(f.service.get(seeded.workflowId)!.delivery?.approval_id, approval.approval_id);
   } finally { await f.close(); }
 });
@@ -152,9 +143,6 @@ test('new approval evidence recomputes each gate from its own persisted samples'
       update.run(JSON.stringify({ ...row, value: other.value }), row.measurement_id);
     }
     await assert.rejects(api.prepareWorkflowEvidence(seeded.workflowId), /原始性能样本.*不一致/);
-    const cli = await runFixtureCli(f.url, f.token, ['workflow', 'evidence', seeded.workflowId, '--prepare', '--json']);
-    assert.notEqual(cli.code, 0);
-    assert.match(cli.stderr, /原始性能样本.*不一致/);
     assert.equal(f.store.getCandidateApproval(seeded.candidate.candidate_id), null);
 
     for (const row of repeated) update.run(JSON.stringify(row), row.measurement_id);

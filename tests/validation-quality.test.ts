@@ -86,18 +86,18 @@ test('shared review API blocks a self-passing evaluator and stores a version-bou
     assert.equal((await review()).state, 'BLOCKED', 'a new review requires the original probe output');
     const raw = { kind: 'CORRECTNESS_CASE', role: 'EVALUATOR', subject_id: 'kernel-check', sample_index: null,
       value: 'PASS', unit: null, validity: 'VALID', domain_payload: { artifact_identity: { input_path: input, resolved_symbol_path: input, sha256: 'b'.repeat(64) } } };
-    Object.assign(command, { stdout: `COREPILOT_MEASUREMENT ${JSON.stringify(raw)}\n` });
+    Object.assign(command, { stdout: `PHYOPT_MEASUREMENT ${JSON.stringify(raw)}\n` });
     assert.equal((await review()).state, 'BLOCKED', 'a saved DETECTED result cannot contradict the original PASS output');
     raw.value = 'FAIL';
     raw.domain_payload.artifact_identity.sha256 = 'a'.repeat(64);
-    Object.assign(command, { stdout: `COREPILOT_MEASUREMENT ${JSON.stringify(raw)}\n` });
+    Object.assign(command, { stdout: `PHYOPT_MEASUREMENT ${JSON.stringify(raw)}\n` });
     assert.equal((await review()).state, 'BLOCKED', 'the raw and derived artifact identities must agree');
     raw.domain_payload.artifact_identity.sha256 = 'b'.repeat(64);
-    Object.assign(command, { stdout: 'COREPILOT_MEASUREMENT {broken\n' });
+    Object.assign(command, { stdout: 'PHYOPT_MEASUREMENT {broken\n' });
     assert.equal((await review()).state, 'BLOCKED', 'malformed original output cannot authorize a review');
-    Object.assign(command, { stdout: `COREPILOT_MEASUREMENT ${JSON.stringify(raw)}\nCOREPILOT_MEASUREMENT ${JSON.stringify(raw)}\n` });
+    Object.assign(command, { stdout: `PHYOPT_MEASUREMENT ${JSON.stringify(raw)}\nPHYOPT_MEASUREMENT ${JSON.stringify(raw)}\n` });
     assert.equal((await review()).state, 'BLOCKED', 'duplicate original measurements cannot authorize a review');
-    Object.assign(command, { stdout: `COREPILOT_MEASUREMENT ${JSON.stringify(raw)}\n` });
+    Object.assign(command, { stdout: `PHYOPT_MEASUREMENT ${JSON.stringify(raw)}\n` });
     assert.equal((await review()).state, 'BLOCKED', 'an old Runner without a truncation flag cannot prove complete output');
     Object.assign(command, { stdout_truncated: false });
     const ready = await review(); assert.equal(ready.state, 'READY_FOR_REVIEW'); assert.equal(ready.quality?.status, 'PASSED');

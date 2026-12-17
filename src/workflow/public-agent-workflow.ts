@@ -448,7 +448,7 @@ export async function runPublicAgentWorkflow(input: {
 
       if (phase === 'CHECKPOINT') {
         checkScope();
-        checkpoint = checkpointCandidate(workspace, `corepilot candidate checkpoint round ${round}`);
+        checkpoint = checkpointCandidate(workspace, `phyopt candidate checkpoint round ${round}`);
         checkScope();
         candidateId = input.lifecycle
           ? await input.lifecycle.candidateCheckpointed({ round, workspace, checkpoint, agent })

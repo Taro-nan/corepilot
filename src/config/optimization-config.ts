@@ -3,7 +3,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import { readStoredApiKey } from './credentials.js';
-import { DEEPSEEK_EFFORTS, type DeepSeekThinking } from '../model/model-reasoning.js';
+import type { DeepSeekThinking } from '../model/model-reasoning.js';
 import { DEFAULT_WORKSPACE_ROOT, type TargetConfig } from './target-config.js';
 import { DEFAULT_BUILD_CWD, DEFAULT_BUILD_TIMEOUT_MS } from './build-config.js';
 import type { LibraryPackageSelection } from '../contracts/library-package.js';
@@ -11,13 +11,11 @@ import { validateLibraryPackageSelection } from '../library-package/loader.js';
 import { DEFAULT_RUNNER_REQUEST_TIMEOUT_MS, DEFAULT_RUNNER_POLL_INTERVAL_MS, isRegisteredRunner, redactRpcRunner, type RunnerConfig } from './runner-config.js';
 export type { RunnerMode, RunnerConfig } from './runner-config.js';
 
-export const REASONING_EFFORTS = ['minimal', 'low', 'medium', 'high'] as const;
-export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 /**
- * 面向 `corepilot optimize` 的最终公开 YAML 契约。
+ * 面向 `phyopt optimize` 的最终公开 YAML 契约。
  *
  * 这里故意不包含项目目录、后台服务、授权、补丁或模型循环预算。
- * 这些信息分别由 Git 预检、服务启动参数和 CorePilot 内部运行状态负责。
+ * 这些信息分别由 Git 预检、服务启动参数和 Phyopt 内部运行状态负责。
  */
 export interface OptimizationConfig {
   model: {
@@ -25,7 +23,6 @@ export interface OptimizationConfig {
     api_key?: string;
     endpoint: string;
     proxy?: string;
-    reasoning_effort?: ReasoningEffort;
     deepseek_thinking?: Record<string, DeepSeekThinking>;
     /** Maximum output budget for one model turn, including provider reasoning tokens. */
     max_output_tokens?: number;
@@ -85,7 +82,7 @@ export class OptimizationConfigError extends Error {
 }
 
 const TOP_LEVEL_KEYS = ['model', 'target', 'build', 'validation', 'runner', 'output_dir'] as const;
-const MODEL_KEYS = ['model_id', 'api_key', 'endpoint', 'proxy', 'reasoning_effort', 'deepseek_thinking', 'max_output_tokens', 'timeout_ms', 'inactivity_timeout_ms'] as const;
+const MODEL_KEYS = ['model_id', 'api_key', 'endpoint', 'proxy', 'deepseek_thinking', 'max_output_tokens', 'timeout_ms', 'inactivity_timeout_ms'] as const;
 const TARGET_KEYS = ['ssh_alias', 'host', 'username', 'port', 'identity_file', 'workspace_root'] as const;
 const BUILD_KEYS = ['executable', 'args', 'cwd', 'environment', 'timeout_ms'] as const;
 const VALIDATION_KEYS = ['testpack', 'library_package', 'baseline_artifact'] as const;
@@ -329,11 +326,11 @@ function parseDeepSeekThinking(value: unknown, problems: string[]) {
   for (const [id, raw] of Object.entries(entries)) {
     const field = `model.deepseek_thinking.${id}`;
     const entry = requireRecord(raw, field, problems);
+    // 旧配置里可能残留 effort 字段：允许读取但忽略，保存后自然消失。
     checkUnknown(entry, ['enabled', 'effort'], field, problems);
-    const effort = DEEPSEEK_EFFORTS.find(item => item === entry.effort);
-    if (!id.trim() || id !== id.trim() || typeof entry.enabled !== 'boolean' || !effort) {
-      problems.push(`${field} requires a model ID, a boolean enabled, and effort low, high or max`);
-    } else settings[id] = { enabled: entry.enabled, effort };
+    if (!id.trim() || id !== id.trim() || typeof entry.enabled !== 'boolean') {
+      problems.push(`${field} requires a model ID and a boolean enabled`);
+    } else settings[id] = { enabled: entry.enabled };
   }
   return settings;
 }
@@ -352,13 +349,7 @@ export function parseOptimizationConfig(value: unknown, configDir = process.cwd(
   const modelEndpoint = modelEndpointRaw ? validateEndpoint(modelEndpointRaw, problems) : '';
   const modelProxyRaw = readOptionalString(modelValue, 'proxy', 'model', problems);
   const modelProxy = modelProxyRaw === undefined ? undefined : validateProxy(modelProxyRaw, problems);
-  const modelReasoningRaw = readOptionalString(modelValue, 'reasoning_effort', 'model', problems);
   const deepSeekSettings = parseDeepSeekThinking(modelValue.deepseek_thinking, problems);
-  const modelReasoningEffort = modelReasoningRaw === undefined
-    ? undefined
-    : REASONING_EFFORTS.includes(modelReasoningRaw as ReasoningEffort)
-      ? modelReasoningRaw as ReasoningEffort
-      : (problems.push(`model.reasoning_effort must be one of: ${REASONING_EFFORTS.join(', ')}`), undefined);
   const modelMaxOutputTokens = readOptionalPositiveInteger(modelValue, 'max_output_tokens', 'model', problems, DEFAULT_MODEL_MAX_OUTPUT_TOKENS);
   const modelTimeout = readNonNegativeInteger(modelValue, 'timeout_ms', 'model', problems);
   const modelInactivityTimeout = readOptionalPositiveInteger(modelValue, 'inactivity_timeout_ms', 'model', problems, DEFAULT_MODEL_INACTIVITY_TIMEOUT_MS);
@@ -412,8 +403,7 @@ export function parseOptimizationConfig(value: unknown, configDir = process.cwd(
       ...(modelApiKey === undefined ? {} : { api_key: modelApiKey }),
       endpoint: modelEndpoint,
       ...(modelProxy === undefined ? {} : { proxy: modelProxy }),
-      ...(modelReasoningEffort === undefined ? {} : { reasoning_effort: modelReasoningEffort }),
-      ...(deepSeekSettings === undefined ? {} : { deepseek_thinking: deepSeekSettings }),
+        ...(deepSeekSettings === undefined ? {} : { deepseek_thinking: deepSeekSettings }),
       max_output_tokens: modelMaxOutputTokens,
       timeout_ms: modelTimeout,
       inactivity_timeout_ms: modelInactivityTimeout,
@@ -437,7 +427,7 @@ export function resolveRunnerConfig(
 ): ResolvedRunnerConfig {
   const runner = config.runner;
   if (!runner || runner.mode === 'legacy') return { mode: 'legacy' };
-  if (isRegisteredRunner(runner)) throw new OptimizationConfigError(['此配置使用已注册机器，请通过共享 Control 服务执行，例如 corepilot project check <项目 ID>。']);
+  if (isRegisteredRunner(runner)) throw new OptimizationConfigError(['此配置使用已注册机器，请通过共享 Control 服务执行，例如 phyopt project check <项目 ID>。']);
   if (!runner.endpoint.trim()) throw new OptimizationConfigError(['尚未配置 Runner RPC 地址。请在「模型与机器 → 目标机器」选择已注册执行机器；维护者在「执行机器」登记连接信息。']);
   const env = options.env ?? process.env;
   const reference = runner.token.match(ENV_REFERENCE);
@@ -499,9 +489,9 @@ export function resolveOptimizationApiKey(
     if (!options.cliApiKey.trim()) throw new OptimizationConfigError(['CLI model API key is empty']);
     return { apiKey: options.cliApiKey.trim(), source: 'cli' };
   }
-  if (env.COREPILOT_MODEL_API_KEY !== undefined) {
-    if (!env.COREPILOT_MODEL_API_KEY.trim()) throw new OptimizationConfigError(['COREPILOT_MODEL_API_KEY is empty']);
-    return { apiKey: env.COREPILOT_MODEL_API_KEY.trim(), source: 'env_override' };
+  if (env.PHYOPT_MODEL_API_KEY !== undefined) {
+    if (!env.PHYOPT_MODEL_API_KEY.trim()) throw new OptimizationConfigError(['PHYOPT_MODEL_API_KEY is empty']);
+    return { apiKey: env.PHYOPT_MODEL_API_KEY.trim(), source: 'env_override' };
   }
   if (config.model.api_key?.trim()) return resolveConfiguredApiKey(config.model.api_key, { env });
   const stored = readStoredApiKey(config.model.endpoint, { filePath: options.credentialsPath });
@@ -520,7 +510,7 @@ export function resolveOptimizationProxy(
   options: { env?: NodeJS.ProcessEnv } = {},
 ): ResolvedModelProxy | undefined {
   const env = options.env ?? process.env;
-  const override = env.COREPILOT_MODEL_PROXY?.trim();
+  const override = env.PHYOPT_MODEL_PROXY?.trim();
   if (override) return { proxy: validateResolvedProxy(override), source: 'env_override' };
   const configured = config.model.proxy?.trim();
   if (!configured) return undefined;
