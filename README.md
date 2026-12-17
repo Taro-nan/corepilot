@@ -1,188 +1,196 @@
-# CorePilot
+# Phyopt
 
-网页版已接入现有后端：`npm ci && npm run build` 后运行 `node dist/entry.js web --data-dir ./corepilot-data`，浏览器打开 `http://127.0.0.1:4317`。支持项目与模型/机器配置、源码优化、独立测试、实验分析和报告下载。网页与 CLI 共用应用服务和任务记录；Linux 常驻部署见 [网页工作台指南](docs/guides/web-workbench.md)。
+Phyopt 是一个面向 CPU 基础算法库的 Agent 优化工作台。它把源码仓库、执行机器、模型配置、优化任务、实时输出和结果总览集中在一个 Web 控制台中，通过 SSH 驱动执行机上的 `phy-agent-optimize` 完成批量函数优化。
 
-优化与测试可以分别使用：优化任务可选择“仅生成优化代码”，先得到待验证候选；测试任务独立比较源码分支或上传的库包。已有正式验证流程仍保留。操作及当前支持范围见[优化与独立测试](docs/guides/optimization-and-testing.md)。
+当前版本：`v0.1.0`（首个公开版本）。项目仍在快速演进，接口、界面和数据结构可能变化。
 
-也可通过 [VS Code 扩展](extensions/vscode/README.md)连接已启动的服务，查看任务、报告和候选补丁；创建任务仍在网页完成。
+## 功能
 
-从交互配置到优化测试报告，先看 [使用指南](docs/guides/quickstart-report.md)。已有配置可以直接运行 `corepilot optimize --config corepilot.yaml --function <api> --performance --watch --output ./report`；交互工作台支持 `/validation`、`/check`、引导式 `/optimize` 和 `/workflow` 报告导出。
+- **项目概览**：查看最新运行的项目信息、函数进度、平均加速比、优化结果分布、近期趋势和最近运行记录。
+- **源码优化**：上传 `prompt.txt`，选择执行机器、源码仓库、分支、模型和 NUMA 配置，实时查看输出，支持中断和按剩余清单继续。
+- **精度对比**：选择待测对象和对比库包，按 API 查看精度对比结果。
+- **源码与库包**：登记源码仓库，上传和管理二进制库包，并查看远端 ELF 信息。
+- **模型中心**：管理 OpenAI-compatible 模型配置。
+- **执行机器**：登记 SSH 执行机及其访问配置。
+- **用户管理**：管理员维护用户、角色和账号状态。
 
-新库从网页“构建与验证”开始：识别当前源码、确认构建命令、生成独立接入草稿，并逐项补齐测试、性能测量和基线。具体步骤见[新库接入配置](docs/guides/library-setup.md)。
+## 架构
 
-执行资源由维护者在“执行机器”中注册一次，项目只需选择已注册机器；名称、在线状态与硬件信息来自真实 Runner 检测。网页与 CLI 共用注册表，使用方法见[共享执行机器](docs/guides/execution-machines.md)。
+```text
+浏览器
+  │ HTTP / SSE
+Phyopt 控制端（Node.js + TypeScript + React + SQLite）
+  │ SSH
+执行服务器（Linux）
+  ├─ 源码仓库
+  ├─ phy-agent-optimize / uv / Python 环境
+  ├─ 优化结果与 .final_optimized_* 产物
+  └─ .phyopt-control/<attempt>/terminal-* 运行日志
+```
 
-CorePilot 是面向 CPU 基础算法库的 Agent 性能工程工具。当前产品流程围绕 Library Package、Hypothesis、Candidate 和真实目标机实验展开：Agent 在独立工作树中调查源码，在 Package 允许的 scope 内修改文件，根据 Development/Formal feedback 迭代，并通过独立 Revalidation 和显式 Human Approval 固定结果。
+控制端负责配置、任务记录、调度和状态同步，实际优化在执行服务器上运行。优化进程不依赖浏览器连接：关闭页面不会停止任务；只要控制端和执行服务器仍在运行，后台会继续同步状态。
 
-当前版本：`0.4.0`。Node.js 最低要求：`>=22.19.0`。
+完整的运行日志保存在执行服务器，控制端按需通过 SSH 读取并在详情页显示，不把完整日志写入控制端数据库。
 
-## 从源码安装和启动
+## 环境要求
 
-准备 Git、ripgrep（命令 `rg`）、Node.js 22.19.0 或更高版本及 npm，并确保能够访问 npm 仓库。Agent 的源码搜索依赖 `rg`，安装后用 `rg --version` 检查其已加入 PATH；Ubuntu 可使用 `sudo apt-get install ripgrep`，Windows 可通过包管理器安装。从新克隆开始执行：
+- 控制端：Node.js >= 22.19.0、npm 和现代浏览器。
+- 执行机：可通过 SSH 访问的 Linux 主机，安装 `git`、`bash`、`python3`、`uv`、`numactl`，并配置好可运行的 `phy-agent-optimize` 环境。
+- 源码仓库：包含 `phy_tests/` 目录，并具备读取和写入权限。
+- 模型服务：可访问的 OpenAI-compatible API。
 
-```sh
-git clone https://github.com/Taro-nan/corepilot.git
-cd corepilot
+> 当前 `0.1.0` 中，执行机的默认目录、Python 环境激活脚本等路径集中定义在 `src/config/optrun-config.ts`。如果部署环境和开发环境路径不同，需要先修改这些默认值并重新构建。
+
+## 快速开始
+
+### 安装和构建
+
+```bash
 npm ci
 npm run build
-node dist/entry.js web --host 127.0.0.1 --port 4317 --data-dir ./corepilot-data
 ```
 
-浏览器访问 `http://127.0.0.1:4317`；停止服务可在启动终端按 Ctrl+C。创建任务之前仍需按界面配置项目、模型与执行机器。完整开发测试需另外安装 Python 3 和 Playwright Chromium，命令及 Linux 依赖说明见[仓库结构与维护](docs/development/repository-layout.md)。这些离线测试不能替代目标机实验。
+### 启动控制端
 
-产品与 npm 包统一使用 `corepilot`，命令为 `corepilot` 和 `corepilot-runner`，项目配置为 `corepilot.yaml`，用户设置与运行数据使用 `.corepilot/`，环境变量使用 `COREPILOT_*`。新生成的测试脚本使用 `COREPILOT_MEASUREMENT` 协议。已冻结测试包按各自清单读取，保持原始内容、摘要与资格记录不变。
+```bash
+node dist/entry.js web --host 127.0.0.1 --port 4317 --data-dir ./phyopt-data
+```
 
-## 已验证的成功案例
+浏览器打开 `http://127.0.0.1:4317`。
 
-[IPPI-FT Dilate3x3 C002](examples/ippi-dilate3x3-success-case/README.md) 已在 S5000C、CPU 0、NUMA node 0、threads 1 下取得两次 **19/19 correctness PASS**，首次 Formal 聚合加速 **4.6976×**，独立 Revalidation **4.5867×**。Candidate、Evidence 和 Approval Record 均为 **APPROVED**。
+首次启动会创建管理员账号：
 
-C001 由 Pi 生成，C002 repair 记录来自 Codex，后续复验、冻结和审批由操作脚本衔接。历史 Task/Workflow 保留 FAILED，尚未 merge/delivery。案例的输入范围、冻结版本、统计限制和原始证据获取方式见[证据索引](examples/ippi-dilate3x3-success-case/evidence-index.md)。
+- 用户名：`root`
+- 初始密码：`root`
 
-## 当前 Package 入口
+登录后请立即修改密码。管理员创建的用户首次登录时使用初始密码 `123456`，同样应在首次登录后修改。
+
+### 接入模型和执行机器
+
+1. 在「模型中心」添加一个 OpenAI-compatible 模型，填写基础地址、模型名和 API Key。
+2. 在「执行机器」登记一台 Linux 执行机的 SSH 地址、用户名、端口和认证信息。
+3. 在「源码与库包」登记源码仓库；如果使用库包对比，再上传对应的二进制库包。
+
+### 创建源码优化
+
+1. 打开「源码优化 → 新建优化」。
+2. 选择执行机器、源码仓库、分支、模型、思考模式和 NUMA 分配方式。
+3. 选择 `prompt.txt`。页面会读取文件中的「项目位置」，并与当前算法库源码路径进行比对。
+4. 如果两者不一致，需要修改项目位置；也可以点击「使用当前算法库路径」自动填入。
+5. 点击「上传并解析清单」。上传成功后，再点击「启动优化」。
+
+`prompt.txt` 的头部格式示例：
 
 ```text
-corepilot package list
-corepilot package inspect ippi-ft 0.1.0
-corepilot package init /path/to/new-library --target public_symbol
-corepilot package init /path/to/new-library --target public_symbol --config corepilot.yaml
+项目位置: /path/to/your/source-repository
+机器名: S5000C
+编译选项:
+函数列表:
+  -ippiSomeFunction: 优化要求
+  -ippiAnotherFunction: 优化要求
 ```
 
-`public_symbol` 和源码路径为待接入项目的实际值。无 `--config` 时为确定性的离线调查；提供 `--config` 才调用 Pi。两种方式都只读源码，产物保持 Draft；当前不会执行 build/test probe，也不会生成可直接信任的 Formal oracle。完整说明见 [Onboarding](docs/guides/library-onboarding.md) 和 [Package Contract](docs/guides/library-packages.md)。
+「项目位置」必须是执行机上当前算法库源码仓库的实际路径，并且与页面选择的源码仓库一致。后端会在保存前把这一行改写为最终确认的路径；如果文件中没有这一行，会自动补上。当前清单解析以 `ippi*` 函数名为主。
 
-正式 Package 任务通过 `validation.library_package` 选择精确 package/version/target，build 从 Package 解析，使用 `runner.mode: rpc` 和已 Qualified 的 Evaluator；`validation.baseline_artifact` 在运行配置中绑定冻结 baseline 路径。Package 配置与外部 `build`、旧 `validation.testpack` 互斥。
+### 运行详情、中断和继续
 
-启动形式仍是 `corepilot optimize --config corepilot.yaml --function <api> --performance`。这是新任务入口，不是重新执行本案例的指令。Onboarding、人工 review、baseline/build freeze、qualification、优化、证据冻结和审批的逐阶段入口与状态见[当前生命周期指南](docs/guides/optimization-workflow.md)。
+- 运行中：详情页显示实时运行输出。
+- 已中断 / 已完成 / 失败：默认显示紧凑的运行摘要，历史日志按需点击「查看历史运行日志」加载。
+- 中断后：如果执行机生成了 `prompt_remain.txt`，可以点击「继续（剩余清单）」。
 
-## 兼容入口：手动 build / testpack 配置
+继续操作会：
 
-以下保留非 Package 的 build/testpack 配置方式；它不包含当前正式 Package 执行要求的 RPC runner 配置，不能直接当作 IPPI Approved Result 的运行配置。在算法库 Git 仓库中准备 `corepilot.yaml`：
+- 保持同一个运行 ID 和同一条优化记录
+- 生成新的内部 attempt，启动新的 worker 和 `phy-agent-optimize` 进程
+- 只处理剩余清单中的函数，界面进度从当前进度继续
+- 剩余清单固定在：`<项目位置>/phy_tests/prompt_remain.txt`
 
-```yaml
-model:
-  model_id: kimi-k2.7-code
-  api_key: "${COREPILOT_KIMI_API_KEY}"
-  endpoint: https://api.moonshot.cn/v1
-  timeout_ms: 1200000
-target:
-  ssh_alias: phytium-s5000c
-  workspace_root: /tmp/corepilot
-build:
-  executable: ""
-  args: []
-  cwd: .
-  environment: {}
-  timeout_ms: 600000
-validation:
-  testpack: ./testpacks/sgemv-n.yaml
-output_dir: ./.corepilot/runs
-```
+中断或继续时，已成功优化的函数会从剩余清单中移除；失败的函数会保留下来继续重试。
 
-首次通过 `/model` 生成配置时，`build.executable` 为空，表示还没有选择基础库的构建命令。进入交互工作台后执行 `/build`，输入该仓库实际使用的完整构建命令；CorePilot 不会预填 `make`、硬件目标、并行度或线程参数。再次进入 `/build` 可以修改命令、执行目录以及高级设置。粘贴带反斜杠续行的 Shell 命令时会按原始行排版显示；按 Shift+Enter 在光标处换行，按 Enter 确认并解析保存，按 Esc 返回上一级。
+### 项目概览
 
-目标机器也可以不依赖本机 SSH Alias，直接填写服务器地址和用户名；`port` 省略时默认 22，`workspace_root` 省略时默认 `/tmp/corepilot`：
+「项目概览」统计的是最近一次运行的数据，而不是把历史结果文件中的所有旧结果都算进来。
 
-```yaml
-target:
-  host: 192.0.2.10  # 文档示例；替换为自己的机器地址
-  username: root
-  port: 22
-  # 可选：不填写时使用 SSH Agent 或 OpenSSH 默认密钥
-  identity_file: C:/Users/<user>/.ssh/id_ed25519
-  workspace_root: /tmp/corepilot
-```
+- **已优化函数**：最近一次运行中状态为有效的函数数。
+- **平均加速比**：最近一次运行中有效结果的加速比几何平均值。
+- **优化结果分布**：最近一次运行中已优化、优化失败和未处理函数的分布。
+- **函数处理趋势**：最近一次运行按结果更新时间统计的近期累计处理数量。
 
-交互工作台输入 `/target` 可以从用户级目标列表切换，或选择“配置新的目标机器”填写上述地址/用户名；随后可以选择 SSH Agent/默认密钥，或指定已有私钥文件。高级用户也可以填写 SSH Alias。保存前会执行 SSH、远端架构和工作目录可写性检查。当前只支持 SSH key/agent 的免交互连接，密码不会写入 YAML 或目标列表；目标列表保存在 `~/.corepilot/targets.json`，`workspace_root` 回车默认 `/tmp/corepilot`。
+数据来自执行机源码仓库下的 `phy_tests/optimize_results.json` 和 `phy_tests/function_failures.json`。
 
-API Key 可以直接填写，也可以使用完整的 `${ENV_VAR}` 引用。密钥不会进入 HTTP body、SQLite、日志、运行摘要或交付物。
+## 执行与数据位置
 
-`model` 配置只需要填写 OpenAI-compatible 基础地址和模型 ID，不再填写 Pi 的 `provider/name`：
+- 控制端数据目录：由启动参数 `--data-dir` 指定，默认示例为 `./phyopt-data`。
+- 控制端数据目录包含 SQLite 数据库、登录会话密钥、模型凭据、源码仓库副本等运行数据，不应提交到 Git。
+- 源码优化在远端执行机的源码仓库中运行。
+- 远端运行日志：`<执行机工作目录>/.phyopt-control/<attempt>/terminal-*`。
+- 剩余清单、优化结果和 `.final_optimized_*` 产物保存在远端源码仓库或项目位置下。
+- NUMA 占用按节点判断；同一个节点不会并发启动两个源码优化，自动分配会选择空闲节点。
+- 浏览器关闭后任务仍继续运行；控制端重启后会自动重新核对运行状态。
 
-```yaml
-model:
-  endpoint: https://example.com/v1
-  model_id: example-code-model
-  api_key: "${EXAMPLE_API_KEY}"
-  timeout_ms: 1200000
-```
+## 配置
 
-选择 `GPT - OpenAI` 时，`/model` 会在模型选择后询问思考强度。也可以手动配置：
+常用环境变量：
 
-```yaml
-model:
-  endpoint: https://api.openai.com/v1
-  model_id: <从 /models 返回的模型 ID>
-  proxy: http://127.0.0.1:17891  # 可选；GPT 直连不可用时填写本机 HTTP/混合代理
-  reasoning_effort: high
-  timeout_ms: 1200000
-```
+| 变量 | 用途 |
+| --- | --- |
+| `PHYOPT_SECRET_KEY` | 浏览器会话签名密钥；未设置时自动生成并保存在数据目录 |
+| `PHYOPT_SERVER_TOKEN` | 脚本访问控制 API 的 Bearer Token；监听非回环地址时必填 |
+| `PHYOPT_SOURCE_ROOT` | 控制端源码仓库副本的存放目录 |
+| `PHYOPT_ASSET_ROOT` | 控制端库包存储目录 |
+| `PHYOPT_CATALOG_DIR` | 控制端 catalog 数据目录 |
+| `PHYOPT_OPTRUN_TARGET` | 可选的 SSH 执行机注册，格式 `user@host:port` |
+| `PHYOPT_OPTRUN_SSH_ASKPASS` | 可选的 SSH 密码认证辅助程序路径 |
+| `PHYOPT_OPTRUN_SSH_ASKPASS_TARGET` | 使用上述密码认证辅助程序时匹配的执行机身份 |
 
-`reasoning_effort` 可选值为 `minimal`、`low`、`medium`、`high`；省略表示不额外指定。
+Linux 部署示例见：
 
-代理设置只在 `/model` 选择 `GPT - OpenAI` 时出现。首次可以选择输入代理或直连；代理成功连接 OpenAI Endpoint 后会按 endpoint 保存到用户级 `~/.corepilot/settings.json`。再次进入时可以直接复用已保存代理、输入新地址或切换为直连，新代理连接失败不会覆盖原记录。程序不会内置任何默认代理端口。也可以在 YAML 中写成 `${COREPILOT_OPENAI_PROXY}`，或使用 `COREPILOT_MODEL_PROXY` 临时覆盖。支持 `http://`、`https://` 和 `socks5://` 地址；混合 HTTP/SOCKS 端口应填写 `http://` 形式，例如 `http://127.0.0.1:17891`。代理只用于模型发现、Pi tool call 验证和 Agent 模型请求，不会改变后台、SSH 或构建命令的网络路径。
+- `deploy/linux/phyopt.service`
+- `deploy/linux/phyopt.env.example`
+- `deploy/linux/nginx.conf.example`
+- `deploy/linux/Caddyfile.example`
 
-`model.api_key` 可以配置为直接 API Key 或 `${ENV_VAR}` 引用；如果省略，运行时会从用户级 `~/.corepilot/credentials.json` 按 endpoint 读取 `/model` 保存的 Key。交互工作台的 `/model` 会展示 DeepSeek、Qwen、GLM、Kimi、Doubao、MiMo、GPT - OpenAI 和自定义 OpenAI-compatible 来源；内置厂商的 Endpoint 由 CorePilot 预设，用户只需输入 API Key，模型列表统一通过 `<endpoint>/models` 动态获取，并在写入 YAML 前执行一次最小 tool-call 能力验证。API Key 不写入交互生成的项目 YAML，删除项目配置不会删除用户凭据。
+非回环地址监听需要设置 `PHYOPT_SERVER_TOKEN`；建议在反向代理后提供 HTTPS，并限制管理接口访问范围。
 
-启动优化有两种输入：
+## 开发
 
-```powershell
-corepilot optimize --config corepilot.yaml --function cblas_sgemv
-corepilot optimize --config corepilot.yaml --function cblas_sgemv --file kernel/arm64/gemv_n.S
-```
-
-`--file` 只是 Agent 的优先调查入口，不是写入授权。算法库根目录从命令执行目录的 Git 根自动解析；Package 模式下的修改还受 `candidate_scope`、Hypothesis scope 和受保护路径约束。非 Package 兼容模式没有同一套 Package 白名单，不能据此扩大正式 Package 任务权限。性能循环只有在指定 `--performance` 时启用：
-
-```powershell
-corepilot optimize --config corepilot.yaml --function cblas_sgemv --performance
-```
-
-标准 public workflow 在验证和独立复验通过后会进入 `WAITING_APPROVAL`。查看与取消命令为：
-
-```powershell
-corepilot workflow status <workflow-id>
-corepilot workflow cancel <workflow-id>
-```
-
-当前公开流程先使用 `corepilot workflow evidence <workflow-id> --prepare` 冻结当前候选与实验事实，再以 `workflow human-approve` 记录具名人工批准，最后用 `workflow deliver --commit-message` 单独交付。旧命令 `workflow approve --commit-message` 作为交付入口保留，也要求匹配的领域批准。历史 C002 案例的批准没有执行 merge/delivery；不会为其他历史记录补造批准。
-
-## Testpack
-
-`validation.testpack` 是独立 YAML，固定 CPU/NUMA、正确性用例、性能矩阵、采样规则、当前库与对比库身份、性能阈值以及正式/独立复验命令。运行开始时 CorePilot 冻结 testpack 摘要和 SHA-256；模型不能修改这些验证口径。
-
-仓库内保留 [SGEMV-N 兼容 testpack](testpacks/sgemv-n.yaml)。正式 RPC 路径使用独立、按 owner/id/version/digest 核验的 Evaluator assets；这些 assets 不属于 Candidate 的可写源码。Package 模式从 Package 和引用的 Evaluator inventories 映射出运行所需的 testpack，不能把历史示例中的用例数量或策略直接套到其他领域。
-
-## CLI 与后台
-
-```text
-corepilot optimize --config <path> --function <name> [--file <entry-file>] [--performance] [--api-key <key>]
-corepilot serve --db <path> [--host <host>] [--port <port>] [--ssh-alias <alias> | --ssh-host <host> --ssh-username <user> [--ssh-port <port>] [--ssh-identity-file <path>]]
-corepilot backend start|status|stop --config <path>
-corepilot workflow status|cancel|approve <workflow-id>
-corepilot package list | corepilot package inspect <id> [version]
-corepilot package init <repo-path> [--target <symbol>] [--config <corepilot.yaml>]
-```
-
-无参数运行 `corepilot` 会进入 Ink 交互工作台，支持 `/optimize`、`/workflow`、`/task`、`/model`、`/build`、`/target`、`/config` 和 `/exit`。通用 TaskHost、SQLite 任务/事件/lease、HTTP 健康检查、取消、恢复和 backend 生命周期仍保留；它们不再承载旧候选生成或授权门禁。
-
-## 开发验证
-
-```powershell
+```bash
 npm ci
-npm run --silent dev
+npm run build
 npm run typecheck
-npm run build
 npm run check:repo
 npm test
 npx playwright install chromium
 npm run test:web
-node scripts/package-cli.mjs
-node scripts/verify-cli-install.mjs
-git diff --check
 ```
 
-`npm run --silent dev` 用于开发时启动交互界面，并隐藏 npm 自己输出的脚本名称；安装后的用户直接运行 `corepilot`，不会看到 npm 开发脚本提示。
+开发时：
 
-生产优化不再使用 unified diff、`candidate_patch`、`patch_sha256`、`grant_ref`、ResourceGrant 或远端 `git apply`。候选身份由基准 commit、候选 tree、修改文件哈希和完整源码归档 SHA-256 表示。
+```bash
+npm run dev
+npm run dev:web
+```
 
-文档入口见[文档索引](docs/README.md)。旧配置、补丁/多候选流程和外部 baseline 调查见[历史资料说明](docs/history/legacy-and-external-baselines.md)，不作为当前标准流程。
+- `npm run dev` 启动控制端。
+- `npm run dev:web` 启动 Vite 前端开发服务器，前端默认监听 `127.0.0.1:5173` 并代理 `/v1` 到控制端 `127.0.0.1:4317`。
 
-开发入口见[仓库结构与维护](docs/development/repository-layout.md)。下一阶段的深度改进、优先级与验收标准统一记录在[性能工程清单](docs/roadmap/performance-depth.md)。
+## 目录结构
+
+```text
+src/           控制端、执行器、存储和 HTTP API
+web/           React 前端工作台
+tests/         后端单元测试和测试辅助设施
+web/tests/     浏览器端 Playwright 测试
+deploy/        Linux systemd 和反向代理示例
+scripts/       构建、检查和发布辅助脚本
+```
+
+## 当前限制
+
+- 源码优化目前依赖 Linux 执行机、SSH、`phy-agent-optimize` 以及固定的执行环境路径；需要根据实际部署修改 `src/config/optrun-config.ts`。
+- 当前 `prompt.txt` 的函数名约定以 `ippi*` 为主。
+- `v0.1.0` 是首个公开版本，暂不保证接口和持久化格式的向后兼容性。
+
+## 许可证
+
+当前仓库尚未包含 LICENSE 文件。对外分发或再使用前，请先补充明确的许可证声明。
